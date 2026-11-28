@@ -112,19 +112,7 @@ void main()
         proj_pos.xy = mix(vertex_pos.xy * proj_pos.w, proj_pos.xy, screen_fade);
     }
 
-    vec2 screen_coord = (proj_pos.xy / proj_pos.w) * 0.5 + 0.5;
-
     float vertex_noise = textureLod(texture_noise, world_pos.xz * 0.005, 0.0).x;
-    float shadow_factor = get_shadow_factor_csm(
-        0.0,
-        ivec2(screen_coord * scene_constants.SCREEN_SIZE),
-        world_pos,
-        dist,
-        light_data,
-        8,
-        0.0,
-        texture_shadow
-    );
 
     // Atmosphere
     const bool doLambertianReflectance = false;
@@ -154,7 +142,6 @@ void main()
     vs_output.in_scatter = in_scatter;
     vs_output.uvs.xy = u;
     vs_output.uvs.zw = world_pos.xz;
-    vs_output.shadow_factor = shadow_factor;
     vs_output.vertex_noise = vertex_noise;
     vs_output.screen_fade = screen_fade;
     vs_output.wave_offset = wave_disp;

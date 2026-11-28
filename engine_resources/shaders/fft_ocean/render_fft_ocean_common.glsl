@@ -38,7 +38,6 @@ struct VERTEX_OUTPUT
 {
     vec4 uvs;
     vec3 wave_offset;
-    float shadow_factor;
     float vertex_noise;
     float screen_fade;
     vec3 vertex_normal;

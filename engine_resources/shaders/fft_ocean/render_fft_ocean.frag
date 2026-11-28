@@ -98,11 +98,51 @@ void main()
         ? (has_refracted_depth ? max(0.0, world_pos.y - (refracted_scene_rel.y + view_constants.CAMERA_POSITION.y)) : OCEAN_DEEP_WATER_DEPTH)
         : vertical_depth_unrefracted;
     vec3 ground_pos = (use_refracted_uv ? refracted_scene_rel : scene_relative_pos) + view_constants.CAMERA_POSITION.xyz;
-    float ground_dist = use_refracted_uv ? refracted_scene_dist : scene_dist;
+    float ground_device_depth = use_refracted_uv ? refracted_device_depth : device_depth;
+
+    // Per-pixel CSM/PCSS ocean surface shadow (matches render_shadow_ao.frag: stable gl_FragCoord.xy, view-space linear depth, SHADOW_BIAS)
+    const ivec2 screen_pos = ivec2(gl_FragCoord.xy);
+    const float ocean_linear_depth = device_depth_to_linear_depth(
+        view_constants.NEAR_FAR.x,
+        view_constants.NEAR_FAR.y,
+        clamp(gl_FragCoord.z, 0.0, 1.0)
+    );
+    const bool enable_shadow = ((scene_constants.RENDER_OPTION & RenderOption_RenderShadow) != 0u)
+        && (light_data.CSM_CASCADE_COUNT_ACTIVE > 0);
+    float raw_shadow_factor = 1.0;
+    if (enable_shadow)
+    {
+        if ((scene_constants.RENDER_OPTION & RenderOption_RenderPCSS) != 0u)
+        {
+            raw_shadow_factor = get_shadow_factor_pcss_csm(
+                scene_constants.TIME,
+                screen_pos,
+                world_pos,
+                ocean_linear_depth,
+                light_data,
+                light_data.SHADOW_SAMPLES,
+                SHADOW_BIAS,
+                texture_shadow
+            );
+        }
+        else
+        {
+            raw_shadow_factor = get_shadow_factor_csm(
+                scene_constants.TIME,
+                screen_pos,
+                world_pos,
+                ocean_linear_depth,
+                light_data,
+                light_data.SHADOW_SAMPLES,
+                SHADOW_BIAS,
+                texture_shadow
+            );
+        }
+    }
 
     // Direct sun & weather-aware sky lighting (consistent with composite_gbuffer / shading.glsl)
     float sun_horizon_fade = smoothstep(0.0, 0.05, L.y);
-    float shadow_factor = saturate(vs_output.shadow_factor) * sun_horizon_fade;
+    float shadow_factor = saturate(raw_shadow_factor) * sun_horizon_fade;
     float sky_weather_scale = clamp(get_luminance(light_data.LIGHT_COLOR.xyz) / 1.2, 0.35, 1.0);
     float cloud_sky_dim = mix(1.0, 0.55, smoothstep(0.55, 1.0, atmosphere_constants.cloud_coverage));
     vec3 effective_sky_irradiance = sky_irradiance * min(sky_weather_scale, cloud_sky_dim);
@@ -131,16 +171,25 @@ void main()
         float caustic_depth_fade = smoothstep(0.0, 0.45, vertical_depth) * exp(-vertical_depth * 0.45);
         if (caustic_depth_fade > 0.001 && sun_horizon_fade > 0.001)
         {
-            float seabed_shadow = get_shadow_factor_csm(
-                0.0,
-                ivec2(final_refract_uv * scene_constants.SCREEN_SIZE),
-                ground_pos,
-                ground_dist,
-                light_data,
-                8,
-                0.0,
-                texture_shadow
-            );
+            float seabed_shadow = 1.0;
+            if (enable_shadow && ground_device_depth > 0.0)
+            {
+                float ground_linear_depth = device_depth_to_linear_depth(
+                    view_constants.NEAR_FAR.x,
+                    view_constants.NEAR_FAR.y,
+                    ground_device_depth
+                );
+                seabed_shadow = get_shadow_factor_csm(
+                    scene_constants.TIME,
+                    screen_pos,
+                    ground_pos,
+                    ground_linear_depth,
+                    light_data,
+                    max(light_data.SHADOW_SAMPLES / 2, 8),
+                    SHADOW_BIAS,
+                    texture_shadow
+                );
+            }
             vec3 caustic_uv = vec3((ground_pos - L * vertical_depth).xz * 0.28 + N.xz * 0.25, scene_constants.TIME * 0.6);
             const float chroma_sep = 0.0012;
             vec3 caustic_color;
