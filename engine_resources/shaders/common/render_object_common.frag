@@ -99,7 +99,36 @@ void main() {
 #elif (RenderMode_CaptureHeightMap == RenderMode)
     outNormalWithDepth = vec4(normalize(in_vertex_output._tangent_to_world[2]) * 0.5 + 0.5, gl_FragCoord.z);
     outDepth = gl_FragCoord.z;
-#elif (RenderMode_DepthPrepass == RenderMode || RenderMode_Shadow == RenderMode)
+#elif (RenderMode_DepthPrepass == RenderMode)
     outDepth = gl_FragCoord.z;
+#elif (RenderMode_Shadow == RenderMode)
+    if (light_data.DPSM_PARAMS.x != 0)
+    {
+        vec3 world_pos = in_vertex_output._relative_position.xyz + view_constants.CAMERA_POSITION;
+        vec3 light_pos = light_data.DPSM_LIGHT_POS_RADIUS.xyz;
+        float light_radius = max(light_data.DPSM_LIGHT_POS_RADIUS.w, 0.001);
+        float hemi_sign = (light_data.DPSM_PARAMS.y == 0) ? 1.0 : -1.0;
+        vec3 L = world_pos - light_pos;
+        L.x *= hemi_sign;
+        L.z *= hemi_sign;
+        // Clip geometry behind this hemisphere (small margin avoids seam holes at equator)
+        if (L.z < -0.02 * light_radius)
+        {
+            discard;
+        }
+        float dist = length(L);
+        if (dist > light_radius)
+        {
+            discard;
+        }
+        float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
+        gl_FragDepth = rev_z;
+        outDepth = rev_z;
+    }
+    else
+    {
+        gl_FragDepth = gl_FragCoord.z;
+        outDepth = gl_FragCoord.z;
+    }
 #endif
 }

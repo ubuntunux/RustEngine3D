@@ -1206,10 +1206,26 @@ impl<'a> RendererContext<'a> {
         byte_offset: vk::DeviceSize,
         value: i32,
     ) {
+        self.update_shader_buffer_bytes_at_offset(
+            command_buffer,
+            swapchain_index,
+            shader_buffer_data,
+            byte_offset,
+            &value.to_ne_bytes(),
+        );
+    }
+
+    pub fn update_shader_buffer_bytes_at_offset(
+        &self,
+        command_buffer: CommandBuffer,
+        swapchain_index: u32,
+        shader_buffer_data: &ShaderBufferData,
+        byte_offset: vk::DeviceSize,
+        bytes: &[u8],
+    ) {
         let buffer_handle = shader_buffer_data._buffers[swapchain_index as usize]._buffer;
-        let bytes = value.to_ne_bytes();
         unsafe {
-            self._device.cmd_update_buffer(command_buffer, buffer_handle, byte_offset, &bytes);
+            self._device.cmd_update_buffer(command_buffer, buffer_handle, byte_offset, bytes);
         }
         let barrier = vk::BufferMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -1222,7 +1238,9 @@ impl<'a> RendererContext<'a> {
         self.pipeline_barrier(
             command_buffer,
             vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::VERTEX_SHADER
+                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::DependencyFlags::empty(),
             &[],
             &[barrier],

@@ -36,6 +36,8 @@ impl Default for LightData {
             _inv_csm_view_projections: [Matrix4::identity(); constants::CSM_CASCADE_COUNT],
             _csm_split_distances: Vector4::new(splits[0], splits[1], splits[2], splits[3]),
             _csm_atlas_rects: CSM_ATLAS_RECTS,
+            _dpsm_light_pos_radius: Vector4::zeros(),
+            _dpsm_params: Vector4::zeros(),
         }
     }
 }
@@ -560,11 +562,13 @@ mod tests {
 
     #[test]
     fn test_light_and_local_lighting_std140_layout() {
-        assert_eq!(std::mem::size_of::<LightData>(), 768);
+        assert_eq!(std::mem::size_of::<LightData>(), 800);
         assert_eq!(std::mem::offset_of!(LightData, _active_shadow_cascade), 156);
         assert_eq!(std::mem::offset_of!(LightData, _csm_view_projections), 176);
         assert_eq!(std::mem::offset_of!(LightData, _csm_split_distances), 688);
         assert_eq!(std::mem::offset_of!(LightData, _csm_atlas_rects), 704);
+        assert_eq!(std::mem::offset_of!(LightData, _dpsm_light_pos_radius), 768);
+        assert_eq!(std::mem::offset_of!(LightData, _dpsm_params), 784);
 
         assert_eq!(std::mem::size_of::<SpotLightData>(), 48);
         assert_eq!(std::mem::size_of::<LocalLightProbeData>(), 80);

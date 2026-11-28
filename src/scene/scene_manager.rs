@@ -861,12 +861,13 @@ impl<'a> SceneManager<'a> {
         }
         false
     }
-    pub fn shadow_culling(light: &DirectionalLight, geometry_bound_box: &BoundingBox) -> bool {
+    pub fn shadow_culling(
+        light: &DirectionalLight,
+        shadow_point_lights: &[crate::scene::light::PointLightData],
+        geometry_bound_box: &BoundingBox,
+    ) -> bool {
         let active_count =
             light.get_light_data()._csm_cascade_count.clamp(0, constants::CSM_CASCADE_COUNT as i32) as usize;
-        if active_count == 0 {
-            return true;
-        }
         let c = geometry_bound_box._center;
         let e = geometry_bound_box._extents;
         let c4 = Vector4::new(c.x, c.y, c.z, 1.0);
@@ -896,6 +897,13 @@ impl<'a> SceneManager<'a> {
                 return false;
             }
         }
+        // Or if it overlaps any Dual-Paraboloid shadow-casting point light sphere
+        for pl in shadow_point_lights.iter() {
+            let max_dist = pl._radius + geometry_bound_box._radius;
+            if (c - pl._light_position).norm_squared() <= max_dist * max_dist {
+                return false;
+            }
+        }
         true
     }
 
@@ -903,6 +911,7 @@ impl<'a> SceneManager<'a> {
         render_object_type: RenderObjectType,
         camera: &CameraObjectData,
         light: &DirectionalLight,
+        shadow_point_lights: &[crate::scene::light::PointLightData],
         render_object_map: &RenderObjectMap<'a>,
         render_elements: &mut Vec<RenderElementData<'a>>,
         render_shadow_elements: &mut Vec<RenderElementData<'a>>,
@@ -937,7 +946,7 @@ impl<'a> SceneManager<'a> {
 
             let is_render_shadow = render_object_data.is_visible()
                 && render_object_data._is_render_shadow
-                && SceneManager::shadow_culling(light, &render_object_data._bounding_box) == false;
+                && SceneManager::shadow_culling(light, shadow_point_lights, &render_object_data._bounding_box) == false;
 
             let is_render_height_map = enable_capture_height_map
                 && render_object_data.is_ready()
@@ -1621,10 +1630,21 @@ impl<'a> SceneManager<'a> {
             let mut height_map_bounding_box_for_static_mesh = BoundingBox::default();
             let mut height_map_bounding_box_for_skeletal_mesh = BoundingBox::default();
 
+            let dpsm_enabled = (constants::get_engine_config()._current_render_option
+                & (crate::renderer::renderer_data::RenderOption::RenderPointLightDPSM as u32))
+                != 0;
+            let shadow_point_light_count = if dpsm_enabled {
+                (self._render_point_light_count.max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS)
+            } else {
+                0
+            };
+            let shadow_point_lights = &self._render_point_lights._point_light_data[..shadow_point_light_count];
+
             SceneManager::gather_render_elements(
                 RenderObjectType::Static,
                 &main_camera,
                 &main_light,
+                shadow_point_lights,
                 &self._static_render_object_map,
                 &mut self._static_render_elements,
                 &mut self._static_shadow_render_elements,
@@ -1645,6 +1665,7 @@ impl<'a> SceneManager<'a> {
                 RenderObjectType::Skeletal,
                 &main_camera,
                 &main_light,
+                shadow_point_lights,
                 &self._skeletal_render_object_map,
                 &mut self._skeletal_render_elements,
                 &mut self._skeletal_shadow_render_elements,

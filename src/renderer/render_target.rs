@@ -35,6 +35,7 @@ pub enum RenderTargetType {
     LightShaft,
     ShadowAO,
     Shadow,
+    PointLightShadow,
     CaptureNormalMap,
     CaptureHeightMap,
     SSR,
@@ -304,6 +305,14 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
             _texture_name: RenderTargetType::Shadow.to_string(),
             _texture_width: constants::get_shadow_map_size(),
             _texture_height: constants::get_shadow_map_size(),
+            _texture_format: vk::Format::D32_SFLOAT,
+            _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            ..Default::default()
+        },
+        TextureCreateInfo {
+            _texture_name: RenderTargetType::PointLightShadow.to_string(),
+            _texture_width: constants::POINT_LIGHT_SHADOW_ATLAS_WIDTH,
+            _texture_height: constants::POINT_LIGHT_SHADOW_ATLAS_HEIGHT,
             _texture_format: vk::Format::D32_SFLOAT,
             _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
             ..Default::default()

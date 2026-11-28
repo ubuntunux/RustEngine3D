@@ -15,9 +15,9 @@ use crate::renderer::push_constants::{
 };
 use crate::renderer::render_context::{
     RenderContext_Bloom, RenderContext_ClearRenderTargets, RenderContext_CompositeGBuffer,
-    RenderContext_HierarchicalMinZ, RenderContext_LightProbe, RenderContext_RenderFinal,
-    RenderContext_SceneColorDownSampling, RenderContext_ShadowAO, RenderContext_TAA, RenderContext_TAA_Simple,
-    RenderContext_VolumetricFog,
+    RenderContext_HierarchicalMinZ, RenderContext_LightProbe, RenderContext_PointLightShadow,
+    RenderContext_RenderFinal, RenderContext_SceneColorDownSampling, RenderContext_ShadowAO, RenderContext_TAA,
+    RenderContext_TAA_Simple, RenderContext_VolumetricFog,
 };
 use crate::renderer::render_target::{self, RenderTargetType};
 use crate::renderer::renderer_context::RendererContext;
@@ -165,6 +165,27 @@ impl ColorGradingLut {
     }
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumCount, EnumIter, FromRepr, Default,
+)]
+#[repr(usize)]
+pub enum PointLightShadowMode {
+    None = 0,
+    #[default]
+    ContactShadow = 1,
+    DualParaboloidShadow = 2,
+}
+
+impl PointLightShadowMode {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            PointLightShadowMode::None => "None",
+            PointLightShadowMode::ContactShadow => "Contact Shadow",
+            PointLightShadowMode::DualParaboloidShadow => "Dual Paraboloid Shadow",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RenderOption {
     RenderSSR = 1 << 0,
@@ -188,6 +209,7 @@ pub enum RenderOption {
     RenderStylizedOutline = 1 << 18,
     RenderVolumetricFog = 1 << 19,
     RenderLocalContactShadow = 1 << 20,
+    RenderPointLightDPSM = 1 << 21,
     ALL = 0xffffffff,
 }
 
@@ -210,6 +232,7 @@ pub struct RendererData<'a> {
     pub _render_context_ssgi: RenderContext_TAA_Simple<'a>,
     pub _render_context_composite_gbuffer: RenderContext_CompositeGBuffer,
     pub _render_context_volumetric_fog: RenderContext_VolumetricFog,
+    pub _render_context_point_light_shadow: RenderContext_PointLightShadow<'a>,
     pub _render_context_render_final: RenderContext_RenderFinal,
     pub _render_context_clear_render_targets: RenderContext_ClearRenderTargets<'a>,
     pub _render_context_light_probe: RenderContext_LightProbe<'a>,
@@ -340,6 +363,14 @@ impl<'a> RendererData<'a> {
             engine_resources,
             self._render_target_data_map.get(&RenderTargetType::VolumetricFogInject).as_ref().unwrap(),
             self._render_target_data_map.get(&RenderTargetType::VolumetricFogInjectPrev).as_ref().unwrap(),
+        );
+
+        // Dual-Paraboloid Point Light Shadow
+        self._render_context_point_light_shadow.initialize(
+            device,
+            debug_utils_device,
+            engine_resources,
+            self._render_target_data_map.get(&RenderTargetType::PointLightShadow).as_ref().unwrap(),
         );
 
         // Render Final (Color Grading LUT descriptors)
@@ -518,6 +549,7 @@ impl<'a> RendererData<'a> {
         self._render_context_ssgi.destroy(device);
         self._render_context_composite_gbuffer.destroy(device);
         self._render_context_volumetric_fog.destroy();
+        self._render_context_point_light_shadow.destroy(device);
         self._render_context_render_final.destroy(device);
         self._render_context_clear_render_targets.destroy(device);
         self._render_context_light_probe.destroy(device);
@@ -733,6 +765,7 @@ impl<'a> RendererData<'a> {
             _render_context_ssgi: RenderContext_TAA_Simple::default(),
             _render_context_composite_gbuffer: RenderContext_CompositeGBuffer::default(),
             _render_context_volumetric_fog: RenderContext_VolumetricFog::default(),
+            _render_context_point_light_shadow: RenderContext_PointLightShadow::default(),
             _render_context_render_final: RenderContext_RenderFinal::default(),
             _render_context_clear_render_targets: RenderContext_ClearRenderTargets::default(),
             _render_context_light_probe: RenderContext_LightProbe::default(),
@@ -1041,6 +1074,21 @@ impl<'a> RendererData<'a> {
                 vk::ImageLayout::GENERAL,
                 &clear_identity_transmittance,
                 &[fog_subresource_range],
+            );
+            let point_shadow_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let clear_depth_zero = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
+            renderer_context.get_device().cmd_clear_depth_stencil_image(
+                command_buffer,
+                self.get_render_target(RenderTargetType::PointLightShadow)._image,
+                vk::ImageLayout::GENERAL,
+                &clear_depth_zero,
+                &[point_shadow_range],
             );
         }
         let clear_barrier = vk::MemoryBarrier::default()
@@ -1479,6 +1527,7 @@ impl<'a> RendererData<'a> {
             render_pass_name,
             render_elements,
             None,
+            None,
         );
     }
 
@@ -1490,6 +1539,7 @@ impl<'a> RendererData<'a> {
         render_pass_name: &str,
         render_elements: &Vec<RenderElementData>,
         custom_viewport_scissor: Option<(vk::Viewport, vk::Rect2D)>,
+        custom_framebuffer: Option<&crate::vulkan_context::framebuffer::FramebufferData<'a>>,
     ) {
         if 0 == render_elements.len() {
             return;
@@ -1525,7 +1575,7 @@ impl<'a> RendererData<'a> {
                             swapchain_index,
                             render_pass_data,
                             pipeline_data,
-                            None,
+                            custom_framebuffer,
                         );
                         if let Some((viewport, scissor)) = custom_viewport_scissor {
                             renderer_context.set_viewport_and_scissor(command_buffer, viewport, scissor);
@@ -2436,6 +2486,7 @@ impl<'a> RendererData<'a> {
                     render_shadow::get_render_pass_name(RenderObjectType::Static),
                     &static_shadow_render_elements,
                     Some((viewport, scissor)),
+                    None,
                 );
                 self.render_solid_object_with_viewport(
                     renderer_context,
@@ -2444,6 +2495,7 @@ impl<'a> RendererData<'a> {
                     render_shadow::get_render_pass_name(RenderObjectType::Skeletal),
                     &skeletal_shadow_render_elements,
                     Some((viewport, scissor)),
+                    None,
                 );
             }
 
@@ -2460,6 +2512,159 @@ impl<'a> RendererData<'a> {
                 &[],
                 &[],
             );
+        }
+
+        // render Dual-Paraboloid Point Light Shadow Atlas (up to 4 closest point lights x 2 hemispheres)
+        if self.has_render_option(RenderOption::RenderPointLightDPSM) {
+            let dpsm_light_count =
+                (scene_manager.get_render_point_light_count().max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS);
+            if dpsm_light_count > 0 {
+                let _label_dpsm = ScopedDebugLabel::create_scoped_cmd_label(
+                    renderer_context.get_debug_utils(),
+                    command_buffer,
+                    "render_point_light_shadow_dpsm",
+                );
+
+                // Clear the 2048x1024 D32_SFLOAT dual-paraboloid atlas to Reverse-Z far (0.0)
+                let point_shadow_target = self.get_render_target(RenderTargetType::PointLightShadow);
+                let clear_range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
+                unsafe {
+                    renderer_context.get_device().cmd_clear_depth_stencil_image(
+                        command_buffer,
+                        point_shadow_target._image,
+                        vk::ImageLayout::GENERAL,
+                        &clear_depth,
+                        &[clear_range],
+                    );
+                }
+                let clear_to_depth_barrier =
+                    vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(
+                        vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    );
+                renderer_context.pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::DependencyFlags::empty(),
+                    &[clear_to_depth_barrier],
+                    &[],
+                    &[],
+                );
+
+                let tile_w = (point_shadow_target._image_width / constants::MAX_SHADOW_POINT_LIGHTS as u32).max(1);
+                let tile_h = (point_shadow_target._image_height / 2).max(1);
+                let light_buffer = self.get_shader_buffer_data(&ShaderBufferDataType::LightData);
+                let dpsm_offset =
+                    std::mem::offset_of!(crate::scene::light::LightData, _dpsm_light_pos_radius) as vk::DeviceSize;
+                let render_point_lights = scene_manager.get_render_point_lights();
+                let static_fb = self._render_context_point_light_shadow._static_framebuffer_data.as_ref();
+                let skeletal_fb = self._render_context_point_light_shadow._skeletal_framebuffer_data.as_ref();
+
+                #[repr(C)]
+                struct DpsmUniformUpdate {
+                    _light_pos_radius: [f32; 4],
+                    _params: [i32; 4],
+                }
+
+                for light_idx in 0..dpsm_light_count {
+                    let pl = &render_point_lights._point_light_data[light_idx];
+                    for hemi in 0..2u32 {
+                        let viewport = vk::Viewport {
+                            x: (light_idx as u32 * tile_w) as f32,
+                            y: (hemi * tile_h) as f32,
+                            width: tile_w as f32,
+                            height: tile_h as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        };
+                        let scissor = vk::Rect2D {
+                            offset: vk::Offset2D {
+                                x: (light_idx as u32 * tile_w) as i32,
+                                y: (hemi * tile_h) as i32,
+                            },
+                            extent: vk::Extent2D {
+                                width: tile_w,
+                                height: tile_h,
+                            },
+                        };
+
+                        let update_payload = DpsmUniformUpdate {
+                            _light_pos_radius: [
+                                pl._light_position.x,
+                                pl._light_position.y,
+                                pl._light_position.z,
+                                pl._radius.max(0.1),
+                            ],
+                            _params: [1, hemi as i32, dpsm_light_count as i32, 0],
+                        };
+                        renderer_context.update_shader_buffer_bytes_at_offset(
+                            command_buffer,
+                            swapchain_index,
+                            light_buffer,
+                            dpsm_offset,
+                            crate::utilities::system::convert_to_bytes(&update_payload),
+                        );
+
+                        if static_fb.is_some() {
+                            self.render_solid_object_with_viewport(
+                                renderer_context,
+                                command_buffer,
+                                swapchain_index,
+                                render_shadow::get_render_pass_name(RenderObjectType::Static),
+                                &static_shadow_render_elements,
+                                Some((viewport, scissor)),
+                                static_fb,
+                            );
+                        }
+                        if skeletal_fb.is_some() {
+                            self.render_solid_object_with_viewport(
+                                renderer_context,
+                                command_buffer,
+                                swapchain_index,
+                                render_shadow::get_render_pass_name(RenderObjectType::Skeletal),
+                                &skeletal_shadow_render_elements,
+                                Some((viewport, scissor)),
+                                skeletal_fb,
+                            );
+                        }
+                    }
+                }
+
+                // Clear active DPSM write flag while keeping active shadow point light count in _dpsm_params.z
+                let final_payload = DpsmUniformUpdate {
+                    _light_pos_radius: [0.0, 0.0, 0.0, 1.0],
+                    _params: [0, 0, dpsm_light_count as i32, 0],
+                };
+                renderer_context.update_shader_buffer_bytes_at_offset(
+                    command_buffer,
+                    swapchain_index,
+                    light_buffer,
+                    dpsm_offset,
+                    crate::utilities::system::convert_to_bytes(&final_payload),
+                );
+
+                // Ensure DPSM atlas writes are visible to fragment & volumetric fog compute shaders
+                let dpsm_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                renderer_context.pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[dpsm_barrier],
+                    &[],
+                    &[],
+                );
+            }
         }
 
         // fft-simulation

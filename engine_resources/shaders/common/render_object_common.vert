@@ -79,8 +79,28 @@ void main() {
     out_vertex_output._projection_pos_prev = view_constants.VIEW_ORIGIN_PROJECTION_PREV_JITTER * vec4(relative_pos_prev, 1.0);
     out_vertex_output._projection_pos = view_constants.VIEW_ORIGIN_PROJECTION_JITTER * vec4(relative_pos, 1.0);
 #elif (RenderMode_Shadow == RenderMode)
-    int cascade_idx = clamp(light_data.ACTIVE_SHADOW_CASCADE, 0, CSM_CASCADE_COUNT - 1);
-    out_vertex_output._projection_pos = light_data.CSM_VIEW_PROJECTIONS[cascade_idx] * vec4(relative_pos + view_constants.CAMERA_POSITION, 1.0);
+    vec3 world_pos = relative_pos + view_constants.CAMERA_POSITION;
+    if (light_data.DPSM_PARAMS.x != 0)
+    {
+        vec3 light_pos = light_data.DPSM_LIGHT_POS_RADIUS.xyz;
+        float light_radius = max(light_data.DPSM_LIGHT_POS_RADIUS.w, 0.001);
+        float hemi_sign = (light_data.DPSM_PARAMS.y == 0) ? 1.0 : -1.0;
+        vec3 L = world_pos - light_pos;
+        // 180-deg Y-axis rotation for back hemisphere preserves triangle winding (det = +1)
+        L.x *= hemi_sign;
+        L.z *= hemi_sign;
+        float dist = length(L);
+        vec3 dir = L / max(dist, 1e-5);
+        float denom = max(dir.z + 1.0, 0.05);
+        vec2 p_xy = vec2(dir.x / denom, -dir.y / denom);
+        float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
+        out_vertex_output._projection_pos = vec4(p_xy, rev_z, 1.0);
+    }
+    else
+    {
+        int cascade_idx = clamp(light_data.ACTIVE_SHADOW_CASCADE, 0, CSM_CASCADE_COUNT - 1);
+        out_vertex_output._projection_pos = light_data.CSM_VIEW_PROJECTIONS[cascade_idx] * vec4(world_pos, 1.0);
+    }
 #elif (RenderMode_CaptureHeightMap == RenderMode)
     out_vertex_output._projection_pos = view_constants.CAPTURE_HEIGHT_MAP_VIEW_PROJECTION * vec4(relative_pos + view_constants.CAMERA_POSITION, 1.0);
 #endif

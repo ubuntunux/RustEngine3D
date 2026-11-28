@@ -100,6 +100,13 @@ pub fn get_render_pass_data_create_info(_renderer_data: &RendererData) -> Render
                     _descriptor_shader_stage: vk::ShaderStageFlags::COMPUTE,
                     ..Default::default()
                 },
+                DescriptorDataCreateInfo {
+                    _descriptor_binding_index: 11,
+                    _descriptor_name: enum_to_string(&RenderTargetType::PointLightShadow),
+                    _descriptor_resource_type: DescriptorResourceType::RenderTarget,
+                    _descriptor_shader_stage: vk::ShaderStageFlags::COMPUTE,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         },

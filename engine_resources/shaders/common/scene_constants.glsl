@@ -36,6 +36,7 @@
 #define MAX_BONES_PER_VERTEX 4
 #define MAX_TRANSFORM_COUNT 65536 // MAX_TRANSFORM_COUNT must match with constants.rs
 #define CSM_CASCADE_COUNT 4
+#define MAX_SHADOW_POINT_LIGHTS 4
 #define MAX_SPOT_LIGHTS 16
 #define MAX_LOCAL_LIGHT_PROBES 16
 #define VOLUMETRIC_FOG_GRID_WIDTH 160
@@ -91,6 +92,7 @@ const uint RenderOption_RenderDepthOfField = 1u << 17u;
 const uint RenderOption_RenderStylizedOutline = 1u << 18u;
 const uint RenderOption_RenderVolumetricFog = 1u << 19u;
 const uint RenderOption_RenderLocalContactShadow = 1u << 20u;
+const uint RenderOption_RenderPointLightDPSM = 1u << 21u;
 
 // uniform_buffer_data_list.rs - struct SceneConstants
 struct SCENE_CONSTANTS
@@ -173,6 +175,8 @@ struct LIGHT_DATA
     mat4 INV_CSM_VIEW_PROJECTIONS[CSM_CASCADE_COUNT];
     vec4 CSM_SPLIT_DISTANCES;
     vec4 CSM_ATLAS_RECTS[CSM_CASCADE_COUNT];
+    vec4 DPSM_LIGHT_POS_RADIUS;
+    ivec4 DPSM_PARAMS;
 };
 
 // light.rs - struct PointLightData

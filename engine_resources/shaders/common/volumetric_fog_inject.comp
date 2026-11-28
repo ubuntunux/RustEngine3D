@@ -38,6 +38,7 @@ layout(binding = 7) uniform samplerCube texture_probe;
 layout(binding = 8) uniform sampler3D textureFogHistory;
 layout(binding = 9, rgba16f) writeonly uniform image3D imageFogOut;
 layout(binding = 10) uniform sampler3D texture_cloud;
+layout(binding = 11) uniform sampler2D texturePointLightShadow;
 
 float henyey_greenstein_phase(float cos_theta, float g)
 {
@@ -134,6 +135,8 @@ void main()
     float local_light_density_boost = 0.0;
 
     int point_count = min(MAX_POINT_LIGHTS, scene_constants.RENDER_POINT_LIGHT_COUNT);
+    bool enable_point_dpsm = (scene_constants.RENDER_OPTION & RenderOption_RenderPointLightDPSM) != 0u;
+    int dpsm_count = enable_point_dpsm ? clamp(light_data.DPSM_PARAMS.z, 0, MAX_SHADOW_POINT_LIGHTS) : 0;
     for (int i = 0; i < point_count; ++i)
     {
         POINT_LIGHT_DATA pl = point_lights.point_light_data[i];
@@ -146,8 +149,11 @@ void main()
             float win = saturate(1.0 - ratio * ratio * ratio * ratio);
             win *= win;
             float atten = win / (1.0 + dist * dist * 0.35);
+            float pl_vis = (enable_point_dpsm && i < dpsm_count)
+                ? get_point_light_shadow_dpsm_fast(world_pos, pl.LIGHT_POSITION, pl.RADIUS, i, texturePointLightShadow)
+                : 1.0;
             float phase = henyey_greenstein_phase(dot(view_dir, l_dir), 0.35);
-            local_inscatter += pl.LIGHT_COLOR * atten * phase * 2.2;
+            local_inscatter += pl.LIGHT_COLOR * atten * pl_vis * phase * 2.2;
             local_light_density_boost = max(local_light_density_boost, atten * 0.0015 * fog_intensity);
         }
     }

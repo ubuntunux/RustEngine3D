@@ -111,7 +111,7 @@ impl<'a> Default for FFTOcean<'a> {
             _omega: OMEGA,
             _amplitude: AMPLITUDE,
             _simulation_wind: 1.0,
-            _simulation_amplitude: 3.0,
+            _simulation_amplitude: 2.0,
             _simulation_scale: simulation_scale,
             _is_render_ocean: true,
             _acc_time: 0.0,

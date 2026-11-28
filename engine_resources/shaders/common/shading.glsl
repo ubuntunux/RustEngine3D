@@ -490,6 +490,103 @@ float volumetric_fog_slice_to_linear_depth(float slice_norm)
     return VOLUMETRIC_FOG_NEAR * pow(VOLUMETRIC_FOG_FAR / VOLUMETRIC_FOG_NEAR, saturate(slice_norm));
 }
 
+// Dual-Paraboloid Point Light Shadow Map (DPSM) sampling (4 lights x 2 hemispheres Reverse-Z atlas)
+float get_point_light_shadow_dpsm(
+    const in ivec2 screen_pos,
+    const in vec3 world_position,
+    const in vec3 N,
+    const in vec3 light_pos,
+    const float light_radius,
+    const int slot_idx,
+    sampler2D texture_point_light_shadow
+)
+{
+    vec3 to_surf = world_position - light_pos;
+    float raw_dist = length(to_surf);
+    if (raw_dist >= light_radius || raw_dist < 0.001)
+    {
+        return 1.0;
+    }
+
+    // Normal-offset bias suppresses shadow acne on grazing slopes without light leaking
+    vec3 biased_pos = world_position + N * (0.025 + raw_dist * 0.012);
+    vec3 L = biased_pos - light_pos;
+    float dist = length(L);
+    if (dist >= light_radius)
+    {
+        return 1.0;
+    }
+
+    int hemi = (L.z >= 0.0) ? 0 : 1;
+    float hemi_sign = (hemi == 0) ? 1.0 : -1.0;
+    L.x *= hemi_sign;
+    L.z *= hemi_sign;
+    vec3 dir = L / max(dist, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 tile_uv = vec2(dir.x / denom, -dir.y / denom) * 0.5 + 0.5;
+
+    const float tile_w = 1.0 / float(MAX_SHADOW_POINT_LIGHTS);
+    const vec4 atlas_rect = vec4(float(slot_idx) * tile_w, float(hemi) * 0.5, tile_w, 0.5);
+    const vec2 texel_size = 1.0 / max(vec2(textureSize(texture_point_light_shadow, 0)), vec2(1.0));
+    const vec2 tile_min = atlas_rect.xy + texel_size * 1.5;
+    const vec2 tile_max = atlas_rect.xy + atlas_rect.zw - texel_size * 1.5;
+    const vec2 base_uv = atlas_rect.xy + tile_uv * atlas_rect.zw;
+
+    const float receiver_rev_z = 1.0 - (dist / max(light_radius, 0.001));
+    const float depth_bias = 0.0035;
+    const vec2 filter_radius = texel_size * 2.25;
+    const float rot_angle = interleaved_gradient_noise(screen_pos + ivec2(slot_idx * 19, hemi * 31)) * TWO_PI;
+    const float cs = cos(rot_angle);
+    const float sn = sin(rot_angle);
+    const mat2 rot = mat2(cs, -sn, sn, cs);
+
+    const int DPSM_SAMPLES = 8;
+    float lit = 0.0;
+    for (int i = 0; i < DPSM_SAMPLES; ++i)
+    {
+        vec2 offset = rot * PoissonSamples[(i * 2) % PoissonSampleCount];
+        vec2 sample_uv = clamp(base_uv + offset * filter_radius, tile_min, tile_max);
+        float sample_depth = textureLod(texture_point_light_shadow, sample_uv, 0.0).x;
+        lit += (receiver_rev_z < (sample_depth - depth_bias)) ? 0.0 : 1.0;
+    }
+    return saturate(lit / float(DPSM_SAMPLES));
+}
+
+// Fast single-tap DPSM visibility for 3D Froxel Volumetric Fog point light scattering
+float get_point_light_shadow_dpsm_fast(
+    const in vec3 world_position,
+    const in vec3 light_pos,
+    const float light_radius,
+    const int slot_idx,
+    sampler2D texture_point_light_shadow
+)
+{
+    vec3 L = world_position - light_pos;
+    float dist = length(L);
+    if (dist >= light_radius || dist < 0.001)
+    {
+        return 1.0;
+    }
+    int hemi = (L.z >= 0.0) ? 0 : 1;
+    float hemi_sign = (hemi == 0) ? 1.0 : -1.0;
+    L.x *= hemi_sign;
+    L.z *= hemi_sign;
+    vec3 dir = L / max(dist, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 tile_uv = vec2(dir.x / denom, -dir.y / denom) * 0.5 + 0.5;
+
+    const float tile_w = 1.0 / float(MAX_SHADOW_POINT_LIGHTS);
+    const vec4 atlas_rect = vec4(float(slot_idx) * tile_w, float(hemi) * 0.5, tile_w, 0.5);
+    const vec2 texel_size = 1.0 / max(vec2(textureSize(texture_point_light_shadow, 0)), vec2(1.0));
+    const vec2 tile_min = atlas_rect.xy + texel_size * 1.5;
+    const vec2 tile_max = atlas_rect.xy + atlas_rect.zw - texel_size * 1.5;
+    vec2 sample_uv = clamp(atlas_rect.xy + tile_uv * atlas_rect.zw, tile_min, tile_max);
+
+    float receiver_rev_z = 1.0 - (dist / max(light_radius, 0.001));
+    float sample_depth = textureLod(texture_point_light_shadow, sample_uv, 0.0).x;
+    return (receiver_rev_z < (sample_depth - 0.006)) ? 0.0 : 1.0;
+}
+
 // Screen-Space Contact Shadow ray march toward a local point/spot light
 float compute_local_light_contact_shadow(
     const in VIEW_CONSTANTS view_constants,
@@ -875,6 +972,7 @@ vec4 surface_shading(
     , const in LOCAL_LIGHTING_DATA local_lighting_data
     , const in sampler2D texture_scene_depth
     , const in sampler3D texture_volumetric_fog
+    , const in sampler2D texture_point_light_shadow
 #endif
 )
 {
@@ -1153,9 +1251,11 @@ vec4 surface_shading(
     diffuse_light *= inv_sea_ratio;
     specular_light *= inv_sea_ratio;
 
-    // Point Lights (physical inverse-square attenuation with smooth radius window + Screen-Space Contact Shadows)
+    // Point Lights (physical inverse-square attenuation + Contact Shadow or Dual-Paraboloid Shadow Map)
     const int light_count = min(MAX_POINT_LIGHTS, scene_constants.RENDER_POINT_LIGHT_COUNT);
     const bool enable_local_contact_shadow = (scene_constants.RENDER_OPTION & RenderOption_RenderLocalContactShadow) != 0u;
+    const bool enable_point_light_dpsm = (scene_constants.RENDER_OPTION & RenderOption_RenderPointLightDPSM) != 0u;
+    const int dpsm_shadow_count = enable_point_light_dpsm ? clamp(light_data.DPSM_PARAMS.z, 0, MAX_SHADOW_POINT_LIGHTS) : 0;
     int point_contact_shadow_budget = 4;
     for(int i = 0; i < light_count; ++i)
     {
@@ -1176,7 +1276,19 @@ vec4 surface_shading(
 
                 float local_shadow = 1.0;
 #ifdef ENABLE_DEFERRED_LIGHTING_AND_FOG
-                if (enable_local_contact_shadow && point_contact_shadow_budget > 0 && point_light_attenuation > 0.015)
+                if (enable_point_light_dpsm && i < dpsm_shadow_count)
+                {
+                    local_shadow = get_point_light_shadow_dpsm(
+                        frag_pixel_pos,
+                        world_position,
+                        N,
+                        point_lights.point_light_data[i].LIGHT_POSITION,
+                        point_light_radius,
+                        i,
+                        texture_point_light_shadow
+                    );
+                }
+                else if (enable_local_contact_shadow && point_contact_shadow_budget > 0 && point_light_attenuation > 0.015)
                 {
                     local_shadow = compute_local_light_contact_shadow(
                         view_constants,

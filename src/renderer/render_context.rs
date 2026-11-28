@@ -11,9 +11,10 @@ use crate::render_pass::common::{
     composite_gbuffer, downsampling, generate_min_z, render_bloom, render_copy, render_final, render_gaussian_blur,
     render_taa, render_volumetric_fog,
 };
+use crate::render_pass::render_object::render_shadow;
 use crate::renderer::push_constants::PushConstant_BloomHighlight;
 use crate::renderer::render_target::RenderTargetType;
-use crate::renderer::renderer_data::ColorGradingLut;
+use crate::renderer::renderer_data::{ColorGradingLut, RenderObjectType};
 use crate::renderer::shader_buffer_data::ShadowAOConstants;
 use crate::renderer::utility;
 use crate::renderer::utility::DescriptorResourceInfoBySemantic;
@@ -1297,5 +1298,67 @@ impl RenderContext_VolumetricFog {
         self._inject_descriptor_sets[1].clear();
         self._integrate_descriptor_sets[0].clear();
         self._integrate_descriptor_sets[1].clear();
+    }
+}
+
+#[derive(Clone, Default)]
+#[allow(non_camel_case_types)]
+pub struct RenderContext_PointLightShadow<'a> {
+    pub _static_framebuffer_data: Option<FramebufferData<'a>>,
+    pub _skeletal_framebuffer_data: Option<FramebufferData<'a>>,
+}
+
+impl<'a> RenderContext_PointLightShadow<'a> {
+    pub fn initialize(
+        &mut self,
+        device: &Device,
+        debug_utils_device: &ext::debug_utils::Device,
+        engine_resources: &EngineResources<'a>,
+        texture_point_light_shadow: &TextureData,
+    ) {
+        let static_fb_info = framebuffer::create_framebuffer_data_create_info(
+            &[],
+            &[RenderTargetInfo {
+                _texture_data: texture_point_light_shadow,
+                _target_layer: 0,
+                _target_mip_level: 0,
+                _clear_value: Some(vulkan_context::get_depth_stencil_clear_value(0.0, 0)),
+            }],
+            &[],
+        );
+        let skeletal_fb_info = static_fb_info.clone();
+
+        let static_rp = engine_resources
+            .get_render_pass_data(render_shadow::get_render_pass_name(RenderObjectType::Static))
+            .borrow()
+            ._render_pass;
+        let skeletal_rp = engine_resources
+            .get_render_pass_data(render_shadow::get_render_pass_name(RenderObjectType::Skeletal))
+            .borrow()
+            ._render_pass;
+
+        self._static_framebuffer_data = Some(framebuffer::create_framebuffer_data(
+            device,
+            debug_utils_device,
+            static_rp,
+            "point_light_shadow_static",
+            static_fb_info,
+        ));
+        self._skeletal_framebuffer_data = Some(framebuffer::create_framebuffer_data(
+            device,
+            debug_utils_device,
+            skeletal_rp,
+            "point_light_shadow_skeletal",
+            skeletal_fb_info,
+        ));
+    }
+
+    pub fn destroy(&mut self, device: &Device) {
+        if let Some(fb) = self._static_framebuffer_data.take() {
+            framebuffer::destroy_framebuffer_data(device, &fb);
+        }
+        if let Some(fb) = self._skeletal_framebuffer_data.take() {
+            framebuffer::destroy_framebuffer_data(device, &fb);
+        }
     }
 }

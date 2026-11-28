@@ -55,25 +55,55 @@ void main()
     vec2 dux = abs(ux - u) * 2.0;
     vec2 duy = abs(uy - u) * 2.0;
 
-    vec3 dP = vec3(0.0);
-    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.x, 0.0), dux / pushConstant._simulation_size.x, duy / pushConstant._simulation_size.x).x;
-    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.y, 0.0), dux / pushConstant._simulation_size.y, duy / pushConstant._simulation_size.y).y;
-    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.z, 0.0), dux / pushConstant._simulation_size.z, duy / pushConstant._simulation_size.z).z;
-    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.w, 0.0), dux / pushConstant._simulation_size.w, duy / pushConstant._simulation_size.w).w;
+    bool is_under_water = view_constants.CAMERA_POSITION.y < scene_constants.SEA_HEIGHT;
+    float vertex_water_depth = OCEAN_ATTEN_MAX_DEPTH;
+    if (!is_under_water)
+    {
+        vec4 base_proj_pos = view_constants.VIEW_ORIGIN_PROJECTION_JITTER * vec4(relative_pos, 1.0);
+        if (base_proj_pos.w > 0.0)
+        {
+            vec2 base_screen_uv = (base_proj_pos.xy / base_proj_pos.w) * 0.5 + 0.5;
+            vec2 tap_offset = pushConstant._cell_size * 0.75;
+            float d_center = sample_scene_water_depth(base_screen_uv, dist, is_under_water);
+            float d_l = sample_scene_water_depth(base_screen_uv + vec2(-tap_offset.x, 0.0), dist, is_under_water);
+            float d_r = sample_scene_water_depth(base_screen_uv + vec2(tap_offset.x, 0.0), dist, is_under_water);
+            float d_u = sample_scene_water_depth(base_screen_uv + vec2(0.0, -tap_offset.y), dist, is_under_water);
+            float d_d = sample_scene_water_depth(base_screen_uv + vec2(0.0, tap_offset.y), dist, is_under_water);
+            float d_min = min(d_center, min(min(d_l, d_r), min(d_u, d_d)));
+            vertex_water_depth = mix(d_center, d_min, 0.65);
+        }
+    }
 
-    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.x, 3.0), dux / pushConstant._simulation_size.x, duy / pushConstant._simulation_size.x).xy;
-    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.y, 3.0), dux / pushConstant._simulation_size.y, duy / pushConstant._simulation_size.y).zw;
-    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.z, 4.0), dux / pushConstant._simulation_size.z, duy / pushConstant._simulation_size.z).xy;
-    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.w, 4.0), dux / pushConstant._simulation_size.w, duy / pushConstant._simulation_size.w).zw;
+    vec4 wave_atten = compute_wave_depth_attenuation(vertex_water_depth);
+    float choppy_atten = smoothstep(0.4, 4.0, vertex_water_depth);
+
+    vec3 dP = vec3(0.0);
+    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.x, 0.0), dux / pushConstant._simulation_size.x, duy / pushConstant._simulation_size.x).x * wave_atten.x;
+    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.y, 0.0), dux / pushConstant._simulation_size.y, duy / pushConstant._simulation_size.y).y * wave_atten.y;
+    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.z, 0.0), dux / pushConstant._simulation_size.z, duy / pushConstant._simulation_size.z).z * wave_atten.z;
+    dP.y += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.w, 0.0), dux / pushConstant._simulation_size.w, duy / pushConstant._simulation_size.w).w * wave_atten.w;
+
+    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.x, 3.0), dux / pushConstant._simulation_size.x, duy / pushConstant._simulation_size.x).xy * (wave_atten.x * choppy_atten);
+    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.y, 3.0), dux / pushConstant._simulation_size.y, duy / pushConstant._simulation_size.y).zw * (wave_atten.y * choppy_atten);
+    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.z, 4.0), dux / pushConstant._simulation_size.z, duy / pushConstant._simulation_size.z).xy * (wave_atten.z * choppy_atten);
+    dP.xz += textureGrad(fftWavesSampler, vec3(u / pushConstant._simulation_size.w, 4.0), dux / pushConstant._simulation_size.w, duy / pushConstant._simulation_size.w).zw * (wave_atten.w * choppy_atten);
+
+    vec3 wave_disp = dP * pushConstant._simulation_amplitude;
+    if (!is_under_water && vertex_water_depth < OCEAN_ATTEN_MAX_DEPTH)
+    {
+        // Shallow-water breaking height cap (prevents crests from penetrating sloping beaches)
+        float max_wave_height = vertex_water_depth * 0.28;
+        wave_disp.y = clamp(wave_disp.y, -max_wave_height, max_wave_height);
+    }
 
     vec3 vertex_normal = vec3(-dP.x, dP.y * 0.5 + 0.5, -dP.z);
-    vertex_normal = safe_normalize(mix(vec3(0.0, 1.0, 0.0), vertex_normal, saturate(pushConstant._simulation_amplitude)));
+    vertex_normal = safe_normalize(mix(vec3(0.0, 1.0, 0.0), vertex_normal, saturate(pushConstant._simulation_amplitude) * smoothstep(0.0, 1.5, vertex_water_depth)));
 
-    world_pos += dP * pushConstant._simulation_amplitude;
+    world_pos += wave_disp;
     relative_pos = world_pos - view_constants.CAMERA_POSITION.xyz;
 
     vec3 eye_direction = normalize(relative_pos);
-    vec4 proj_pos = view_constants.VIEW_PROJECTION * vec4(world_pos.xyz, 1.0);
+    vec4 proj_pos = view_constants.VIEW_ORIGIN_PROJECTION_JITTER * vec4(relative_pos, 1.0);
 
     // water line
     float screen_fade = 1.0f - saturate(ceil(max(abs(inPosition.x), abs(inPosition.y)) - 0.999f));
@@ -127,7 +157,7 @@ void main()
     vs_output.shadow_factor = shadow_factor;
     vs_output.vertex_noise = vertex_noise;
     vs_output.screen_fade = screen_fade;
-    vs_output.wave_offset = dP;
+    vs_output.wave_offset = wave_disp;
     vs_output.vertex_normal = vertex_normal;
     vs_output.relative_pos = relative_pos;
     vs_output.proj_pos = proj_pos;

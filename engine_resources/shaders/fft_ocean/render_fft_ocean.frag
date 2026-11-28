@@ -14,35 +14,51 @@ layout (location = 0) out vec4 fs_output;
 void main()
 {
     vec2 uv = vs_output.uvs.xy;
-    vec2 fft_uv = vs_output.uvs.zw;
     vec2 screen_texcoord = (vs_output.proj_pos.xy / vs_output.proj_pos.w) * 0.5 + 0.5;
+    vec2 clamped_screen_uv = clamp(screen_texcoord, vec2(0.001), vec2(0.999));
     float screen_fade = pow(vs_output.screen_fade, 100.0f);
     vec3 relative_pos = vs_output.relative_pos;
     vec3 world_pos = relative_pos + view_constants.CAMERA_POSITION.xyz;
     float dist = length(relative_pos);
-    vec3 eye_vector = (0.0 < dist) ? (relative_pos / dist) : vec3(0, 1, 0);
+    vec3 eye_vector = (0.0 < dist) ? (relative_pos / dist) : vec3(0.0, 1.0, 0.0);
     float vertex_noise = vs_output.vertex_noise;
-    float device_depth = texture(texture_depth, screen_texcoord).x;
-    // fix scene_depth
-    vec3 view_center_ray = vec3(view_constants.VIEW_ORIGIN[0].z, view_constants.VIEW_ORIGIN[1].z, view_constants.VIEW_ORIGIN[2].z);
-    float view_ray_angle = dot(view_center_ray, eye_vector);
-    float scene_dist = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, device_depth) / view_ray_angle;
-    vec3 tempPos = eye_vector * scene_dist;
-    tempPos.xz = mix(relative_pos.xz, tempPos.xz, abs(eye_vector.y));
-    scene_dist = length(tempPos.xyz);
+    bool isUnderWater = view_constants.CAMERA_POSITION.y < scene_constants.SEA_HEIGHT;
+
+    // Reconstruct exact 3D opaque seabed position from SceneDepth (HierarchicalMinZ mip 0)
+    float device_depth = textureLod(texture_depth, clamped_screen_uv, 0.0).x;
+    bool has_scene_depth = device_depth > 0.0;
+    vec3 scene_relative_pos = has_scene_depth
+        ? relative_world_from_device_depth(
+            view_constants.INV_VIEW_ORIGIN_PROJECTION_JITTER,
+            clamped_screen_uv,
+            device_depth
+        ).xyz
+        : (eye_vector * (dist + OCEAN_DEEP_WATER_DEPTH));
+    float scene_dist = has_scene_depth ? length(scene_relative_pos) : (dist + OCEAN_DEEP_WATER_DEPTH);
+    float ray_depth_unrefracted = has_scene_depth ? max(0.0, scene_dist - dist) : OCEAN_DEEP_WATER_DEPTH;
+    float vertical_depth_unrefracted = has_scene_depth
+        ? max(0.0, world_pos.y - (scene_relative_pos.y + view_constants.CAMERA_POSITION.y))
+        : OCEAN_DEEP_WATER_DEPTH;
 
     vec3 sun_irradiance = vs_output.sun_irradiance;
     vec3 sky_irradiance = vs_output.sky_irradiance;
 
-    vec2 slopes = textureLod(fftWavesSampler, vec3(uv / pushConstant._simulation_size.x, 1.0), 0.0).xy;
-    slopes += textureLod(fftWavesSampler, vec3(uv / pushConstant._simulation_size.y, 1.0), 0.0).zw;
-    slopes += textureLod(fftWavesSampler, vec3(uv / pushConstant._simulation_size.z, 2.0), 0.0).xy;
-    slopes += textureLod(fftWavesSampler, vec3(uv / pushConstant._simulation_size.w, 2.0), 0.0).zw;
+    // Depth-attenuated FFT wave slopes (mipmapped to avoid distant specular aliasing)
+    float frag_atten_depth = isUnderWater ? OCEAN_ATTEN_MAX_DEPTH : min(vertical_depth_unrefracted, OCEAN_ATTEN_MAX_DEPTH);
+    vec4 slope_atten = compute_wave_depth_attenuation(frag_atten_depth);
+    // Keep subtle surface ripples even in very shallow water so it reads as moving liquid
+    slope_atten.w = mix(0.20, 1.0, slope_atten.w);
+
+    vec2 slopes = vec2(0.0);
+    slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.x, 1.0)).xy * slope_atten.x;
+    slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.y, 1.0)).zw * slope_atten.y;
+    slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.z, 2.0)).xy * slope_atten.z;
+    slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.w, 2.0)).zw * slope_atten.w;
 
     const vec3 V = -eye_vector;
     const vec3 vertex_normal = normalize(vs_output.vertex_normal);
-    const vec3 N = normalize(vec3(-slopes.x, 1.0, -slopes.y) + vertex_normal * 0.2);
-    const vec3 smooth_normal = normalize(vec3(-slopes.x, 1.0, -slopes.y) + vertex_normal * 0.5);
+    const vec3 N = normalize(vec3(-slopes.x, 1.0, -slopes.y) + vertex_normal * 0.15);
+    const vec3 smooth_normal = normalize(vec3(-slopes.x * 0.5, 1.0, -slopes.y * 0.5) + vertex_normal * 0.35);
     const vec3 L = -light_data.LIGHT_DIRECTION.xyz;
     const vec3 H = normalize(V + L);
     const float NoL = dot(N, L);
@@ -50,112 +66,147 @@ void main()
     const float NoV = clamp(dot(N, V), 0.001, 1.0);
     const float NoH = clamp(dot(N, H), 0.001, 1.0);
     const float VoH = clamp(dot(H, V), 0.001, 1.0);
-    const float VoL = clamp(dot(L, V), 0.001, 1.0);
-    const vec3 R = reflect(V, N);
-    const vec3 smoothR = reflect(V, smooth_normal);
-
-    // refract
-    vec2 reflected_screen_uv = screen_texcoord + N.xz * 0.05f;
-    float reflected_device_depth = texture(texture_depth, reflected_screen_uv).x;
-    float refracted_scene_dist = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, reflected_device_depth) / view_ray_angle;
-    float refracted_scene_dist_origin = refracted_scene_dist;
-    // fix refractedSceneDepth
-    tempPos = eye_vector * refracted_scene_dist;
-    tempPos.xz = mix(relative_pos.xz, tempPos.xz, abs(eye_vector.y));
-    refracted_scene_dist = length(tempPos.xyz);
-
-    float dist_diff = max(0.0f, max(scene_dist, refracted_scene_dist) - dist);
-
-    // groud pos
-    vec3 groundPos = world_pos + eye_vector * dist_diff + vec3(N.x, 0.0f, N.z) * 0.5f;
-
-    bool isUnderWater = view_constants.CAMERA_POSITION.y < scene_constants.SEA_HEIGHT;
-    float opacity = saturate(1.0 - exp(-dist_diff * 0.2)) * screen_fade;
-    float inv_opacity = 1.0f - opacity;
-
-    // Water Color
-    const vec3 sea_color_near = pow(vec3(15.0, 60.0, 45.0) / 255.0, vec3(2.2)) * 0.5;
-    const vec3 sea_color_far = pow(vec3(15.0, 60.0, 60.0) / 255.0, vec3(2.2)) * 0.5;
-    vec3 water_color = mix(sea_color_near, sea_color_far, saturate(1.0 - exp(-dist * 0.025)));
-
-    // Under Water
-    vec3 under_water_color = textureLod(texture_scene, (refracted_scene_dist <= dist) ? screen_texcoord : reflected_screen_uv, 0.0).xyz;
+    // Incident view ray is -V (= eye_vector); clamp upward slightly to avoid sampling below-horizon probe artifacts
+    vec3 R = reflect(-V, N);
+    vec3 smoothR = reflect(-V, smooth_normal);
+    if (!isUnderWater)
     {
-        // Under Water Caustic
-        if(false == isUnderWater)
+        R = normalize(vec3(R.x, max(R.y, 0.02), R.z));
+        smoothR = normalize(vec3(smoothR.x, max(smoothR.y, 0.02), smoothR.z));
+    }
+
+    // Depth-scaled screen-space refraction with foreground occluder rejection
+    float refract_strength = 0.025 * saturate(ray_depth_unrefracted * 0.6) / (1.0 + dist * 0.03);
+    vec2 refracted_screen_uv = clamp(clamped_screen_uv + N.xz * refract_strength, vec2(0.001), vec2(0.999));
+    float refracted_device_depth = textureLod(texture_depth, refracted_screen_uv, 0.0).x;
+    bool has_refracted_depth = refracted_device_depth > 0.0;
+    vec3 refracted_scene_rel = has_refracted_depth
+        ? relative_world_from_device_depth(
+            view_constants.INV_VIEW_ORIGIN_PROJECTION_JITTER,
+            refracted_screen_uv,
+            refracted_device_depth
+        ).xyz
+        : (eye_vector * (dist + OCEAN_DEEP_WATER_DEPTH));
+    float refracted_scene_dist = has_refracted_depth ? length(refracted_scene_rel) : (dist + OCEAN_DEEP_WATER_DEPTH);
+
+    bool use_refracted_uv = (refracted_scene_dist > dist);
+    vec2 final_refract_uv = use_refracted_uv ? refracted_screen_uv : clamped_screen_uv;
+    float optical_depth = use_refracted_uv
+        ? (has_refracted_depth ? max(0.0, refracted_scene_dist - dist) : OCEAN_DEEP_WATER_DEPTH)
+        : ray_depth_unrefracted;
+    float vertical_depth = use_refracted_uv
+        ? (has_refracted_depth ? max(0.0, world_pos.y - (refracted_scene_rel.y + view_constants.CAMERA_POSITION.y)) : OCEAN_DEEP_WATER_DEPTH)
+        : vertical_depth_unrefracted;
+    vec3 ground_pos = (use_refracted_uv ? refracted_scene_rel : scene_relative_pos) + view_constants.CAMERA_POSITION.xyz;
+    float ground_dist = use_refracted_uv ? refracted_scene_dist : scene_dist;
+
+    // Direct sun & weather-aware sky lighting (consistent with composite_gbuffer / shading.glsl)
+    float sun_horizon_fade = smoothstep(0.0, 0.05, L.y);
+    float shadow_factor = saturate(vs_output.shadow_factor) * sun_horizon_fade;
+    float sky_weather_scale = clamp(get_luminance(light_data.LIGHT_COLOR.xyz) / 1.2, 0.35, 1.0);
+    float cloud_sky_dim = mix(1.0, 0.55, smoothstep(0.55, 1.0, atmosphere_constants.cloud_coverage));
+    vec3 effective_sky_irradiance = sky_irradiance * min(sky_weather_scale, cloud_sky_dim);
+    vec3 direct_sun_color = light_data.LIGHT_COLOR.xyz * sun_irradiance * sun_horizon_fade * shadow_factor;
+
+    // Depth-based water volume scattering color (shallow turquoise -> mid coastal teal -> deep sapphire ocean)
+    const vec3 shallow_scatter_color = vec3(0.035, 0.20, 0.22);
+    const vec3 mid_scatter_color     = vec3(0.010, 0.085, 0.135);
+    const vec3 deep_scatter_color    = vec3(0.004, 0.028, 0.068);
+
+    float shallow_to_mid = saturate(1.0 - exp(-vertical_depth * 0.35));
+    float mid_to_deep = saturate(1.0 - exp(-max(0.0, vertical_depth - 2.0) * 0.14));
+    vec3 water_volume_color = mix(shallow_scatter_color, mid_scatter_color, shallow_to_mid);
+    water_volume_color = mix(water_volume_color, deep_scatter_color, mid_to_deep);
+    water_volume_color = mix(water_volume_color, deep_scatter_color, saturate(1.0 - exp(-dist * 0.008)) * 0.45);
+
+    // Physical Beer-Lambert spectral absorption (red absorbs fastest, blue penetrates deepest)
+    const vec3 absorption_coeff = vec3(0.42, 0.14, 0.09);
+    float absorption_dist = isUnderWater ? dist : optical_depth;
+    vec3 transmittance = exp(-absorption_coeff * absorption_dist);
+
+    // Refracted seabed + sunlight-only depth-gated caustics
+    vec3 under_water_color = textureLod(texture_scene, final_refract_uv, 0.0).xyz;
+    if (!isUnderWater && has_scene_depth)
+    {
+        float caustic_depth_fade = smoothstep(0.0, 0.45, vertical_depth) * exp(-vertical_depth * 0.45);
+        if (caustic_depth_fade > 0.001 && sun_horizon_fade > 0.001)
         {
-            vec3 under_water_shadow = vec3(get_shadow_factor_csm(
+            float seabed_shadow = get_shadow_factor_csm(
                 0.0,
-                ivec2(screen_texcoord * scene_constants.SCREEN_SIZE),
-                world_pos,
-                dist,
+                ivec2(final_refract_uv * scene_constants.SCREEN_SIZE),
+                ground_pos,
+                ground_dist,
                 light_data,
                 8,
                 0.0,
                 texture_shadow
-            ));
-            under_water_shadow = max(sky_irradiance, under_water_shadow);
-
-            const float chromaSeperation = sin(pushConstant._t * 3.5f) * 0.0025;
-            vec3 caustic_uv = vec3((groundPos - L * dist_diff).xz * 0.3 + vertex_normal.xz * 0.5, scene_constants.TIME);
+            );
+            vec3 caustic_uv = vec3((ground_pos - L * vertical_depth).xz * 0.28 + N.xz * 0.25, scene_constants.TIME * 0.6);
+            const float chroma_sep = 0.0012;
             vec3 caustic_color;
-            caustic_color.r = texture(texture_caustic, caustic_uv + vec3(0.0f, chromaSeperation, 0.0)).r;
-            caustic_color.g = texture(texture_caustic, caustic_uv + vec3(chromaSeperation, 0.0f, 0.0)).g;
-            caustic_color.b = texture(texture_caustic, caustic_uv - vec3(chromaSeperation, chromaSeperation, 0.0)).b;
-            caustic_color *= under_water_shadow * sun_irradiance * screen_fade * saturate(dist_diff);
-
-            // apply caustic
+            caustic_color.r = texture(texture_caustic, caustic_uv + vec3(0.0, chroma_sep, 0.0)).r;
+            caustic_color.g = texture(texture_caustic, caustic_uv + vec3(chroma_sep, 0.0, 0.0)).g;
+            caustic_color.b = texture(texture_caustic, caustic_uv - vec3(chroma_sep, chroma_sep, 0.0)).b;
+            caustic_color *= light_data.LIGHT_COLOR.xyz * sun_irradiance * (seabed_shadow * sun_horizon_fade);
+            caustic_color *= caustic_depth_fade * screen_fade * 0.45;
             under_water_color += caustic_color;
         }
-
-        float fog_ratio = saturate(abs(refracted_scene_dist_origin) * 0.05f);
-        vec3 fog_color = mix(under_water_color, sea_color_far, fog_ratio * fog_ratio);
-
-        under_water_color = mix(under_water_color, water_color * under_water_color, opacity);
-        under_water_color = mix(fog_color, under_water_color, screen_fade) * pow(inv_opacity, 4.0);
     }
 
-    // White cap
-    float wave_peak = pow(saturate((vs_output.wave_offset.y * 0.5 + 0.5) * 1.7 + saturate(1.0f - N.y) * 2.0), 12.0f);
-    float white_cap = saturate(wave_peak * pushConstant._simulation_wind);
-
-    // Foam
+    // Shoreline contact foam + deep-water wave crest whitecaps
     float foam_amount = 0.0;
+    const vec3 foam_albedo = vec3(0.85, 0.90, 0.92);
+    if (!isUnderWater)
     {
-        const vec3 foam_albedo = vec3(0.5);
-        float sea_coast_line = saturate(inv_opacity * saturate(dist_diff) + white_cap * 1.0);
-        float sharpen = mix(0.6, 0.1, sea_coast_line);
-        vec3 foam = pow(texture(texture_foam, uv * 0.3 + vertex_noise * 0.2).xyz, vec3(2.2));
-        foam += pow(texture(texture_foam, uv * -0.05 + vertex_noise * 0.3).xyz, vec3(2.2));
-        foam *= 0.5;
-        foam_amount = saturate((foam.x - sharpen) / (1.0f - sharpen) * 2.0f * sea_coast_line);
-        water_color = mix(water_color, foam_albedo, saturate(foam * foam_amount));
+        float shore_pulse = sin(pushConstant._t * 1.4 + vertex_noise * 8.0) * 0.06;
+        float shore_depth = vertical_depth + shore_pulse;
+        float shore_foam_mask = (1.0 - smoothstep(0.05, 0.65, shore_depth)) * smoothstep(0.0, 0.04, vertical_depth);
+
+        float wave_height_norm = saturate((vs_output.wave_offset.y - 0.15) * 1.6);
+        float wave_steepness = saturate((1.0 - N.y) * 3.5);
+        float white_cap = saturate(
+            pow(wave_height_norm * 0.7 + wave_steepness * 0.5, 4.0)
+            * pushConstant._simulation_wind
+            * smoothstep(2.0, 6.0, vertical_depth)
+        );
+
+        vec2 foam_uv1 = uv * 0.28 + vec2(pushConstant._t * 0.02, -pushConstant._t * 0.015) + vertex_noise * 0.18;
+        vec2 foam_uv2 = uv * -0.11 + vec2(-pushConstant._t * 0.012, pushConstant._t * 0.018) + vertex_noise * 0.25;
+        float foam_tex = 0.5 * (
+            pow(texture(texture_foam, foam_uv1).x, 2.2)
+            + pow(texture(texture_foam, foam_uv2).x, 2.2)
+        );
+        float foam_mask = saturate(shore_foam_mask * 0.85 + white_cap * 0.75);
+        float foam_threshold = mix(0.65, 0.15, foam_mask);
+        foam_amount = saturate((foam_tex - foam_threshold) / max(1.0 - foam_threshold, 0.05)) * foam_mask;
     }
 
-    // Lighting
-    const vec3 F0 = vec3(0.04);
-    float fresnel = fresnelSchlick(max(0.2, dot(smooth_normal, V)), F0).x;
-    vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
-    vec3 specular_light = vec3(0.0, 0.0, 0.0);
-    float roughness = clamp(abs(fresnel), 0.1, 0.8);
-    float roughness2 = roughness * roughness;
+    // Physical water Fresnel (IOR = 1.333 -> F0 = 0.02) and glossy roughness
+    const vec3 F0 = vec3(0.02);
+    float fresnel = fresnelSchlick(clamp(dot(smooth_normal, V), 0.0, 1.0), F0).x;
+    float water_roughness = mix(0.04, 0.16, saturate(dist / 250.0));
+    float surface_roughness = mix(water_roughness, 0.75, foam_amount);
+
+    vec3 diffuse_light = vec3(0.0);
+    vec3 specular_light = vec3(0.0);
     vec4 scene_reflect_color = vec4(0.0);
-    vec3 light_color = mix(sky_irradiance, sun_irradiance, vec3(vs_output.shadow_factor));
     const float sky_visibility = 1.0;
 
-    // Image based lighting
+    // Mask out stylized shadow tint & character rim light so water shadows and horizon reflections stay natural
+    uint ocean_render_option = scene_constants.RENDER_OPTION & ~(RenderOption_RenderShadowTint | RenderOption_RenderRimLight);
+
     apply_image_based_lighting(
-        scene_constants.RENDER_OPTION,
+        ocean_render_option,
         texture_probe,
         scene_reflect_color,
         vec4(0.0),
-        sky_irradiance,
-        water_color,
-        vs_output.shadow_factor,
-        dot(N, L),
+        effective_sky_irradiance,
+        water_volume_color,
+        shadow_factor,
+        NoL,
         1.0,
         sky_visibility,
-        roughness,
+        surface_roughness,
         F0,
         L,
         N,
@@ -171,29 +222,42 @@ void main()
     if (night_factor > 0.0)
     {
         vec3 moon_light_dir = -L;
-        const float moon_light_NoL = max(0.0, dot(N, moon_light_dir) * 0.5 + 0.5);
-        diffuse_light += moon_light_NoL * scene_constants.MOON_LIGHT_COLOR * night_factor;
+        const float moon_NoL = max(0.0, dot(N, moon_light_dir));
+        const vec3 moon_H = normalize(V + moon_light_dir);
+        const float moon_NoH = clamp(dot(N, moon_H), 0.001, 1.0);
+        const float moon_VoH = clamp(dot(moon_H, V), 0.001, 1.0);
+        const vec3 moon_F = fresnelSchlick(moon_VoH, F0);
+        diffuse_light += (moon_NoL * 0.5 + 0.15) * scene_constants.MOON_LIGHT_COLOR * night_factor;
+        specular_light += cooktorrance_specular(moon_F, moon_NoL, NoV, moon_NoH, surface_roughness)
+            * moon_NoL * scene_constants.MOON_LIGHT_COLOR * night_factor * 0.6;
     }
 
-    // Directional Light
+    // Direct Sun Light
     {
         const vec3 F = fresnelSchlick(VoH, F0);
-        diffuse_light += diffuse_burley(roughness, NoV, clampled_NoL, VoH) * clampled_NoL * light_color;
-        specular_light += cooktorrance_specular(F, clampled_NoL, NoV, NoH, roughness) * clampled_NoL * light_color;
+        diffuse_light += diffuse_burley(surface_roughness, NoV, clampled_NoL, VoH) * clampled_NoL * direct_sun_color;
+        specular_light += cooktorrance_specular(F, clampled_NoL, NoV, NoH, surface_roughness) * clampled_NoL * direct_sun_color;
     }
 
-    // scattering
-    vec3 scattering_normal = normalize(vec3(vertex_normal.x, 5.0, vertex_normal.z));
-    float scattering = pow(abs(dot(H, scattering_normal)), 20.0) * (0.5 - dot(scattering_normal, V) * 0.5);
-    scattering = clamp(wave_peak * scattering, 0.0, 1.0);
-    float sea_color_max_intensity = max(sea_color_near.x, max(sea_color_near.y, sea_color_near.z));
-    vec3 transmission = light_color * sea_color_near / sea_color_max_intensity * 0.5;
+    // Wave-crest Subsurface Scattering (emerald-turquoise glow in direct sunlight)
+    float sss_back = pow(saturate(dot(V, -L + N * 0.45)), 4.0);
+    float sss_crest = saturate(vs_output.wave_offset.y * 1.2 + 0.25) * smoothstep(0.5, 4.0, vertical_depth);
+    float sss_view = pow(1.0 - NoV, 2.0);
+    float sss_factor = (sss_back * 0.8 + 0.25 * sss_view) * sss_crest;
+    const vec3 sss_tint = vec3(0.05, 0.45, 0.42);
+    vec3 sss_radiance = direct_sun_color * sss_tint * sss_factor * 0.75;
 
-    fs_output.xyz = diffuse_light * water_color + transmission * scattering + specular_light;
+    // Combine refracted seabed + in-scattered water volume + surface reflection + foam
+    vec3 water_body = diffuse_light * water_volume_color + sss_radiance;
+    vec3 refracted_and_volume = under_water_color * transmittance + water_body * (vec3(1.0) - transmittance);
+    vec3 water_surface = refracted_and_volume * (1.0 - fresnel) + specular_light;
 
-    // final output
-    float specular_intensity = max(specular_light.x, max(specular_light.y, specular_light.z));
-    opacity = saturate(opacity + (foam_amount + specular_intensity + fresnel) * saturate(dist_diff));
-    fs_output.xyz = mix(under_water_color.xyz, fs_output.xyz, opacity * screen_fade);
+    vec3 foam_lit = foam_albedo * diffuse_light;
+    vec3 final_ocean = mix(water_surface, foam_lit, foam_amount);
+
+    // Feather-blend the exact 0..6cm water edge into the unrefracted shoreline for a seamless transition
+    float shore_edge_fade = isUnderWater ? 1.0 : smoothstep(0.0, 0.06, ray_depth_unrefracted);
+    vec3 unrefracted_scene = textureLod(texture_scene, clamped_screen_uv, 0.0).xyz;
+    fs_output.xyz = mix(unrefracted_scene, final_ocean, shore_edge_fade * screen_fade);
     fs_output.w = 1.0;
 }

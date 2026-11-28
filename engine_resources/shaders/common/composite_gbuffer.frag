@@ -48,6 +48,7 @@ layout(binding = 19) uniform LocalLightingData
     LOCAL_LIGHTING_DATA local_lighting_data;
 };
 layout(binding = 20) uniform sampler3D textureVolumetricFog;
+layout(binding = 21) uniform sampler2D texturePointLightShadow;
 
 layout(location = 0) in VERTEX_OUTPUT vs_output;
 
@@ -220,7 +221,8 @@ void main() {
         IS_COMBINED_SHADOW,
         local_lighting_data,
         textureSceneDepth,
-        textureVolumetricFog
+        textureVolumetricFog,
+        texturePointLightShadow
     );
     outColor.xyz += emissive_color;
     outColor.w = 1.0;

@@ -48,3 +48,53 @@ struct VERTEX_OUTPUT
     vec3 sky_irradiance;
     vec3 in_scatter;
 };
+
+const float OCEAN_ATTEN_MAX_DEPTH = 20.0;
+const float OCEAN_DEEP_WATER_DEPTH = 100.0;
+
+// Per-cascade depth attenuation: long open-sea swells damp in deeper water,
+// while fine capillary ripples persist close to the shoreline.
+vec4 compute_wave_depth_attenuation(const float water_depth)
+{
+    return vec4(
+        smoothstep(3.0, 18.0, water_depth),
+        smoothstep(1.2, 8.0, water_depth),
+        smoothstep(0.25, 3.0, water_depth),
+        smoothstep(0.02, 0.75, water_depth)
+    );
+}
+
+// Reconstruct vertical water depth (SEA_HEIGHT - opaque_y) from SceneDepth (HierarchicalMinZ mip 0).
+// High foreground occluders well above max wave height (e.g., overhanging canopies) are ignored
+// so distant visible ocean behind them is not pulled down.
+float sample_scene_water_depth(
+    const vec2 screen_uv,
+    const float ocean_plane_dist,
+    const bool is_under_water
+)
+{
+    if (is_under_water)
+    {
+        return OCEAN_ATTEN_MAX_DEPTH;
+    }
+
+    vec2 clamped_uv = clamp(screen_uv, vec2(0.001), vec2(0.999));
+    float device_depth = textureLod(texture_depth, clamped_uv, 0.0).x;
+    if (device_depth <= 0.0)
+    {
+        return OCEAN_ATTEN_MAX_DEPTH;
+    }
+
+    vec3 scene_relative_pos = relative_world_from_device_depth(
+        view_constants.INV_VIEW_ORIGIN_PROJECTION_JITTER,
+        clamped_uv,
+        device_depth
+    ).xyz;
+    float scene_dist = length(scene_relative_pos);
+    float scene_world_y = scene_relative_pos.y + view_constants.CAMERA_POSITION.y;
+
+    float occluder_above = smoothstep(1.5, 3.0, scene_world_y - scene_constants.SEA_HEIGHT);
+    float occluder_in_front = smoothstep(2.5, 6.0, ocean_plane_dist - scene_dist);
+    float raw_depth = clamp(scene_constants.SEA_HEIGHT - scene_world_y, 0.0, OCEAN_ATTEN_MAX_DEPTH);
+    return mix(raw_depth, OCEAN_ATTEN_MAX_DEPTH, occluder_above * occluder_in_front);
+}
