@@ -88,6 +88,7 @@ pub enum RenderQualityLevel {
     Low,
     Medium,
     High,
+    Ultra,
     Custom,
 }
 
@@ -97,6 +98,7 @@ impl RenderQualityLevel {
             RenderQualityLevel::Low => "Low",
             RenderQualityLevel::Medium => "Medium",
             RenderQualityLevel::High => "High",
+            RenderQualityLevel::Ultra => "Ultra",
             RenderQualityLevel::Custom => "Custom",
         }
     }
