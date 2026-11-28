@@ -2224,20 +2224,26 @@ impl<'a> RendererData<'a> {
         quad_geometry_data: &GeometryData,
     ) {
         // Generate Hierarchical Min Z
-        self.generate_min_z(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
+        {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "HiZ_MinZ");
+            self.generate_min_z(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
+        }
 
         // Screen Space Reflection
         if self.has_render_option(RenderOption::RenderSSR) {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "SSR");
             self.render_ssr(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
         }
 
         // Screen Space Global Illumination
         if self.has_render_option(RenderOption::RenderSSGI) {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "SSGI");
             self.render_ssgi(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
         }
 
         // ShadowAO (runs when either CSM Shadows or GTAO is enabled)
         if self.has_render_option(RenderOption::RenderShadow) || self.has_render_option(RenderOption::RenderSSAO) {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "ShadowAO");
             self.render_shadow_ao(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
         }
 
@@ -2246,14 +2252,21 @@ impl<'a> RendererData<'a> {
             && self.has_render_option(RenderOption::RenderHeightFog)
             && self._height_fog_intensity > 0.001
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "VolumetricFog");
             self.render_volumetric_fog(renderer_context, command_buffer, swapchain_index);
         }
 
         // Composite GBuffer
-        self.composite_gbuffer(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
+        {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "CompositeGBuffer");
+            self.composite_gbuffer(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
+        }
 
         // SceneColor Downsampling
-        self.scene_color_downsampling(command_buffer, swapchain_index, renderer_context);
+        {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "SceneColorMips");
+            self.scene_color_downsampling(command_buffer, swapchain_index, renderer_context);
+        }
     }
 
     pub fn render_post_process(
@@ -2264,24 +2277,31 @@ impl<'a> RendererData<'a> {
         quad_geometry_data: &GeometryData,
     ) {
         // TAA
-        self.render_taa(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
+        {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "TAA");
+            self.render_taa(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
+        }
 
         // Bloom
         if self.has_render_option(RenderOption::RenderBloom) && self._bloom_intensity > 0.001 {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "Bloom");
             self.render_bloom(command_buffer, swapchain_index, quad_geometry_data, renderer_context);
         }
 
         // Motion Blur
-        renderer_context.render_material_instance(
-            command_buffer,
-            swapchain_index,
-            "common/render_motion_blur",
-            DEFAULT_PIPELINE,
-            &quad_geometry_data,
-            None,
-            None,
-            None,
-        );
+        {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "MotionBlur");
+            renderer_context.render_material_instance(
+                command_buffer,
+                swapchain_index,
+                "common/render_motion_blur",
+                DEFAULT_PIPELINE,
+                &quad_geometry_data,
+                None,
+                None,
+                None,
+            );
+        }
     }
 
     pub fn render_scene(
@@ -2376,6 +2396,7 @@ impl<'a> RendererData<'a> {
 
         // clear gbuffer
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "ClearGBuffer");
             let _label_clear_gbuffer = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2399,6 +2420,7 @@ impl<'a> RendererData<'a> {
 
         // depth prepass solid object
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "DepthPrepass");
             let _label_render_solid_object = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2427,6 +2449,7 @@ impl<'a> RendererData<'a> {
             0
         };
         if active_csm_cascades > 0 {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "ShadowCSM");
             let _label_render_shadow = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2523,6 +2546,7 @@ impl<'a> RendererData<'a> {
             let dpsm_light_count =
                 (scene_manager.get_render_point_light_count().max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS);
             if dpsm_light_count > 0 {
+                let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "ShadowDPSM");
                 let _label_dpsm = ScopedDebugLabel::create_scoped_cmd_label(
                     renderer_context.get_debug_utils(),
                     command_buffer,
@@ -2675,6 +2699,7 @@ impl<'a> RendererData<'a> {
 
         // fft-simulation
         if self.has_render_option(RenderOption::RenderOcean) {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "FFTOceanSim");
             if !self._fft_ocean.is_slope_variance_computed() {
                 self._fft_ocean.compute_slope_variance_texture(
                     command_buffer,
@@ -2695,6 +2720,7 @@ impl<'a> RendererData<'a> {
         if self._render_context_light_probe._next_refresh_time <= elapsed_time
             || self._render_context_light_probe._light_probe_capture_count < MAX_FRAME_COUNT
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "LightProbe");
             let _label_render_light_probe = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2723,6 +2749,7 @@ impl<'a> RendererData<'a> {
         let force_immediate_blend = self._render_context_light_probe._force_immediate_blend
             || self._render_context_light_probe._light_probe_capture_count <= MAX_FRAME_COUNT;
         if force_immediate_blend || self._render_context_light_probe._light_probe_blend_time < light_probe_term {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "LightProbeBlend");
             let _label_copy_cube_map = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2772,6 +2799,7 @@ impl<'a> RendererData<'a> {
 
         // render solid object
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "GBuffer");
             let _label_render_solid_object = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2795,6 +2823,7 @@ impl<'a> RendererData<'a> {
 
         // process gpu particles
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "GPUParticles");
             let _label_process_gpu_particles = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2820,6 +2849,7 @@ impl<'a> RendererData<'a> {
 
         // render ocean
         if self.has_render_option(RenderOption::RenderOcean) {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "RenderOcean");
             let _label_render_ocean = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2830,27 +2860,34 @@ impl<'a> RendererData<'a> {
 
         // render atmosphere
         if self.has_render_option(RenderOption::RenderAtmosphere) {
-            let _label_render_atmosphere = ScopedDebugLabel::create_scoped_cmd_label(
-                renderer_context.get_debug_utils(),
-                command_buffer,
-                "render_atmosphere",
-            );
-            let render_light_probe_mode: bool = false;
-            self._atmosphere.render_precomputed_atmosphere(
-                command_buffer,
-                swapchain_index,
-                &quad_geometry_data,
-                &renderer_context,
-                render_light_probe_mode,
-                self._render_option,
-            );
+            {
+                let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "Atmosphere");
+                let _label_render_atmosphere = ScopedDebugLabel::create_scoped_cmd_label(
+                    renderer_context.get_debug_utils(),
+                    command_buffer,
+                    "render_atmosphere",
+                );
+                let render_light_probe_mode: bool = false;
+                self._atmosphere.render_precomputed_atmosphere(
+                    command_buffer,
+                    swapchain_index,
+                    &quad_geometry_data,
+                    &renderer_context,
+                    render_light_probe_mode,
+                    self._render_option,
+                );
+            }
 
             // Refresh SceneColor mip chain after atmosphere/sky so God Rays, Auto-Exposure, and next-frame SSR/SSGI see sky + sun + clouds
-            self.scene_color_downsampling(command_buffer, swapchain_index, renderer_context);
+            {
+                let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "SceneColorMipsPost");
+                self.scene_color_downsampling(command_buffer, swapchain_index, renderer_context);
+            }
         }
 
         // render translucent
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "Translucent");
             let _label_render_translucent = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2899,6 +2936,7 @@ impl<'a> RendererData<'a> {
 
         // Render Final (RCAS + Bloom + Tone Mapping + Color Grading LUT)
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "RenderFinal");
             let _label_render_final = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2935,6 +2973,7 @@ impl<'a> RendererData<'a> {
 
         // Render Debug Line
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "DebugLine");
             let _label_render_debug_line = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2946,6 +2985,7 @@ impl<'a> RendererData<'a> {
 
         // Render UI
         {
+            let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "RenderUI");
             let _label_render_ui = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,

@@ -36,6 +36,7 @@ use crate::vulkan_context::debug_utils::ScopedDebugLabel;
 use crate::vulkan_context::descriptor::{self, DescriptorResourceInfo};
 use crate::vulkan_context::framebuffer::FramebufferData;
 use crate::vulkan_context::geometry_buffer::{self, GeometryData};
+use crate::vulkan_context::gpu_profiler::{GpuProfiler, ScopedGpuProfile};
 use crate::vulkan_context::pipeline_cache::{self, PipelineCacheData};
 use crate::vulkan_context::ray_tracing::RayTracingData;
 use crate::vulkan_context::render_pass::{PipelineData, RenderPassData, RenderPassDataCreateInfo};
@@ -131,6 +132,7 @@ pub struct RendererContext<'a> {
     pub _render_features: RenderFeatures,
     pub _image_samplers: ImageSamplerData,
     pub _pipeline_cache_data: PipelineCacheData,
+    pub _gpu_profiler: GpuProfiler,
     pub _ray_tracing: Rc<nv::ray_tracing::Device>,
     pub _ray_tracing_properties: vk::PhysicalDeviceRayTracingPropertiesNV<'a>,
     pub _ray_tracing_test_data: RayTracingData<'a>,
@@ -340,6 +342,19 @@ impl<'a> RendererContext<'a> {
                 &device_properties,
             );
 
+            // gpu timestamp profiler
+            let queue_family_properties = instance.get_physical_device_queue_family_properties(physical_device);
+            let graphics_timestamp_valid_bits = queue_family_properties
+                .get(queue_family_data_list._queue_family_indices._graphics_queue_index as usize)
+                .map(|prop| prop.timestamp_valid_bits)
+                .unwrap_or(0);
+            let gpu_profiler = GpuProfiler::create(
+                &device,
+                debug_utils_device.as_ref(),
+                &device_properties,
+                graphics_timestamp_valid_bits,
+            );
+
             // renderer data
             let renderer_data = Box::new(RendererData::create_renderer_data());
 
@@ -377,6 +392,7 @@ impl<'a> RendererContext<'a> {
                 _render_features: render_features,
                 _image_samplers: ImageSamplerData::default(),
                 _pipeline_cache_data: pipeline_cache_data,
+                _gpu_profiler: gpu_profiler,
                 _ray_tracing: ray_tracing,
                 _ray_tracing_properties: ray_tracing_properties,
                 _ray_tracing_test_data: RayTracingData::create_ray_tracing_data(),
@@ -446,6 +462,10 @@ impl<'a> RendererContext<'a> {
     }
     pub fn save_pipeline_cache(&mut self) {
         pipeline_cache::save_pipeline_cache_data(&self._device, &mut self._pipeline_cache_data);
+    }
+
+    pub fn begin_gpu_profile_scope(&self, command_buffer: CommandBuffer, name: &'static str) -> ScopedGpuProfile<'_> {
+        self._gpu_profiler.begin_scope(&self._device, command_buffer, name)
     }
 
     pub fn get_debug_utils(&self) -> &ext::debug_utils::Device {
@@ -617,6 +637,7 @@ impl<'a> RendererContext<'a> {
         command_buffer::destroy_command_pool(&self._device, self._command_pool);
         command_buffer::destroy_command_pool(&self._device, self._transfer_command_pool);
         pipeline_cache::destroy_pipeline_cache_data(&self._device, &mut self._pipeline_cache_data);
+        self._gpu_profiler.destroy(&self._device);
         swapchain::destroy_swapchain_data(&self._device, &self._swapchain_device, &self._swapchain_data);
         device::destroy_device(&self._device);
         device::destroy_vk_surface(&self._surface_instance, self._surface);
@@ -1130,6 +1151,7 @@ impl<'a> RendererContext<'a> {
     pub fn resize_window(&mut self, window_width: u32, window_height: u32) {
         log::info!("<< resizeWindow >>");
         self.device_wait_idle();
+        self._gpu_profiler.reset_pending();
 
         let render_context_ref = ptr_as_ref(self);
 
@@ -1462,6 +1484,7 @@ impl<'a> RendererContext<'a> {
 
             // Wait for GPU to finish previous frame using this frame_fence
             self._device.wait_for_fences(&[frame_fence], true, u64::MAX).expect("vkWaitForFences failed!");
+            self._gpu_profiler.resolve_frame_results(&self._device, frame_index);
 
             // Begin Render
             let acquire_next_image_result: VkResult<(u32, bool)> = self._swapchain_device.acquire_next_image(
@@ -1503,6 +1526,13 @@ impl<'a> RendererContext<'a> {
                     .begin_command_buffer(command_buffer, &command_buffer_begin_info)
                     .expect("vkBeginCommandBuffer failed!");
 
+                self._gpu_profiler.begin_frame(
+                    &self._device,
+                    command_buffer,
+                    frame_index,
+                    constants::is_show_gpu_profiler(),
+                );
+
                 // renderer - render_scene
                 get_renderer_data_mut().render_scene(
                     command_buffer,
@@ -1517,6 +1547,8 @@ impl<'a> RendererContext<'a> {
                     delta_time,
                     elapsed_frame,
                 );
+
+                self._gpu_profiler.end_frame(&self._device, command_buffer, frame_index);
 
                 // End command buffer
                 self._device.end_command_buffer(command_buffer).expect("vkEndCommandBuffer failed!");

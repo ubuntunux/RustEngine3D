@@ -1274,6 +1274,26 @@ impl<'a> EngineCore<'a> {
                     }
                 }
 
+                if constants::is_show_gpu_profiler() {
+                    if !constants::is_show_debug_text() {
+                        font_manager.log(format!(
+                            "{:.2}fps / {:.3}ms (CPU Game: {:.2}ms | Render: {:.2}ms | Present: {:.2}ms)",
+                            self._time_data._average_fps,
+                            self._time_data._average_frame_time,
+                            self._time_data._average_frame_time - self._time_data._average_render_time,
+                            self._time_data._average_render_time - self._time_data._average_present_time,
+                            self._time_data._average_present_time,
+                        ));
+                    }
+                    const GPU_PROFILER_HUD_MAX_ROWS: usize = 20;
+                    for line in renderer_context
+                        ._gpu_profiler
+                        .format_report(self._time_data._average_frame_time, GPU_PROFILER_HUD_MAX_ROWS)
+                    {
+                        font_manager.log(line);
+                    }
+                }
+
                 // render scene
                 let is_first_frame = renderer_context.is_first_rendering();
                 let first_frame_timer = if is_first_frame {
@@ -1630,6 +1650,27 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
                     if !raw_key.repeat {
                         engine_core.update_keyboard_input(raw_key.physical_key, raw_key.state);
                         engine_core.set_keyboard_input_mode(true);
+                    }
+                }
+
+                // Global GPU profiler shortcuts (F3: toggle HUD, F4: dump full pass timings to log)
+                if !raw_key.repeat && raw_key.state == winit::event::ElementState::Pressed {
+                    match raw_key.physical_key {
+                        winit::keyboard::PhysicalKey::Code(KeyCode::F3) => {
+                            let next = !constants::is_show_gpu_profiler();
+                            constants::set_show_gpu_profiler(next);
+                            log::info!("GPU Profiler HUD: {}", if next { "ON" } else { "OFF" });
+                        }
+                        winit::keyboard::PhysicalKey::Code(KeyCode::F4) => {
+                            let report = engine_core
+                                ._renderer_context
+                                ._gpu_profiler
+                                .format_report(engine_core._time_data._average_frame_time, usize::MAX);
+                            for line in report {
+                                log::info!("{}", line);
+                            }
+                        }
+                        _ => {}
                     }
                 }
 

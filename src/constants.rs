@@ -93,6 +93,7 @@ pub const MAX_AUDIO_CHANNEL_COUNT: i32 = 128;
 pub struct EngineConfig {
     pub _development: bool,
     pub _show_debug_text: bool,
+    pub _show_gpu_profiler: bool,
     pub _vulkan_api_version: u32,
     pub _debug_message_level: vk::DebugUtilsMessageSeverityFlagsEXT,
     pub _required_instance_layers: Vec<String>,
@@ -141,6 +142,7 @@ impl Default for EngineConfig {
         Self {
             _development: false,
             _show_debug_text: false,
+            _show_gpu_profiler: false,
             _vulkan_api_version: vk::make_api_version(0, 1, 3, 0),
             _debug_message_level: vk::DebugUtilsMessageSeverityFlagsEXT::empty(),
             _required_instance_layers: Vec::new(),
@@ -224,6 +226,14 @@ pub fn is_show_debug_text() -> bool {
 
 pub fn set_show_debug_text(value: bool) {
     get_engine_config_mut()._show_debug_text = value;
+}
+
+pub fn is_show_gpu_profiler() -> bool {
+    get_engine_config()._show_gpu_profiler
+}
+
+pub fn set_show_gpu_profiler(value: bool) {
+    get_engine_config_mut()._show_gpu_profiler = value;
 }
 
 pub fn is_enable_upscale() -> bool {
