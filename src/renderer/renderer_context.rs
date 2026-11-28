@@ -1483,16 +1483,22 @@ impl<'a> RendererContext<'a> {
             let render_finished_semaphore = self._render_finished_semaphores[frame_index];
 
             // Wait for GPU to finish previous frame using this frame_fence
-            self._device.wait_for_fences(&[frame_fence], true, u64::MAX).expect("vkWaitForFences failed!");
-            self._gpu_profiler.resolve_frame_results(&self._device, frame_index);
+            {
+                let _prof = crate::utilities::scope_profiler::cpu_profile_scope("VkFenceWait");
+                self._device.wait_for_fences(&[frame_fence], true, u64::MAX).expect("vkWaitForFences failed!");
+                self._gpu_profiler.resolve_frame_results(&self._device, frame_index);
+            }
 
             // Begin Render
-            let acquire_next_image_result: VkResult<(u32, bool)> = self._swapchain_device.acquire_next_image(
-                self._swapchain_data._swapchain,
-                u64::MAX,
-                image_available_semaphore,
-                vk::Fence::null(),
-            );
+            let acquire_next_image_result: VkResult<(u32, bool)> = {
+                let _prof = crate::utilities::scope_profiler::cpu_profile_scope("VkAcquireImage");
+                self._swapchain_device.acquire_next_image(
+                    self._swapchain_data._swapchain,
+                    u64::MAX,
+                    image_available_semaphore,
+                    vk::Fence::null(),
+                )
+            };
 
             let (swapchain_index, is_swapchain_suboptimal) = match acquire_next_image_result {
                 Ok((index, is_suboptimal)) => {
@@ -1518,40 +1524,43 @@ impl<'a> RendererContext<'a> {
             let present_result: vk::Result = if (swapchain_index as usize) < self._command_buffers.len() {
                 // Begin command buffer
                 let command_buffer = self._command_buffers[swapchain_index as usize];
-                let command_buffer_begin_info = vk::CommandBufferBeginInfo {
-                    flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
-                    ..Default::default()
-                };
-                self._device
-                    .begin_command_buffer(command_buffer, &command_buffer_begin_info)
-                    .expect("vkBeginCommandBuffer failed!");
+                {
+                    let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Render.RecordCmd");
+                    let command_buffer_begin_info = vk::CommandBufferBeginInfo {
+                        flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+                        ..Default::default()
+                    };
+                    self._device
+                        .begin_command_buffer(command_buffer, &command_buffer_begin_info)
+                        .expect("vkBeginCommandBuffer failed!");
 
-                self._gpu_profiler.begin_frame(
-                    &self._device,
-                    command_buffer,
-                    frame_index,
-                    constants::is_show_gpu_profiler(),
-                );
+                    self._gpu_profiler.begin_frame(
+                        &self._device,
+                        command_buffer,
+                        frame_index,
+                        constants::is_show_gpu_profiler(),
+                    );
 
-                // renderer - render_scene
-                get_renderer_data_mut().render_scene(
-                    command_buffer,
-                    frame_index,
-                    swapchain_index,
-                    &self,
-                    scene_manager,
-                    debug_line_manager,
-                    font_manager,
-                    ui_manager,
-                    elapsed_time,
-                    delta_time,
-                    elapsed_frame,
-                );
+                    // renderer - render_scene
+                    get_renderer_data_mut().render_scene(
+                        command_buffer,
+                        frame_index,
+                        swapchain_index,
+                        &self,
+                        scene_manager,
+                        debug_line_manager,
+                        font_manager,
+                        ui_manager,
+                        elapsed_time,
+                        delta_time,
+                        elapsed_frame,
+                    );
 
-                self._gpu_profiler.end_frame(&self._device, command_buffer, frame_index);
+                    self._gpu_profiler.end_frame(&self._device, command_buffer, frame_index);
 
-                // End command buffer
-                self._device.end_command_buffer(command_buffer).expect("vkEndCommandBuffer failed!");
+                    // End command buffer
+                    self._device.end_command_buffer(command_buffer).expect("vkEndCommandBuffer failed!");
+                }
 
                 // End Render
                 if self.is_first_rendering() {
@@ -1559,12 +1568,15 @@ impl<'a> RendererContext<'a> {
                 }
 
                 let present_time = time_data.get_current_time();
-                let present_swapchain_result = self.present_swapchain(
-                    &[command_buffer],
-                    frame_fence,
-                    image_available_semaphore,
-                    render_finished_semaphore,
-                );
+                let present_swapchain_result = {
+                    let _prof = crate::utilities::scope_profiler::cpu_profile_scope("VkSubmitPresent");
+                    self.present_swapchain(
+                        &[command_buffer],
+                        frame_fence,
+                        image_available_semaphore,
+                        render_finished_semaphore,
+                    )
+                };
                 time_data._acc_present_time += time_data.get_current_time() - present_time;
 
                 match present_swapchain_result {

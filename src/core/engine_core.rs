@@ -30,7 +30,9 @@ use crate::scene::debug_line::DebugLineManager;
 use crate::scene::font::FontManager;
 use crate::scene::scene_manager::SceneManager;
 use crate::scene::ui::UIManager;
-use crate::utilities::scope_profiler::TIME_PROFILER;
+use crate::utilities::scope_profiler::{
+    TIME_PROFILER, cpu_profile_scope, cpu_profiler_begin_frame, cpu_profiler_end_frame, cpu_profiler_format_report,
+};
 use crate::utilities::system::{ptr_as_mut, ptr_as_ref};
 
 use serde::{Deserialize, Serialize};
@@ -1093,36 +1095,60 @@ impl<'a> EngineCore<'a> {
         } else {
             // update & render, If the resized event has not yet occurred, the window size may be 0.
             if 0 < self._window_size.x && 0 < self._window_size.y {
-                let is_scene_loading = !scene_manager.are_all_render_objects_ready()
-                    || !scene_manager.get_capture_height_map().is_capture_height_map_complete();
-                engine_service_locator::get_engine_resources_mut().update_async_loading_with_mode(is_scene_loading);
+                cpu_profiler_begin_frame(constants::is_show_cpu_profiler());
+                {
+                    let _prof = cpu_profile_scope("AsyncLoading");
+                    let is_scene_loading = !scene_manager.are_all_render_objects_ready()
+                        || !scene_manager.get_capture_height_map().is_capture_height_map_complete();
+                    engine_service_locator::get_engine_resources_mut().update_async_loading_with_mode(is_scene_loading);
+                }
                 let fixed_steps = self._time_data.accumulate_fixed_time(delta_time);
                 let fixed_dt = self._time_data._fixed_delta_time;
                 for _ in 0..fixed_steps {
-                    self.fixed_update_application(fixed_dt);
+                    {
+                        let _prof = cpu_profile_scope("FixedUpdate");
+                        self.fixed_update_application(fixed_dt);
+                    }
                     if self.get_application().will_terminate_application() {
+                        cpu_profiler_end_frame();
                         return;
                     }
                 }
                 self.update_application(delta_time);
                 if self.get_application().will_terminate_application() {
+                    cpu_profiler_end_frame();
                     return;
                 }
                 scene_manager.update_scene_manager(delta_time);
-                audio_manager.update_audio_manager();
-                effect_manager.update_effects(delta_time);
-                debug_line_manager.update_debug_line();
-                font_manager.update_font_manager();
-                engine_service_locator::get_engine_resources_mut().update_garbage_collection(delta_time);
-                ui_manager.update_ui_manager(
-                    delta_time,
-                    self,
-                    &self._window_size,
-                    &self._time_data,
-                    &self._keyboard_input_data,
-                    &self._mouse_move_data,
-                    &self._mouse_input_data,
-                );
+                {
+                    let _prof = cpu_profile_scope("Audio");
+                    audio_manager.update_audio_manager();
+                }
+                {
+                    let _prof = cpu_profile_scope("Effects");
+                    effect_manager.update_effects(delta_time);
+                }
+                {
+                    let _prof = cpu_profile_scope("FontAndDebugLine");
+                    debug_line_manager.update_debug_line();
+                    font_manager.update_font_manager();
+                }
+                {
+                    let _prof = cpu_profile_scope("ResourceGC");
+                    engine_service_locator::get_engine_resources_mut().update_garbage_collection(delta_time);
+                }
+                {
+                    let _prof = cpu_profile_scope("EngineUI");
+                    ui_manager.update_ui_manager(
+                        delta_time,
+                        self,
+                        &self._window_size,
+                        &self._time_data,
+                        &self._keyboard_input_data,
+                        &self._mouse_move_data,
+                        &self._mouse_input_data,
+                    );
+                }
 
                 // debug text
                 if constants::is_show_debug_text() {
@@ -1274,7 +1300,9 @@ impl<'a> EngineCore<'a> {
                     }
                 }
 
-                if constants::is_show_gpu_profiler() {
+                let show_cpu = constants::is_show_cpu_profiler();
+                let show_gpu = constants::is_show_gpu_profiler();
+                if show_cpu || show_gpu {
                     if !constants::is_show_debug_text() {
                         font_manager.log(format!(
                             "{:.2}fps / {:.3}ms (CPU Game: {:.2}ms | Render: {:.2}ms | Present: {:.2}ms)",
@@ -1285,12 +1313,21 @@ impl<'a> EngineCore<'a> {
                             self._time_data._average_present_time,
                         ));
                     }
-                    const GPU_PROFILER_HUD_MAX_ROWS: usize = 20;
-                    for line in renderer_context
-                        ._gpu_profiler
-                        .format_report(self._time_data._average_frame_time, GPU_PROFILER_HUD_MAX_ROWS)
-                    {
-                        font_manager.log(line);
+                    let max_rows_per_section = if show_cpu && show_gpu { 14 } else { 20 };
+                    if show_cpu {
+                        for line in
+                            cpu_profiler_format_report(self._time_data._average_frame_time, max_rows_per_section)
+                        {
+                            font_manager.log(line);
+                        }
+                    }
+                    if show_gpu {
+                        for line in renderer_context
+                            ._gpu_profiler
+                            .format_report(self._time_data._average_frame_time, max_rows_per_section)
+                        {
+                            font_manager.log(line);
+                        }
                     }
                 }
 
@@ -1312,6 +1349,7 @@ impl<'a> EngineCore<'a> {
                     &mut self._time_data,
                 );
                 self._time_data._acc_render_time += self._time_data.get_current_time() - render_time;
+                cpu_profiler_end_frame();
                 if let Some(timer) = first_frame_timer {
                     log::info!(
                         "[StartupTimer] First frame render_scene finished (intro_image presented): {:.2}ms",
@@ -1653,20 +1691,22 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
                     }
                 }
 
-                // Global GPU profiler shortcuts (F3: toggle HUD, F4: dump full pass timings to log)
+                // Global CPU/GPU profiler shortcuts (F3: toggle HUD, F4: dump full timings to log)
                 if !raw_key.repeat && raw_key.state == winit::event::ElementState::Pressed {
                     match raw_key.physical_key {
                         winit::keyboard::PhysicalKey::Code(KeyCode::F3) => {
-                            let next = !constants::is_show_gpu_profiler();
+                            let next = !(constants::is_show_cpu_profiler() || constants::is_show_gpu_profiler());
+                            constants::set_show_cpu_profiler(next);
                             constants::set_show_gpu_profiler(next);
-                            log::info!("GPU Profiler HUD: {}", if next { "ON" } else { "OFF" });
+                            log::info!("CPU & GPU Profiler HUD: {}", if next { "ON" } else { "OFF" });
                         }
                         winit::keyboard::PhysicalKey::Code(KeyCode::F4) => {
-                            let report = engine_core
-                                ._renderer_context
-                                ._gpu_profiler
-                                .format_report(engine_core._time_data._average_frame_time, usize::MAX);
-                            for line in report {
+                            let frame_ms = engine_core._time_data._average_frame_time;
+                            for line in cpu_profiler_format_report(frame_ms, usize::MAX) {
+                                log::info!("{}", line);
+                            }
+                            for line in engine_core._renderer_context._gpu_profiler.format_report(frame_ms, usize::MAX)
+                            {
                                 log::info!("{}", line);
                             }
                         }

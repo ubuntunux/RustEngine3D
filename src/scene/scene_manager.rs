@@ -1492,40 +1492,49 @@ impl<'a> SceneManager<'a> {
     }
 
     pub fn update_scene_manager(&mut self, delta_time: f64) {
-        TransformSystem::update(&mut self._transform_storage);
+        {
+            let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.Transforms");
+            TransformSystem::update(&mut self._transform_storage);
+        }
 
         let mut need_recapture_height_map = false;
         let mut need_recapture_scene_top_view = false;
         let mut need_refresh_light_probe = false;
 
-        for (_key, update_object_data) in self._dynamic_update_object_map.iter() {
-            let was_ready = update_object_data.borrow().is_ready();
-            update_object_data.borrow_mut().update_render_object_data(delta_time as f32);
-            let obj_ref = update_object_data.borrow();
-            if !was_ready && obj_ref.is_ready() {
-                need_recapture_height_map |= obj_ref._is_render_height_map;
-                need_recapture_scene_top_view |= !obj_ref._is_render_height_map && obj_ref.is_render_scene_top_view();
-                need_refresh_light_probe |= obj_ref._is_render_camera;
+        {
+            let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.ObjectsReady");
+            for (_key, update_object_data) in self._dynamic_update_object_map.iter() {
+                let was_ready = update_object_data.borrow().is_ready();
+                update_object_data.borrow_mut().update_render_object_data(delta_time as f32);
+                let obj_ref = update_object_data.borrow();
+                if !was_ready && obj_ref.is_ready() {
+                    need_recapture_height_map |= obj_ref._is_render_height_map;
+                    need_recapture_scene_top_view |=
+                        !obj_ref._is_render_height_map && obj_ref.is_render_scene_top_view();
+                    need_refresh_light_probe |= obj_ref._is_render_camera;
+                }
             }
-        }
 
-        for static_object_data in self._static_render_object_map.values() {
-            if !static_object_data.borrow().is_ready() && static_object_data.borrow_mut().check_and_update_ready_state()
-            {
-                let obj_ref = static_object_data.borrow();
-                need_recapture_height_map |= obj_ref._is_render_height_map;
-                need_recapture_scene_top_view |= !obj_ref._is_render_height_map && obj_ref.is_render_scene_top_view();
-                need_refresh_light_probe |= obj_ref._is_render_camera;
+            for static_object_data in self._static_render_object_map.values() {
+                if !static_object_data.borrow().is_ready()
+                    && static_object_data.borrow_mut().check_and_update_ready_state()
+                {
+                    let obj_ref = static_object_data.borrow();
+                    need_recapture_height_map |= obj_ref._is_render_height_map;
+                    need_recapture_scene_top_view |=
+                        !obj_ref._is_render_height_map && obj_ref.is_render_scene_top_view();
+                    need_refresh_light_probe |= obj_ref._is_render_camera;
+                }
             }
-        }
 
-        for skeletal_object_data in self._skeletal_render_object_map.values() {
-            if !skeletal_object_data.borrow().is_ready()
-                && skeletal_object_data.borrow_mut().check_and_update_ready_state()
-            {
-                let obj_ref = skeletal_object_data.borrow();
-                need_recapture_height_map |= obj_ref._is_render_height_map;
-                need_refresh_light_probe |= obj_ref._is_render_camera;
+            for skeletal_object_data in self._skeletal_render_object_map.values() {
+                if !skeletal_object_data.borrow().is_ready()
+                    && skeletal_object_data.borrow_mut().check_and_update_ready_state()
+                {
+                    let obj_ref = skeletal_object_data.borrow();
+                    need_recapture_height_map |= obj_ref._is_render_height_map;
+                    need_refresh_light_probe |= obj_ref._is_render_camera;
+                }
             }
         }
 
@@ -1545,14 +1554,14 @@ impl<'a> SceneManager<'a> {
         }
 
         let main_camera = ptr_as_mut(self.get_main_camera());
-        main_camera.update_camera_object_data();
-        let camera_position = *main_camera.get_camera_position();
-
         let mut main_light = self._main_light.as_ref().unwrap().borrow_mut();
-        main_light.update_light_data_with_camera(main_camera);
 
         begin_block!("gather local lights & probes");
         {
+            let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.LightsProbes");
+            main_camera.update_camera_object_data();
+            let camera_position = *main_camera.get_camera_position();
+            main_light.update_light_data_with_camera(main_camera);
             // Gather closest visible point lights sorted by distance to camera
             let mut point_light_candidates: Vec<(f32, crate::scene::light::PointLightData)> =
                 Vec::with_capacity(self._point_light_object_map.len());
@@ -1606,6 +1615,7 @@ impl<'a> SceneManager<'a> {
 
         begin_block!("gather render elements");
         {
+            let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.GatherElements");
             self._static_render_elements.clear();
             self._static_shadow_render_elements.clear();
             self._skeletal_render_elements.clear();
