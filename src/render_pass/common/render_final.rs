@@ -14,8 +14,14 @@ use ash::vk;
 
 use crate::renderer::push_constants::PushConstant_RenderFinal;
 use crate::renderer::render_target::RenderTargetType;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{RenderOption, RendererData};
 use crate::renderer::shader_buffer_data::ShaderBufferDataType;
+
+const RENDER_FINAL_SPECIALIZATION_MASK: u32 = (RenderOption::RenderDepthOfField as u32)
+    | (RenderOption::RenderBloom as u32)
+    | (RenderOption::RenderGodRays as u32)
+    | (RenderOption::RenderAutoExposure as u32)
+    | (RenderOption::RenderStylizedOutline as u32);
 
 pub const SEMANTIC_TEXTURE_COLOR_GRADING_LUT: &str = "TEXTURE_COLOR_GRADING_LUT";
 
@@ -159,6 +165,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
                 ..Default::default()
             },
         ],
+        _specialization_option_mask: RENDER_FINAL_SPECIALIZATION_MASK,
         ..Default::default()
     }];
 

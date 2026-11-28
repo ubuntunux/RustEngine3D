@@ -11,8 +11,10 @@ use crate::vulkan_context::vulkan_context::{self, BlendOperation};
 use ash::vk;
 
 use crate::renderer::render_target::RenderTargetType;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{RenderOption, RendererData};
 use crate::renderer::shader_buffer_data::ShaderBufferDataType;
+
+const RENDER_ATMOSPHERE_SPECIALIZATION_MASK: u32 = RenderOption::RenderSky as u32;
 use crate::scene::precomputed_atmosphere::{
     DEFAULT_LUMINANCE_TYPE, DEFAULT_USE_COMBINED_TEXTURES, Luminance, PushConstant_PrecomputedAtmosphere,
     USE_BAKED_PRECOMPUTED_ATMOSPHERE_TEXTURES,
@@ -223,6 +225,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
             _push_constant: Box::new(PushConstant_PrecomputedAtmosphere::default()),
         }],
         _descriptor_data_create_infos: descriptor_data_create_infos,
+        _specialization_option_mask: RENDER_ATMOSPHERE_SPECIALIZATION_MASK,
         ..Default::default()
     }];
 

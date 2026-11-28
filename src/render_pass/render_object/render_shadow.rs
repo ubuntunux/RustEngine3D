@@ -70,6 +70,11 @@ pub fn get_render_pass_data_create_info(
         dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         dependency_flags: vk::DependencyFlags::BY_REGION,
     }];
+    let dpsm_fragment_shader_file = if pixel_shader_file.is_empty() {
+        PathBuf::from("common/render_shadow_dpsm.frag")
+    } else {
+        PathBuf::new()
+    };
     let pipeline_data_create_infos = vec![PipelineDataCreateInfo {
         _pipeline_data_create_info_name: String::from(pipeline_data_name),
         _pipeline_vertex_shader_file: PathBuf::from(vertex_shader_file),
@@ -102,6 +107,8 @@ pub fn get_render_pass_data_create_info(
         }],
         _descriptor_data_create_infos: [common::get_descriptor_data_create_infos(), descriptor_data_create_infos]
             .concat(),
+        _enable_dpsm_companion: true,
+        _dpsm_fragment_shader_file: dpsm_fragment_shader_file,
         ..Default::default()
     }];
 

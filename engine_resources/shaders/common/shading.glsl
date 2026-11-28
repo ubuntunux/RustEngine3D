@@ -6,6 +6,10 @@
 #include "utility.glsl"
 #include "../precomputed_atmosphere/atmosphere_predefined.glsl"
 
+#ifndef EFFECTIVE_RENDER_OPTION
+#define EFFECTIVE_RENDER_OPTION scene_constants.RENDER_OPTION
+#endif
+
 float get_shadow_factor_func(
     const float time,
     const in ivec2 screen_pos,
@@ -1049,7 +1053,7 @@ vec4 surface_shading(
 
     const float raw_NoL = dot(N, L);
     float NoL = raw_NoL;
-    if ((scene_constants.RENDER_OPTION & RenderOption_RenderHalfLambert) != 0u)
+    if ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderHalfLambert) != 0u)
     {
         NoL = pow(saturate(NoL * 0.5 + 0.5), 2.0);
     }
@@ -1091,8 +1095,8 @@ vec4 surface_shading(
     vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
     vec3 specular_light = vec3(0.0, 0.0, 0.0);
 
-    if(!IS_COMBINED_SHADOW && ((scene_constants.RENDER_OPTION & RenderOption_RenderShadow) != 0u)) {
-        if ((scene_constants.RENDER_OPTION & RenderOption_RenderPCSS) != 0u)
+    if(!IS_COMBINED_SHADOW && ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderShadow) != 0u)) {
+        if ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderPCSS) != 0u)
         {
             shadow_factor *= get_shadow_factor_pcss_csm(
                 scene_constants.TIME,
@@ -1134,7 +1138,7 @@ vec4 surface_shading(
 
     // Image based lighting (indirect sky + ground bounce + SSGI, modulated by AO & sky_visibility, NOT direct shadow)
     apply_image_based_lighting(
-        scene_constants.RENDER_OPTION,
+        EFFECTIVE_RENDER_OPTION,
         texture_probe,
         scene_reflect_color,
         scene_gi_color,
@@ -1209,7 +1213,7 @@ vec4 surface_shading(
     }
 
     // Stylized Shading Models (Foliage backlit SSS & Character skin wrap + soft rim)
-    if ((scene_constants.RENDER_OPTION & RenderOption_RenderFoliageSSS) != 0u)
+    if ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderFoliageSSS) != 0u)
     {
         float foliage_mask = 0.0;
         if (shading_model == ShadingModel_Foliage)
@@ -1253,8 +1257,8 @@ vec4 surface_shading(
 
     // Point Lights (physical inverse-square attenuation + Contact Shadow or Dual-Paraboloid Shadow Map)
     const int light_count = min(MAX_POINT_LIGHTS, scene_constants.RENDER_POINT_LIGHT_COUNT);
-    const bool enable_local_contact_shadow = (scene_constants.RENDER_OPTION & RenderOption_RenderLocalContactShadow) != 0u;
-    const bool enable_point_light_dpsm = (scene_constants.RENDER_OPTION & RenderOption_RenderPointLightDPSM) != 0u;
+    const bool enable_local_contact_shadow = (EFFECTIVE_RENDER_OPTION & RenderOption_RenderLocalContactShadow) != 0u;
+    const bool enable_point_light_dpsm = (EFFECTIVE_RENDER_OPTION & RenderOption_RenderPointLightDPSM) != 0u;
     const int dpsm_shadow_count = enable_point_light_dpsm ? clamp(light_data.DPSM_PARAMS.z, 0, MAX_SHADOW_POINT_LIGHTS) : 0;
     int point_contact_shadow_budget = 4;
     for(int i = 0; i < light_count; ++i)
@@ -1402,13 +1406,13 @@ vec4 surface_shading(
     result += specular_light;
 
     // Volumetric Froxel Fog (0..VOLUMETRIC_FOG_FAR) + Far Exponential Height Fog fallback
-    if ((scene_constants.RENDER_OPTION & RenderOption_RenderHeightFog) != 0u && scene_constants.HEIGHT_FOG_INTENSITY > 0.001)
+    if ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderHeightFog) != 0u && scene_constants.HEIGHT_FOG_INTENSITY > 0.001)
     {
         float vol_transmittance = 1.0;
         float fog_start_dist = 18.0;
         float fog_base_density = 0.0022;
 #ifdef ENABLE_DEFERRED_LIGHTING_AND_FOG
-        if ((scene_constants.RENDER_OPTION & RenderOption_RenderVolumetricFog) != 0u)
+        if ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderVolumetricFog) != 0u)
         {
             // Sample 3D Froxel Volumetric Fog (scattered sun shafts + point/spot light halos + height mist)
             float fog_slice = volumetric_fog_linear_depth_to_slice(scene_linear_depth);

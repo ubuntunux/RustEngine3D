@@ -151,6 +151,54 @@ pub fn get_render_pass_data_create_infos(
     push_constant_data: &Box<dyn PushConstant>,
     descriptor_data_create_infos: &Vec<DescriptorDataCreateInfo>,
 ) -> Vec<RenderPassDataCreateInfo> {
+    get_render_pass_data_create_infos_internal(
+        renderer_data,
+        cull_mode,
+        pipeline_data_name,
+        vertex_shader_file,
+        pixel_shader_file,
+        push_constant_data,
+        descriptor_data_create_infos,
+        false,
+    )
+}
+
+/// Variant for guaranteed-opaque materials (no alpha discard in fragment shader).
+/// Uses a null fragment shader (vertex-only) in `depth_prepass` and CSM `render_shadow`
+/// for 2x hardware depth-only rasterization with zero texture fetches, and uses a minimal
+/// depth-only DPSM fragment shader for point-light shadow rendering.
+pub fn get_render_pass_data_create_infos_opaque(
+    renderer_data: &RendererData,
+    cull_mode: vk::CullModeFlags,
+    pipeline_data_name: &str,
+    vertex_shader_file: &str,
+    pixel_shader_file: &str,
+    push_constant_data: &Box<dyn PushConstant>,
+    descriptor_data_create_infos: &Vec<DescriptorDataCreateInfo>,
+) -> Vec<RenderPassDataCreateInfo> {
+    get_render_pass_data_create_infos_internal(
+        renderer_data,
+        cull_mode,
+        pipeline_data_name,
+        vertex_shader_file,
+        pixel_shader_file,
+        push_constant_data,
+        descriptor_data_create_infos,
+        true,
+    )
+}
+
+fn get_render_pass_data_create_infos_internal(
+    renderer_data: &RendererData,
+    cull_mode: vk::CullModeFlags,
+    pipeline_data_name: &str,
+    vertex_shader_file: &str,
+    pixel_shader_file: &str,
+    push_constant_data: &Box<dyn PushConstant>,
+    descriptor_data_create_infos: &Vec<DescriptorDataCreateInfo>,
+    opaque_depth_only: bool,
+) -> Vec<RenderPassDataCreateInfo> {
+    let depth_only_pixel_shader = if opaque_depth_only { "" } else { pixel_shader_file };
     vec![
         render_object::capture_height_map::get_render_pass_data_create_info(
             renderer_data,
@@ -167,7 +215,7 @@ pub fn get_render_pass_data_create_infos(
             cull_mode,
             pipeline_data_name,
             vertex_shader_file,
-            pixel_shader_file,
+            depth_only_pixel_shader,
             push_constant_data.clone(),
             descriptor_data_create_infos.clone(),
         ),
@@ -177,7 +225,7 @@ pub fn get_render_pass_data_create_infos(
             cull_mode,
             pipeline_data_name,
             vertex_shader_file,
-            pixel_shader_file,
+            depth_only_pixel_shader,
             push_constant_data.clone(),
             descriptor_data_create_infos.clone(),
         ),
@@ -292,7 +340,7 @@ pub fn get_render_pass_data_create_infos(
             RenderObjectType::Static,
             pipeline_data_name,
             vertex_shader_file,
-            pixel_shader_file,
+            depth_only_pixel_shader,
             push_constant_data.clone(),
             descriptor_data_create_infos.clone(),
         ),
@@ -301,7 +349,7 @@ pub fn get_render_pass_data_create_infos(
             RenderObjectType::Skeletal,
             pipeline_data_name,
             vertex_shader_file,
-            pixel_shader_file,
+            depth_only_pixel_shader,
             push_constant_data.clone(),
             descriptor_data_create_infos.clone(),
         ),

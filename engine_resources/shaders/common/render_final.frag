@@ -7,6 +7,8 @@
 #include "blending.glsl"
 #include "render_quad_common.glsl"
 
+layout(constant_id = 0) const uint SPEC_RENDER_OPTION = 0xffffffffu;
+
 layout(binding = 0) uniform sampler2D textureColor;
 layout(binding = 1) uniform sampler2D textureBloom0;
 layout(binding = 2) uniform sampler2D textureColorGradingLut;
@@ -488,7 +490,7 @@ float vignetting(vec2 uv, float inner_value, float outter_value)
 void main()
 {
     const vec2 texCoord = vs_output.texCoord;
-    const uint render_option = scene_constants.RENDER_OPTION;
+    const uint render_option = SPEC_RENDER_OPTION;
 
     // 1. AMD RCAS Sharpening on TAAU output
     vec3 hdr_color = SampleRCAS(texCoord, pushConstant._rcas_sharpness);

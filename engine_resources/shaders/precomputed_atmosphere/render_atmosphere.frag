@@ -9,6 +9,8 @@
 #include "atmosphere_common.glsl"
 #include "render_atmosphere_common.glsl"
 
+layout(constant_id = 0) const uint SPEC_RENDER_OPTION = 0xffffffffu;
+
 layout(location = 0) in VERTEX_OUTPUT vs_output;
 
 layout(location = 0) out vec4 out_color;
@@ -276,7 +278,7 @@ void main()
     }
 
     // Spherical-shell Volumetric Clouds (works seamlessly from ground, inside clouds, above clouds, and outer space)
-    bool render_cloud = ((scene_constants.RENDER_OPTION & RenderOption_RenderSky) != 0);
+    bool render_cloud = ((SPEC_RENDER_OPTION & RenderOption_RenderSky) != 0u);
     vec3 cloud_color = vec3(0.0);
     float cloud_opacity = 0.0;
 

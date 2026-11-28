@@ -80,8 +80,7 @@ void main() {
     out_vertex_output._projection_pos = view_constants.VIEW_ORIGIN_PROJECTION_JITTER * vec4(relative_pos, 1.0);
 #elif (RenderMode_Shadow == RenderMode)
     vec3 world_pos = relative_pos + view_constants.CAMERA_POSITION;
-    if (light_data.DPSM_PARAMS.x != 0)
-    {
+    #if defined(SHADOW_MODE_DPSM)
         vec3 light_pos = light_data.DPSM_LIGHT_POS_RADIUS.xyz;
         float light_radius = max(light_data.DPSM_LIGHT_POS_RADIUS.w, 0.001);
         float hemi_sign = (light_data.DPSM_PARAMS.y == 0) ? 1.0 : -1.0;
@@ -95,12 +94,10 @@ void main() {
         vec2 p_xy = vec2(dir.x / denom, -dir.y / denom);
         float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
         out_vertex_output._projection_pos = vec4(p_xy, rev_z, 1.0);
-    }
-    else
-    {
+    #else
         int cascade_idx = clamp(light_data.ACTIVE_SHADOW_CASCADE, 0, CSM_CASCADE_COUNT - 1);
         out_vertex_output._projection_pos = light_data.CSM_VIEW_PROJECTIONS[cascade_idx] * vec4(world_pos, 1.0);
-    }
+    #endif
 #elif (RenderMode_CaptureHeightMap == RenderMode)
     out_vertex_output._projection_pos = view_constants.CAPTURE_HEIGHT_MAP_VIEW_PROJECTION * vec4(relative_pos + view_constants.CAMERA_POSITION, 1.0);
 #endif

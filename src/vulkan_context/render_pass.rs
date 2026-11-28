@@ -89,6 +89,15 @@ pub struct PipelineDataCreateInfo {
     pub _vertex_input_attribute_descriptions: Vec<vk::VertexInputAttributeDescription>,
     pub _push_constant_data_list: Vec<PipelinePushConstantData>,
     pub _descriptor_data_create_infos: Vec<DescriptorDataCreateInfo>,
+    /// Bitmask of `RenderOption` flags relevant to this shader's `layout(constant_id = 0) SPEC_RENDER_OPTION`.
+    /// When non-zero, specialized `vk::Pipeline` variants are compiled on-demand per active option mask.
+    pub _specialization_option_mask: u32,
+    /// When true, also builds a companion `_dpsm_pipeline` compiled with `SHADOW_MODE_DPSM=1`
+    /// so CSM shadow pipelines stay free of `gl_FragDepth` (`DepthReplacing`) and DPSM branches.
+    pub _enable_dpsm_companion: bool,
+    /// Optional fragment shader override for the DPSM companion pipeline (used when the primary
+    /// CSM pipeline uses a null fragment shader for opaque depth-only rasterization).
+    pub _dpsm_fragment_shader_file: PathBuf,
 }
 
 impl Default for PipelineDataCreateInfo {
@@ -122,6 +131,9 @@ impl Default for PipelineDataCreateInfo {
             _vertex_input_attribute_descriptions: VertexData::create_vertex_input_attribute_descriptions(),
             _push_constant_data_list: Vec::new(),
             _descriptor_data_create_infos: Vec::new(),
+            _specialization_option_mask: 0,
+            _enable_dpsm_companion: false,
+            _dpsm_fragment_shader_file: PathBuf::new(),
         }
     }
 }
@@ -221,19 +233,38 @@ impl Default for ImageAttachmentDescription {
 }
 
 #[derive(Clone, Debug)]
+pub struct SpecializedPipelineState {
+    pub _render_pass: vk::RenderPass,
+    pub _has_depth_stencil_attachment: bool,
+    pub _relevant_option_mask: u32,
+    pub _create_info: PipelineDataCreateInfo,
+    pub _specialized_pipelines: HashMap<u32, vk::Pipeline>,
+}
+
+impl SpecializedPipelineState {
+    pub fn compute_cache_key(&self, render_option: u32) -> u32 {
+        render_option & self._relevant_option_mask
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct PipelineData<'a> {
     pub _pipeline_data_name: String,
     pub _compute_shader_create_info: vk::PipelineShaderStageCreateInfo<'a>,
     pub _vertex_shader_create_info: vk::PipelineShaderStageCreateInfo<'a>,
     pub _fragment_shader_create_info: vk::PipelineShaderStageCreateInfo<'a>,
+    pub _dpsm_vertex_shader_create_info: vk::PipelineShaderStageCreateInfo<'a>,
+    pub _dpsm_fragment_shader_create_info: vk::PipelineShaderStageCreateInfo<'a>,
     pub _ray_tracing_shader_create_infos: [vk::PipelineShaderStageCreateInfo<'a>; 3],
     pub _pipeline: vk::Pipeline,
+    pub _dpsm_pipeline: vk::Pipeline,
     pub _pipeline_bind_point: vk::PipelineBindPoint,
     pub _pipeline_layout: vk::PipelineLayout,
     pub _pipeline_dynamic_states: Vec<vk::DynamicState>,
     pub _descriptor_data: DescriptorData<'a>,
     pub _shader_binding_table: Option<BufferData>,
     pub _push_constant_data_list: Vec<PipelinePushConstantData>,
+    pub _specialized_pipeline_state: Option<Box<SpecializedPipelineState>>,
 }
 
 impl<'a> Default for PipelineData<'a> {
@@ -243,15 +274,78 @@ impl<'a> Default for PipelineData<'a> {
             _compute_shader_create_info: vk::PipelineShaderStageCreateInfo::default(),
             _vertex_shader_create_info: vk::PipelineShaderStageCreateInfo::default(),
             _fragment_shader_create_info: vk::PipelineShaderStageCreateInfo::default(),
+            _dpsm_vertex_shader_create_info: vk::PipelineShaderStageCreateInfo::default(),
+            _dpsm_fragment_shader_create_info: vk::PipelineShaderStageCreateInfo::default(),
             _ray_tracing_shader_create_infos: [vk::PipelineShaderStageCreateInfo::default(); 3],
             _pipeline: vk::Pipeline::null(),
+            _dpsm_pipeline: vk::Pipeline::null(),
             _pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
             _pipeline_layout: vk::PipelineLayout::null(),
             _pipeline_dynamic_states: Vec::new(),
             _descriptor_data: DescriptorData::default(),
             _shader_binding_table: None,
             _push_constant_data_list: Vec::new(),
+            _specialized_pipeline_state: None,
         }
+    }
+}
+
+impl<'a> PipelineData<'a> {
+    /// Returns a specialized `vk::Pipeline` compiled with `layout(constant_id = 0) SPEC_RENDER_OPTION`
+    /// set to `render_option & relevant_option_mask`, creating and caching it on first use.
+    /// Falls back to `self._pipeline` when specialization is not enabled on this pipeline.
+    pub fn get_or_create_specialized_pipeline(
+        &mut self,
+        device: &Device,
+        debug_utils_device: &ext::debug_utils::Device,
+        pipeline_cache: vk::PipelineCache,
+        render_option: u32,
+    ) -> vk::Pipeline {
+        let Some(state) = self._specialized_pipeline_state.as_mut() else {
+            return self._pipeline;
+        };
+        let key = state.compute_cache_key(render_option);
+        if let Some(&cached_pipeline) = state._specialized_pipelines.get(&key) {
+            return cached_pipeline;
+        }
+
+        let spec_entry = [vk::SpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: std::mem::size_of::<u32>(),
+        }];
+        let spec_data = key.to_ne_bytes();
+        let spec_info = vk::SpecializationInfo {
+            map_entry_count: spec_entry.len() as u32,
+            p_map_entries: spec_entry.as_ptr(),
+            data_size: spec_data.len(),
+            p_data: spec_data.as_ptr() as *const std::ffi::c_void,
+            ..Default::default()
+        };
+
+        let mut frag_stage = self._fragment_shader_create_info;
+        frag_stage.p_specialization_info = &spec_info;
+        let shader_stages = [self._vertex_shader_create_info, frag_stage];
+        let debug_name = format!("{}_spec_{:#x}", self._pipeline_data_name, key);
+        let specialized = build_graphics_pipeline(
+            device,
+            debug_utils_device,
+            state._render_pass,
+            pipeline_cache,
+            self._pipeline_layout,
+            &state._create_info,
+            state._has_depth_stencil_attachment,
+            &shader_stages,
+            &debug_name,
+        );
+        state._specialized_pipelines.insert(key, specialized);
+        log::info!(
+            "Created specialized pipeline '{}' (mask={:#x}, cached={})",
+            debug_name,
+            key,
+            state._specialized_pipelines.len()
+        );
+        specialized
     }
 }
 
@@ -527,38 +621,17 @@ pub fn destroy_pipeline_layout(device: &Device, pipeline_layout: vk::PipelineLay
     }
 }
 
-pub fn create_graphics_pipeline_data<'a>(
+fn build_graphics_pipeline(
     device: &Device,
     debug_utils_device: &ext::debug_utils::Device,
     render_pass: vk::RenderPass,
     pipeline_cache: vk::PipelineCache,
+    pipeline_layout: vk::PipelineLayout,
     pipeline_data_create_info: &PipelineDataCreateInfo,
     has_depth_stencil_attachment: bool,
-    descriptor_data: &DescriptorData<'a>,
-) -> PipelineData<'a> {
-    let vertex_shader_create_info = create_shader_stage_create_info(
-        device,
-        debug_utils_device,
-        &pipeline_data_create_info._pipeline_vertex_shader_file,
-        &pipeline_data_create_info._pipeline_shader_defines,
-        vk::ShaderStageFlags::VERTEX,
-    );
-    let fragment_shader_create_info = create_shader_stage_create_info(
-        device,
-        debug_utils_device,
-        &pipeline_data_create_info._pipeline_fragment_shader_file,
-        &pipeline_data_create_info._pipeline_shader_defines,
-        vk::ShaderStageFlags::FRAGMENT,
-    );
-    let descriptor_set_layouts = [descriptor_data._descriptor_set_layout];
-    let shader_stage_infos = vec![vertex_shader_create_info, fragment_shader_create_info];
-    let pipeline_layout = create_pipeline_layout(
-        device,
-        debug_utils_device,
-        pipeline_data_create_info._pipeline_data_create_info_name.as_str(),
-        &pipeline_data_create_info._push_constant_data_list,
-        &descriptor_set_layouts,
-    );
+    shader_stage_infos: &[vk::PipelineShaderStageCreateInfo],
+    debug_name: &str,
+) -> vk::Pipeline {
     let vertex_input_state_info = vk::PipelineVertexInputStateCreateInfo {
         vertex_binding_description_count: pipeline_data_create_info._vertex_input_bind_descriptions.len() as u32,
         p_vertex_binding_descriptions: pipeline_data_create_info._vertex_input_bind_descriptions.as_ptr(),
@@ -678,42 +751,161 @@ pub fn create_graphics_pipeline_data<'a>(
 
         debug_utils::set_object_debug_info(
             debug_utils_device,
-            pipeline_data_create_info._pipeline_data_create_info_name.as_str(),
+            debug_name,
             vk::ObjectType::PIPELINE,
             graphics_pipelines[0].as_raw(),
         );
-        log::trace!(
-            "    create_graphics_pipeline_data: {} ({:?})",
-            pipeline_data_create_info._pipeline_data_create_info_name,
-            graphics_pipelines
+        graphics_pipelines[0]
+    }
+}
+
+pub fn create_graphics_pipeline_data<'a>(
+    device: &Device,
+    debug_utils_device: &ext::debug_utils::Device,
+    render_pass: vk::RenderPass,
+    pipeline_cache: vk::PipelineCache,
+    pipeline_data_create_info: &PipelineDataCreateInfo,
+    has_depth_stencil_attachment: bool,
+    descriptor_data: &DescriptorData<'a>,
+) -> PipelineData<'a> {
+    let vertex_shader_create_info = create_shader_stage_create_info(
+        device,
+        debug_utils_device,
+        &pipeline_data_create_info._pipeline_vertex_shader_file,
+        &pipeline_data_create_info._pipeline_shader_defines,
+        vk::ShaderStageFlags::VERTEX,
+    );
+    let has_fragment_shader = !pipeline_data_create_info._pipeline_fragment_shader_file.as_os_str().is_empty();
+    let fragment_shader_create_info = if has_fragment_shader {
+        create_shader_stage_create_info(
+            device,
+            debug_utils_device,
+            &pipeline_data_create_info._pipeline_fragment_shader_file,
+            &pipeline_data_create_info._pipeline_shader_defines,
+            vk::ShaderStageFlags::FRAGMENT,
+        )
+    } else {
+        vk::PipelineShaderStageCreateInfo::default()
+    };
+    let descriptor_set_layouts = [descriptor_data._descriptor_set_layout];
+    let shader_stage_infos = if has_fragment_shader {
+        vec![vertex_shader_create_info, fragment_shader_create_info]
+    } else {
+        // Opaque Depth-Only fast path: vertex-only pipeline enables 2x hardware depth rasterization & Early-Z
+        vec![vertex_shader_create_info]
+    };
+    let pipeline_layout = create_pipeline_layout(
+        device,
+        debug_utils_device,
+        pipeline_data_create_info._pipeline_data_create_info_name.as_str(),
+        &pipeline_data_create_info._push_constant_data_list,
+        &descriptor_set_layouts,
+    );
+    let primary_pipeline = build_graphics_pipeline(
+        device,
+        debug_utils_device,
+        render_pass,
+        pipeline_cache,
+        pipeline_layout,
+        pipeline_data_create_info,
+        has_depth_stencil_attachment,
+        &shader_stage_infos,
+        pipeline_data_create_info._pipeline_data_create_info_name.as_str(),
+    );
+
+    // Optional Dual-Paraboloid Point Light Shadow companion pipeline (compiled with SHADOW_MODE_DPSM=1)
+    let mut dpsm_vertex_shader_create_info = vk::PipelineShaderStageCreateInfo::default();
+    let mut dpsm_fragment_shader_create_info = vk::PipelineShaderStageCreateInfo::default();
+    let mut dpsm_pipeline = vk::Pipeline::null();
+    if pipeline_data_create_info._enable_dpsm_companion {
+        let mut dpsm_defines = pipeline_data_create_info._pipeline_shader_defines.clone();
+        dpsm_defines.push(String::from("SHADOW_MODE_DPSM=1"));
+        dpsm_vertex_shader_create_info = create_shader_stage_create_info(
+            device,
+            debug_utils_device,
+            &pipeline_data_create_info._pipeline_vertex_shader_file,
+            &dpsm_defines,
+            vk::ShaderStageFlags::VERTEX,
         );
-        log::trace!(
-            "    shaderDefines: {:?}",
-            pipeline_data_create_info._pipeline_shader_defines
+        let dpsm_frag_path = if !pipeline_data_create_info._dpsm_fragment_shader_file.as_os_str().is_empty() {
+            &pipeline_data_create_info._dpsm_fragment_shader_file
+        } else {
+            &pipeline_data_create_info._pipeline_fragment_shader_file
+        };
+        dpsm_fragment_shader_create_info = create_shader_stage_create_info(
+            device,
+            debug_utils_device,
+            dpsm_frag_path,
+            &dpsm_defines,
+            vk::ShaderStageFlags::FRAGMENT,
         );
-        log::trace!(
-            "    vertexShader: {:#X} {:?}",
-            vertex_shader_create_info.module.as_raw(),
-            pipeline_data_create_info._pipeline_vertex_shader_file
+        let dpsm_stages = [dpsm_vertex_shader_create_info, dpsm_fragment_shader_create_info];
+        let dpsm_name = format!("{}_dpsm", pipeline_data_create_info._pipeline_data_create_info_name);
+        dpsm_pipeline = build_graphics_pipeline(
+            device,
+            debug_utils_device,
+            render_pass,
+            pipeline_cache,
+            pipeline_layout,
+            pipeline_data_create_info,
+            has_depth_stencil_attachment,
+            &dpsm_stages,
+            &dpsm_name,
         );
+    }
+
+    let specialized_pipeline_state =
+        if pipeline_data_create_info._specialization_option_mask != 0 && has_fragment_shader {
+            Some(Box::new(SpecializedPipelineState {
+                _render_pass: render_pass,
+                _has_depth_stencil_attachment: has_depth_stencil_attachment,
+                _relevant_option_mask: pipeline_data_create_info._specialization_option_mask,
+                _create_info: pipeline_data_create_info.clone(),
+                _specialized_pipelines: HashMap::new(),
+            }))
+        } else {
+            None
+        };
+
+    log::trace!(
+        "    create_graphics_pipeline_data: {} ({:?})",
+        pipeline_data_create_info._pipeline_data_create_info_name,
+        primary_pipeline
+    );
+    log::trace!(
+        "    shaderDefines: {:?}",
+        pipeline_data_create_info._pipeline_shader_defines
+    );
+    log::trace!(
+        "    vertexShader: {:#X} {:?}",
+        vertex_shader_create_info.module.as_raw(),
+        pipeline_data_create_info._pipeline_vertex_shader_file
+    );
+    if has_fragment_shader {
         log::trace!(
             "    fragmentShader: {:#X} {:?}",
             fragment_shader_create_info.module.as_raw(),
             pipeline_data_create_info._pipeline_fragment_shader_file
         );
+    } else {
+        log::trace!("    fragmentShader: <None (Depth-Only)>");
+    }
 
-        PipelineData {
-            _pipeline_data_name: pipeline_data_create_info._pipeline_data_create_info_name.clone(),
-            _vertex_shader_create_info: vertex_shader_create_info,
-            _fragment_shader_create_info: fragment_shader_create_info,
-            _pipeline: graphics_pipelines[0],
-            _pipeline_layout: pipeline_layout,
-            _pipeline_bind_point: pipeline_data_create_info._pipeline_bind_point,
-            _pipeline_dynamic_states: pipeline_data_create_info._pipeline_dynamic_states.clone(),
-            _descriptor_data: descriptor_data.clone(),
-            _push_constant_data_list: pipeline_data_create_info._push_constant_data_list.clone(),
-            ..Default::default()
-        }
+    PipelineData {
+        _pipeline_data_name: pipeline_data_create_info._pipeline_data_create_info_name.clone(),
+        _vertex_shader_create_info: vertex_shader_create_info,
+        _fragment_shader_create_info: fragment_shader_create_info,
+        _dpsm_vertex_shader_create_info: dpsm_vertex_shader_create_info,
+        _dpsm_fragment_shader_create_info: dpsm_fragment_shader_create_info,
+        _pipeline: primary_pipeline,
+        _dpsm_pipeline: dpsm_pipeline,
+        _pipeline_layout: pipeline_layout,
+        _pipeline_bind_point: pipeline_data_create_info._pipeline_bind_point,
+        _pipeline_dynamic_states: pipeline_data_create_info._pipeline_dynamic_states.clone(),
+        _descriptor_data: descriptor_data.clone(),
+        _push_constant_data_list: pipeline_data_create_info._push_constant_data_list.clone(),
+        _specialized_pipeline_state: specialized_pipeline_state,
+        ..Default::default()
     }
 }
 
@@ -956,16 +1148,54 @@ pub fn destroy_pipeline_data(device: &Device, pipeline_data: &mut PipelineData) 
     );
     unsafe {
         device.destroy_pipeline(pipeline_data._pipeline, None);
+        if pipeline_data._dpsm_pipeline != vk::Pipeline::null() {
+            device.destroy_pipeline(pipeline_data._dpsm_pipeline, None);
+            pipeline_data._dpsm_pipeline = vk::Pipeline::null();
+        }
+        if let Some(state) = pipeline_data._specialized_pipeline_state.as_mut() {
+            for (_, &spec_pipeline) in state._specialized_pipelines.iter() {
+                device.destroy_pipeline(spec_pipeline, None);
+            }
+            state._specialized_pipelines.clear();
+        }
         device.destroy_pipeline_layout(pipeline_data._pipeline_layout, None);
     }
     destroy_shader_stage_create_info(device, &pipeline_data._compute_shader_create_info);
     destroy_shader_stage_create_info(device, &pipeline_data._vertex_shader_create_info);
     destroy_shader_stage_create_info(device, &pipeline_data._fragment_shader_create_info);
+    destroy_shader_stage_create_info(device, &pipeline_data._dpsm_vertex_shader_create_info);
+    destroy_shader_stage_create_info(device, &pipeline_data._dpsm_fragment_shader_create_info);
     for shader_create_info in pipeline_data._ray_tracing_shader_create_infos {
         destroy_shader_stage_create_info(device, &shader_create_info);
     }
     if pipeline_data._shader_binding_table.is_some() {
         buffer::destroy_buffer_data(device, &pipeline_data._shader_binding_table.unwrap());
         pipeline_data._shader_binding_table = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_specialized_pipeline_state_mask_deduplication() {
+        let state = SpecializedPipelineState {
+            _render_pass: vk::RenderPass::null(),
+            _has_depth_stencil_attachment: false,
+            _relevant_option_mask: (1u32 << 4) | (1u32 << 11) | (1u32 << 12),
+            _create_info: PipelineDataCreateInfo::default(),
+            _specialized_pipelines: HashMap::new(),
+        };
+        // Toggling irrelevant bits (e.g., bit 0 or bit 18) yields the exact same cache key
+        let key_a = state.compute_cache_key((1u32 << 4) | (1u32 << 0));
+        let key_b = state.compute_cache_key((1u32 << 4) | (1u32 << 18));
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_a, 1u32 << 4);
+
+        // Toggling a relevant bit produces a distinct cache key
+        let key_c = state.compute_cache_key((1u32 << 4) | (1u32 << 11));
+        assert_ne!(key_a, key_c);
+        assert_eq!(key_c, (1u32 << 4) | (1u32 << 11));
     }
 }

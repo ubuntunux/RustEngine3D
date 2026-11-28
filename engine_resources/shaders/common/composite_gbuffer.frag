@@ -5,6 +5,9 @@
 #include "scene_constants.glsl"
 #include "utility.glsl"
 #include "../precomputed_atmosphere/atmosphere_predefined.glsl"
+
+layout(constant_id = 0) const uint SPEC_RENDER_OPTION = 0xffffffffu;
+#define EFFECTIVE_RENDER_OPTION SPEC_RENDER_OPTION
 #define ENABLE_DEFERRED_LIGHTING_AND_FOG
 #include "shading.glsl"
 #include "render_quad_common.glsl"
@@ -84,8 +87,8 @@ void main() {
     float shadow_resolved = 1.0;
     float ao_resolved = 1.0;
     vec3 bent_normal = N;
-    const bool has_shadow_option = (scene_constants.RENDER_OPTION & RenderOption_RenderShadow) != 0u;
-    const bool has_ssao_option = (scene_constants.RENDER_OPTION & RenderOption_RenderSSAO) != 0u;
+    const bool has_shadow_option = (SPEC_RENDER_OPTION & RenderOption_RenderShadow) != 0u;
+    const bool has_ssao_option = (SPEC_RENDER_OPTION & RenderOption_RenderSSAO) != 0u;
     if (has_shadow_option || has_ssao_option)
     {
         vec4 shadow_ao_center = textureLod(textureShadowResolved, vs_output.texCoord, 0.0);
@@ -137,7 +140,7 @@ void main() {
     );
 
     vec4 scene_reflect_color = vec4(0.0);
-    if ((scene_constants.RENDER_OPTION & RenderOption_RenderSSR) != 0u)
+    if ((SPEC_RENDER_OPTION & RenderOption_RenderSSR) != 0u)
     {
         vec4 ssr_center = textureLod(textureSceneReflect, vs_output.texCoord, 0.0);
         vec2 inv_ssr_size = 1.0 / max(vec2(textureSize(textureSceneReflect, 0)), vec2(1.0));
@@ -162,7 +165,7 @@ void main() {
     }
 
     vec4 scene_gi_color = vec4(0.0);
-    if ((scene_constants.RENDER_OPTION & RenderOption_RenderSSGI) != 0u)
+    if ((SPEC_RENDER_OPTION & RenderOption_RenderSSGI) != 0u)
     {
         vec4 gi_center = textureLod(textureSceneGI, vs_output.texCoord, 0.0);
         vec2 inv_gi_size = 1.0 / max(vec2(textureSize(textureSceneGI, 0)), vec2(1.0));

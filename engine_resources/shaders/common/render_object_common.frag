@@ -102,8 +102,7 @@ void main() {
 #elif (RenderMode_DepthPrepass == RenderMode)
     outDepth = gl_FragCoord.z;
 #elif (RenderMode_Shadow == RenderMode)
-    if (light_data.DPSM_PARAMS.x != 0)
-    {
+    #if defined(SHADOW_MODE_DPSM)
         vec3 world_pos = in_vertex_output._relative_position.xyz + view_constants.CAMERA_POSITION;
         vec3 light_pos = light_data.DPSM_LIGHT_POS_RADIUS.xyz;
         float light_radius = max(light_data.DPSM_LIGHT_POS_RADIUS.w, 0.001);
@@ -124,11 +123,8 @@ void main() {
         float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
         gl_FragDepth = rev_z;
         outDepth = rev_z;
-    }
-    else
-    {
-        gl_FragDepth = gl_FragCoord.z;
+    #else
         outDepth = gl_FragCoord.z;
-    }
+    #endif
 #endif
 }

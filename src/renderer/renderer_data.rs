@@ -398,9 +398,8 @@ impl<'a> RendererData<'a> {
             ],
         );
 
-        if self.has_render_option(RenderOption::RenderOcean) {
-            self.get_fft_ocean_mut().prepare_framebuffer_and_descriptors(self);
-        }
+        // Always prepare ocean framebuffers/descriptors so RenderOcean can be toggled safely at runtime
+        self.get_fft_ocean_mut().prepare_framebuffer_and_descriptors(self);
 
         if self.has_render_option(RenderOption::RenderAtmosphere) {
             self.get_atmosphere_mut().prepare_framebuffer_and_descriptors(self);
@@ -1315,7 +1314,7 @@ impl<'a> RendererData<'a> {
             );
 
             // render atmosphere
-            renderer_context.render_render_pass_pipeline(
+            renderer_context.render_render_pass_pipeline_specialized(
                 command_buffer,
                 swapchain_index,
                 render_atmosphere_pipeline_binding_data,
@@ -1323,6 +1322,7 @@ impl<'a> RendererData<'a> {
                 Some(&self._render_context_light_probe._render_atmosphere_framebuffer_data_list[layer_index]),
                 Some(&self._render_context_light_probe._render_atmosphere_descriptor_sets[layer_index]),
                 Some(&render_atmosphere_push_constants),
+                self._render_option,
             );
 
             // composite atmosphere for only sky
@@ -1528,6 +1528,7 @@ impl<'a> RendererData<'a> {
             render_elements,
             None,
             None,
+            false,
         );
     }
 
@@ -1540,6 +1541,7 @@ impl<'a> RendererData<'a> {
         render_elements: &Vec<RenderElementData>,
         custom_viewport_scissor: Option<(vk::Viewport, vk::Rect2D)>,
         custom_framebuffer: Option<&crate::vulkan_context::framebuffer::FramebufferData<'a>>,
+        use_dpsm_pipeline: bool,
     ) {
         if 0 == render_elements.len() {
             return;
@@ -1570,12 +1572,19 @@ impl<'a> RendererData<'a> {
                         if false == prev_pipeline_data.is_null() {
                             renderer_context.end_render_pass(command_buffer);
                         }
-                        renderer_context.begin_render_pass_pipeline(
+                        let pipeline_override =
+                            if use_dpsm_pipeline && pipeline_data._dpsm_pipeline != vk::Pipeline::null() {
+                                Some(pipeline_data._dpsm_pipeline)
+                            } else {
+                                None
+                            };
+                        renderer_context.begin_render_pass_pipeline_with_override(
                             command_buffer,
                             swapchain_index,
                             render_pass_data,
                             pipeline_data,
                             custom_framebuffer,
+                            pipeline_override,
                         );
                         if let Some((viewport, scissor)) = custom_viewport_scissor {
                             renderer_context.set_viewport_and_scissor(command_buffer, viewport, scissor);
@@ -1970,7 +1979,7 @@ impl<'a> RendererData<'a> {
             "render_shadow_ao",
         );
 
-        renderer_context.render_material_instance(
+        renderer_context.render_material_instance_specialized(
             command_buffer,
             swapchain_index,
             "common/render_shadow_ao",
@@ -1979,6 +1988,7 @@ impl<'a> RendererData<'a> {
             None,
             None,
             None,
+            self._render_option,
         );
     }
 
@@ -1999,7 +2009,7 @@ impl<'a> RendererData<'a> {
             RenderTargetType::SSRResolvedPrev => Some(&self._render_context_composite_gbuffer._descriptor_sets1),
             _ => panic!("error"),
         };
-        renderer_context.render_material_instance(
+        renderer_context.render_material_instance_specialized(
             command_buffer,
             swapchain_index,
             "common/composite_gbuffer",
@@ -2008,6 +2018,7 @@ impl<'a> RendererData<'a> {
             None,
             descriptor_sets,
             None,
+            self._render_option,
         );
     }
 
@@ -2341,15 +2352,6 @@ impl<'a> RendererData<'a> {
 
             self.clear_render_targets(command_buffer, swapchain_index, renderer_context, &quad_geometry_data);
 
-            if self.has_render_option(RenderOption::RenderOcean) {
-                self._fft_ocean.compute_slope_variance_texture(
-                    command_buffer,
-                    swapchain_index,
-                    &quad_geometry_data,
-                    renderer_context,
-                );
-            }
-
             if self.has_render_option(RenderOption::RenderAtmosphere) {
                 self._atmosphere.precompute(command_buffer, swapchain_index, &quad_geometry_data, renderer_context);
             }
@@ -2487,6 +2489,7 @@ impl<'a> RendererData<'a> {
                     &static_shadow_render_elements,
                     Some((viewport, scissor)),
                     None,
+                    false,
                 );
                 self.render_solid_object_with_viewport(
                     renderer_context,
@@ -2496,6 +2499,7 @@ impl<'a> RendererData<'a> {
                     &skeletal_shadow_render_elements,
                     Some((viewport, scissor)),
                     None,
+                    false,
                 );
             }
 
@@ -2622,6 +2626,7 @@ impl<'a> RendererData<'a> {
                                 &static_shadow_render_elements,
                                 Some((viewport, scissor)),
                                 static_fb,
+                                true,
                             );
                         }
                         if skeletal_fb.is_some() {
@@ -2633,6 +2638,7 @@ impl<'a> RendererData<'a> {
                                 &skeletal_shadow_render_elements,
                                 Some((viewport, scissor)),
                                 skeletal_fb,
+                                true,
                             );
                         }
                     }
@@ -2669,6 +2675,14 @@ impl<'a> RendererData<'a> {
 
         // fft-simulation
         if self.has_render_option(RenderOption::RenderOcean) {
+            if !self._fft_ocean.is_slope_variance_computed() {
+                self._fft_ocean.compute_slope_variance_texture(
+                    command_buffer,
+                    swapchain_index,
+                    &quad_geometry_data,
+                    renderer_context,
+                );
+            }
             let _label_fft_simulation = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
@@ -2828,6 +2842,7 @@ impl<'a> RendererData<'a> {
                 &quad_geometry_data,
                 &renderer_context,
                 render_light_probe_mode,
+                self._render_option,
             );
 
             // Refresh SceneColor mip chain after atmosphere/sky so God Rays, Auto-Exposure, and next-frame SSR/SSGI see sky + sun + clouds
@@ -2900,7 +2915,7 @@ impl<'a> RendererData<'a> {
                 1.0
             };
             let descriptor_sets = self._render_context_render_final.get_descriptor_sets(self._color_grading_lut);
-            renderer_context.render_material_instance(
+            renderer_context.render_material_instance_specialized(
                 command_buffer,
                 swapchain_index,
                 "common/render_final",
@@ -2914,6 +2929,7 @@ impl<'a> RendererData<'a> {
                     _rcas_sharpness: rcas_sharpness,
                     _color_grading_strength: color_grading_strength,
                 }),
+                self._render_option,
             );
         }
 

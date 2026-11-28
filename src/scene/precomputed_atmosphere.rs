@@ -1413,9 +1413,10 @@ impl<'a> Atmosphere<'a> {
         quad_geometry_data: &GeometryData,
         renderer_context: &RendererContext<'a>,
         render_light_probe_mode: bool,
+        render_option: u32,
     ) {
         // Render Atmosphere
-        renderer_context.render_material_instance(
+        renderer_context.render_material_instance_specialized(
             command_buffer,
             swapchain_index,
             "precomputed_atmosphere/precomputed_atmosphere",
@@ -1427,6 +1428,7 @@ impl<'a> Atmosphere<'a> {
                 _render_light_probe_mode: if render_light_probe_mode { 1 } else { 0 },
                 ..Default::default()
             }),
+            render_option,
         );
 
         // Anti-Aliasing

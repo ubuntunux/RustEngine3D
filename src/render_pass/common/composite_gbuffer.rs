@@ -12,8 +12,22 @@ use crate::vulkan_context::render_pass::{
 use crate::vulkan_context::vulkan_context::{self, BlendOperation};
 
 use crate::renderer::render_target::RenderTargetType;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{RenderOption, RendererData};
 use crate::renderer::shader_buffer_data::ShaderBufferDataType;
+
+const COMPOSITE_GBUFFER_SPECIALIZATION_MASK: u32 = (RenderOption::RenderShadow as u32)
+    | (RenderOption::RenderSSAO as u32)
+    | (RenderOption::RenderSSR as u32)
+    | (RenderOption::RenderSSGI as u32)
+    | (RenderOption::RenderHalfLambert as u32)
+    | (RenderOption::RenderShadowTint as u32)
+    | (RenderOption::RenderRimLight as u32)
+    | (RenderOption::RenderFoliageSSS as u32)
+    | (RenderOption::RenderPCSS as u32)
+    | (RenderOption::RenderHeightFog as u32)
+    | (RenderOption::RenderVolumetricFog as u32)
+    | (RenderOption::RenderLocalContactShadow as u32)
+    | (RenderOption::RenderPointLightDPSM as u32);
 
 pub const SEMANTIC_TEXTURE_SHADOW_AO: &str = "TEXTURE_SHADOW_AO";
 pub const SEMANTIC_TEXTURE_SCENE_REFLECT: &str = "TEXTURE_SCENE_REFLECT";
@@ -249,6 +263,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
                 ..Default::default()
             },
         ],
+        _specialization_option_mask: COMPOSITE_GBUFFER_SPECIALIZATION_MASK,
         ..Default::default()
     }];
 

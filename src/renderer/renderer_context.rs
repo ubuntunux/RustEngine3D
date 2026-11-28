@@ -737,6 +737,80 @@ impl<'a> RendererContext<'a> {
         );
     }
 
+    pub fn render_material_instance_specialized(
+        &self,
+        command_buffer: CommandBuffer,
+        swapchain_index: u32,
+        material_instance_name: &str,
+        render_pass_pipeline_data_name: &str,
+        geometry_data: &GeometryData,
+        custom_framebuffer_data: Option<&FramebufferData>,
+        custom_descriptor_sets: Option<&SwapchainArray<vk::DescriptorSet>>,
+        push_constant_data: Option<&dyn PushConstant>,
+        render_option: u32,
+    ) {
+        let engine_resources = get_engine_resources();
+        let material_instance_data = engine_resources.get_material_instance_data(material_instance_name).borrow();
+        let pipeline_binding_data = if render_pass_pipeline_data_name.is_empty() {
+            material_instance_data.get_default_pipeline_binding_data()
+        } else {
+            material_instance_data.get_pipeline_binding_data(render_pass_pipeline_data_name)
+        };
+        self.render_render_pass_pipeline_specialized(
+            command_buffer,
+            swapchain_index,
+            pipeline_binding_data,
+            geometry_data,
+            custom_framebuffer_data,
+            custom_descriptor_sets,
+            push_constant_data,
+            render_option,
+        );
+    }
+
+    pub fn render_render_pass_pipeline_specialized(
+        &self,
+        command_buffer: CommandBuffer,
+        swapchain_index: u32,
+        pipeline_binding_data: &PipelineBindingData,
+        geometry_data: &GeometryData,
+        custom_framebuffer_data: Option<&FramebufferData>,
+        custom_descriptor_sets: Option<&SwapchainArray<vk::DescriptorSet>>,
+        push_constant_data: Option<&dyn PushConstant>,
+        render_option: u32,
+    ) {
+        let specialized_pipeline = {
+            let mut pipeline_data_mut = pipeline_binding_data.get_pipeline_data().borrow_mut();
+            pipeline_data_mut.get_or_create_specialized_pipeline(
+                &self._device,
+                self.get_debug_utils(),
+                self.get_pipeline_cache(),
+                render_option,
+            )
+        };
+        let render_pass_data = &pipeline_binding_data.get_render_pass_data().borrow();
+        let pipeline_data = &pipeline_binding_data.get_pipeline_data().borrow();
+        self.begin_render_pass_pipeline_with_override(
+            command_buffer,
+            swapchain_index,
+            render_pass_data,
+            pipeline_data,
+            custom_framebuffer_data,
+            Some(specialized_pipeline),
+        );
+        self.bind_descriptor_sets(
+            command_buffer,
+            swapchain_index,
+            pipeline_binding_data,
+            custom_descriptor_sets,
+        );
+        if let Some(push_constant_data) = push_constant_data {
+            self.upload_push_constant_data(command_buffer, pipeline_data, push_constant_data);
+        }
+        self.draw_elements_instanced(command_buffer, geometry_data, &[], 1);
+        self.end_render_pass(command_buffer);
+    }
+
     pub fn render_render_pass_pipeline(
         &self,
         command_buffer: CommandBuffer,
@@ -812,6 +886,25 @@ impl<'a> RendererContext<'a> {
         pipeline_data: &PipelineData,
         custom_framebuffer: Option<&FramebufferData>,
     ) {
+        self.begin_render_pass_pipeline_with_override(
+            command_buffer,
+            swapchain_index,
+            render_pass_data,
+            pipeline_data,
+            custom_framebuffer,
+            None,
+        );
+    }
+
+    pub fn begin_render_pass_pipeline_with_override(
+        &self,
+        command_buffer: CommandBuffer,
+        swapchain_index: u32,
+        render_pass_data: &RenderPassData,
+        pipeline_data: &PipelineData,
+        custom_framebuffer: Option<&FramebufferData>,
+        pipeline_override: Option<vk::Pipeline>,
+    ) {
         let engine_resources = get_engine_resources();
         let framebuffer_data: *const FramebufferData = match custom_framebuffer {
             Some(custom_framebuffer) => custom_framebuffer,
@@ -819,6 +912,7 @@ impl<'a> RendererContext<'a> {
                 engine_resources.get_framebuffer_data(render_pass_data.get_render_pass_data_name().as_str()).as_ptr()
             }
         };
+        let pipeline_handle = pipeline_override.unwrap_or(pipeline_data._pipeline);
         unsafe {
             let render_pass_begin_info = (&(*framebuffer_data))._render_pass_begin_infos[swapchain_index as usize];
             let pipeline_bind_point = pipeline_data._pipeline_bind_point;
@@ -841,7 +935,7 @@ impl<'a> RendererContext<'a> {
                 );
             }
 
-            self._device.cmd_bind_pipeline(command_buffer, pipeline_bind_point, pipeline_data._pipeline);
+            self._device.cmd_bind_pipeline(command_buffer, pipeline_bind_point, pipeline_handle);
         }
     }
 

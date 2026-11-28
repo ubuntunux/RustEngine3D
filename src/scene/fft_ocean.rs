@@ -80,6 +80,7 @@ pub struct FFTOcean<'a> {
     _simulation_amplitude: f32,
     _simulation_scale: f32,
     _is_render_ocean: bool,
+    _is_slope_variance_computed: bool,
     _acc_time: f32,
     _fft_seed: i32,
     _simulation_size: [f32; 4],
@@ -114,6 +115,7 @@ impl<'a> Default for FFTOcean<'a> {
             _simulation_amplitude: 2.0,
             _simulation_scale: simulation_scale,
             _is_render_ocean: true,
+            _is_slope_variance_computed: false,
             _acc_time: 0.0,
             _fft_seed: DEFAULT_FFT_SEED,
             _simulation_size: [
@@ -186,6 +188,10 @@ impl<'a> FFTOcean<'a> {
 
     pub fn set_height(&mut self, sea_height: f32) {
         self._height = sea_height
+    }
+
+    pub fn is_slope_variance_computed(&self) -> bool {
+        self._is_slope_variance_computed
     }
 
     pub fn register_fft_ocean_textures(&mut self, renderer_context: &RendererContext<'a>) {
@@ -319,9 +325,11 @@ impl<'a> FFTOcean<'a> {
         self._fft_wave_y_fft_b_descriptor_sets.clear();
         self._fft_a_generate_mips_descriptor_sets.clear();
         self._render_fft_ocean_descriptor_sets.clear();
+        self._is_slope_variance_computed = false;
     }
 
     pub fn prepare_framebuffer_and_descriptors(&mut self, renderer_data: &RendererData) {
+        self._is_slope_variance_computed = false;
         let engine_resources = get_engine_resources();
         let device = renderer_data.get_renderer_context().get_device();
         let debug_utils_device = renderer_data.get_renderer_context().get_debug_utils();
@@ -615,7 +623,7 @@ impl<'a> FFTOcean<'a> {
     }
 
     pub fn compute_slope_variance_texture(
-        &self,
+        &mut self,
         command_buffer: vk::CommandBuffer,
         swapchain_index: u32,
         quad_geometry_data: &GeometryData,
@@ -654,6 +662,7 @@ impl<'a> FFTOcean<'a> {
                 Some(&push_constants),
             );
         }
+        self._is_slope_variance_computed = true;
     }
 
     pub fn update(&mut self, delta_time: f64) {

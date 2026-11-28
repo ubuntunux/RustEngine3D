@@ -11,8 +11,14 @@ use crate::vulkan_context::vulkan_context::{self, BlendOperation};
 use ash::vk;
 
 use crate::renderer::render_target::RenderTargetType;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{RenderOption, RendererData};
 use crate::renderer::shader_buffer_data::ShaderBufferDataType;
+
+const RENDER_SHADOW_AO_SPECIALIZATION_MASK: u32 = (RenderOption::RenderShadow as u32)
+    | (RenderOption::RenderSSAO as u32)
+    | (RenderOption::RenderPCSS as u32)
+    | (RenderOption::RenderContactShadow as u32)
+    | (RenderOption::RenderSky as u32);
 
 pub fn get_framebuffer_data_create_info(renderer_data: &RendererData) -> FramebufferDataCreateInfo {
     framebuffer::create_framebuffer_data_create_info(
@@ -145,6 +151,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
                 ..Default::default()
             },
         ],
+        _specialization_option_mask: RENDER_SHADOW_AO_SPECIALIZATION_MASK,
         ..Default::default()
     }];
 
