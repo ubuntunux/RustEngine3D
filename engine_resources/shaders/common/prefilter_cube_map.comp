@@ -10,7 +10,7 @@ layout(push_constant) uniform PushConstant_PrefilterCubeMap
     uint _reserved2;
 } pushConstant;
 
-layout(local_size_x = 1, local_size_y = 1) in;
+layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba16f, binding = 0) uniform readonly image2D img_input_0;
 layout(rgba16f, binding = 1) uniform readonly image2D img_input_1;
 layout(rgba16f, binding = 2) uniform readonly image2D img_input_2;

@@ -1,6 +1,7 @@
 use std::cmp::max;
 use std::num::Wrapping;
 
+use crate::constants;
 use crate::core::engine_service_locator::{get_engine_resources, get_engine_resources_mut};
 use crate::render_pass::common::downsampling;
 use crate::render_pass::fft_ocean::render_fft_waves;
@@ -767,9 +768,25 @@ impl<'a> FFTOcean<'a> {
         }
 
         // fft a generate mips
+        let pre_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[pre_barrier],
+            &[],
+            &[],
+        );
+
         let material_instance_data = engine_resources.get_material_instance_data("common/downsampling").borrow();
         let pipeline_binding_data = material_instance_data.get_default_pipeline_binding_data();
         let pipeline_data = &pipeline_binding_data.get_pipeline_data().borrow();
+        let mip_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
         renderer_context.begin_compute_pipeline(command_buffer, pipeline_data);
         let layer_count = self._fft_a_generate_mips_descriptor_sets.len();
         for layer in 0..layer_count {
@@ -783,14 +800,33 @@ impl<'a> FFTOcean<'a> {
                     pipeline_binding_data,
                     descriptor_sets,
                 );
-                renderer_context.dispatch_compute_pipeline(
-                    command_buffer,
-                    max(1, self._fft_a_generate_mips_dispatch_group_x >> (mip_level + 1)),
-                    max(1, self._fft_a_generate_mips_dispatch_group_y >> (mip_level + 1)),
-                    1,
-                );
+                let dispatch_x = max(1, self._fft_a_generate_mips_dispatch_group_x >> (mip_level + 1))
+                    .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+                let dispatch_y = max(1, self._fft_a_generate_mips_dispatch_group_y >> (mip_level + 1))
+                    .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+                renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_x, dispatch_y, 1);
+                if mip_level + 1 < mip_levels {
+                    renderer_context.pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[mip_barrier],
+                        &[],
+                        &[],
+                    );
+                }
             }
         }
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[mip_barrier],
+            &[],
+            &[],
+        );
     }
 
     pub fn render_ocean(

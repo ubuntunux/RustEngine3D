@@ -960,6 +960,56 @@ impl<'a> RendererContext<'a> {
         }
     }
 
+    /// Rebinds a graphics pipeline (and its dynamic viewport/scissor state) without
+    /// ending/restarting the currently active `vk::RenderPass`.
+    pub fn bind_graphics_pipeline_only(
+        &self,
+        command_buffer: CommandBuffer,
+        render_pass_data: &RenderPassData,
+        pipeline_data: &PipelineData,
+        custom_framebuffer: Option<&FramebufferData>,
+        custom_viewport_scissor: Option<(vk::Viewport, vk::Rect2D)>,
+        pipeline_override: Option<vk::Pipeline>,
+    ) {
+        let pipeline_handle = pipeline_override.unwrap_or(pipeline_data._pipeline);
+        let pipeline_dynamic_states = &pipeline_data._pipeline_dynamic_states;
+        unsafe {
+            if let Some((viewport, scissor)) = custom_viewport_scissor {
+                if pipeline_dynamic_states.contains(&vk::DynamicState::VIEWPORT) {
+                    self._device.cmd_set_viewport(command_buffer, 0, &[viewport]);
+                }
+                if pipeline_dynamic_states.contains(&vk::DynamicState::SCISSOR) {
+                    self._device.cmd_set_scissor(command_buffer, 0, &[scissor]);
+                }
+            } else if pipeline_dynamic_states.contains(&vk::DynamicState::VIEWPORT)
+                || pipeline_dynamic_states.contains(&vk::DynamicState::SCISSOR)
+            {
+                let engine_resources = get_engine_resources();
+                let framebuffer_data: *const FramebufferData = match custom_framebuffer {
+                    Some(custom_framebuffer) => custom_framebuffer,
+                    None => engine_resources
+                        .get_framebuffer_data(render_pass_data.get_render_pass_data_name().as_str())
+                        .as_ptr(),
+                };
+                if pipeline_dynamic_states.contains(&vk::DynamicState::VIEWPORT) {
+                    self._device.cmd_set_viewport(
+                        command_buffer,
+                        0,
+                        &[(*framebuffer_data)._framebuffer_info._framebuffer_view_port],
+                    );
+                }
+                if pipeline_dynamic_states.contains(&vk::DynamicState::SCISSOR) {
+                    self._device.cmd_set_scissor(
+                        command_buffer,
+                        0,
+                        &[(*framebuffer_data)._framebuffer_info._framebuffer_scissor_rect],
+                    );
+                }
+            }
+            self._device.cmd_bind_pipeline(command_buffer, pipeline_data._pipeline_bind_point, pipeline_handle);
+        }
+    }
+
     pub fn set_viewport_and_scissor(&self, command_buffer: CommandBuffer, viewport: vk::Viewport, scissor: vk::Rect2D) {
         unsafe {
             self._device.cmd_set_viewport(command_buffer, 0, &[viewport]);

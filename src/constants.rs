@@ -81,6 +81,9 @@ pub const COLLISION_BLOCK_SIZE: f32 = 10.0;
 // application
 pub const JOYSTICK_SENSOR_DEAD_ZONE: i16 = 10_000;
 
+// compute
+pub const COMPUTE_WORKGROUP_SIZE_2D: u32 = 8; // NOTE: Ensure local_size_x/y match in common/*.comp
+
 // effect
 pub const PROCESS_GPU_PARTICLE_WORK_GROUP_SIZE: i32 = 64;
 

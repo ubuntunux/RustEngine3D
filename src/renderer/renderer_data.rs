@@ -51,6 +51,12 @@ pub type RenderTargetDataMap = HashMap<RenderTargetType, TextureData>;
 
 pub const DEFAULT_PIPELINE: &str = "";
 
+#[derive(Clone, Copy, Debug)]
+pub enum ShadowCullVolume {
+    OrthoViewProjection(Matrix4<f32>),
+    Sphere(Vector3<f32>, f32),
+}
+
 // NOTE: Ensure enum values match in scene_constants.glsl
 #[derive(Clone, Debug, Copy, PartialEq)]
 #[allow(non_camel_case_types)]
@@ -1135,7 +1141,7 @@ impl<'a> RendererData<'a> {
                 pipeline_binding_data,
                 descriptor_sets,
             );
-            let dispatch_count: u32 = (image_width >> mip_level).max(1);
+            let dispatch_count: u32 = (image_width >> mip_level).max(1).div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
             renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_count, dispatch_count, 1);
         }
     }
@@ -1177,7 +1183,7 @@ impl<'a> RendererData<'a> {
                 pipeline_binding_data,
                 Some(descriptor_sets),
             );
-            let dispatch_count: u32 = (image_width >> dst_mip).max(1);
+            let dispatch_count: u32 = (image_width >> dst_mip).max(1).div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
             renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_count, dispatch_count, 1);
         }
 
@@ -1236,7 +1242,7 @@ impl<'a> RendererData<'a> {
                 pipeline_binding_data,
                 Some(descriptor_sets),
             );
-            let dispatch_count: u32 = (image_width >> dst_mip).max(1);
+            let dispatch_count: u32 = (image_width >> dst_mip).max(1).div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
             renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_count, dispatch_count, 1);
         }
 
@@ -1371,7 +1377,9 @@ impl<'a> RendererData<'a> {
                     downsampling_pipeline_binding_data,
                     descriptor_sets,
                 );
-                let dispatch_count = (constants::LIGHT_PROBE_SIZE >> (mip_level + 1)).max(1);
+                let dispatch_count = (constants::LIGHT_PROBE_SIZE >> (mip_level + 1))
+                    .max(1)
+                    .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
                 renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_count, dispatch_count, 1);
                 let memory_barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -1477,7 +1485,9 @@ impl<'a> RendererData<'a> {
                         downsampling_pipeline_binding_data,
                         descriptor_sets,
                     );
-                    let dispatch_count = (constants::LIGHT_PROBE_SIZE >> (mip_level + 1)).max(1);
+                    let dispatch_count = (constants::LIGHT_PROBE_SIZE >> (mip_level + 1))
+                        .max(1)
+                        .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
                     renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_count, dispatch_count, 1);
                     let memory_barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -1531,6 +1541,7 @@ impl<'a> RendererData<'a> {
             None,
             None,
             false,
+            None,
         );
     }
 
@@ -1544,6 +1555,7 @@ impl<'a> RendererData<'a> {
         custom_viewport_scissor: Option<(vk::Viewport, vk::Rect2D)>,
         custom_framebuffer: Option<&crate::vulkan_context::framebuffer::FramebufferData<'a>>,
         use_dpsm_pipeline: bool,
+        cull_volume: Option<ShadowCullVolume>,
     ) {
         if 0 == render_elements.len() {
             return;
@@ -1556,9 +1568,23 @@ impl<'a> RendererData<'a> {
         );
 
         unsafe {
+            let mut prev_render_pass: vk::RenderPass = vk::RenderPass::null();
             let mut prev_pipeline_data: *const PipelineData = std::ptr::null();
             let mut prev_pipeline_binding_data: *const PipelineBindingData = std::ptr::null();
             for render_element in render_elements.iter() {
+                if let Some(volume) = cull_volume {
+                    let visible = match volume {
+                        ShadowCullVolume::OrthoViewProjection(ref vp) => {
+                            render_element._bounding_box.intersects_ortho_view_projection(vp)
+                        }
+                        ShadowCullVolume::Sphere(ref center, radius) => {
+                            render_element._bounding_box.intersects_sphere(center, radius)
+                        }
+                    };
+                    if !visible {
+                        continue;
+                    }
+                }
                 let material_instance = render_element._material_instance_data.borrow();
                 let render_pass_pipeline_data_names =
                     material_instance.get_render_pass_pipeline_data_names(render_pass_name);
@@ -1571,27 +1597,40 @@ impl<'a> RendererData<'a> {
                     let pipeline_data: &PipelineData = &pipeline_data.borrow();
 
                     if prev_pipeline_data != pipeline_data_ptr {
-                        if false == prev_pipeline_data.is_null() {
-                            renderer_context.end_render_pass(command_buffer);
-                        }
                         let pipeline_override =
                             if use_dpsm_pipeline && pipeline_data._dpsm_pipeline != vk::Pipeline::null() {
                                 Some(pipeline_data._dpsm_pipeline)
                             } else {
                                 None
                             };
-                        renderer_context.begin_render_pass_pipeline_with_override(
-                            command_buffer,
-                            swapchain_index,
-                            render_pass_data,
-                            pipeline_data,
-                            custom_framebuffer,
-                            pipeline_override,
-                        );
-                        if let Some((viewport, scissor)) = custom_viewport_scissor {
-                            renderer_context.set_viewport_and_scissor(command_buffer, viewport, scissor);
+                        if prev_render_pass != render_pass_data._render_pass {
+                            if prev_render_pass != vk::RenderPass::null() {
+                                renderer_context.end_render_pass(command_buffer);
+                            }
+                            renderer_context.begin_render_pass_pipeline_with_override(
+                                command_buffer,
+                                swapchain_index,
+                                render_pass_data,
+                                pipeline_data,
+                                custom_framebuffer,
+                                pipeline_override,
+                            );
+                            if let Some((viewport, scissor)) = custom_viewport_scissor {
+                                renderer_context.set_viewport_and_scissor(command_buffer, viewport, scissor);
+                            }
+                            prev_render_pass = render_pass_data._render_pass;
+                        } else {
+                            renderer_context.bind_graphics_pipeline_only(
+                                command_buffer,
+                                render_pass_data,
+                                pipeline_data,
+                                custom_framebuffer,
+                                custom_viewport_scissor,
+                                pipeline_override,
+                            );
                         }
                         prev_pipeline_data = pipeline_data_ptr;
+                        prev_pipeline_binding_data = std::ptr::null();
                     }
 
                     if prev_pipeline_binding_data != pipeline_binding_data {
@@ -1621,7 +1660,7 @@ impl<'a> RendererData<'a> {
                     )
                 }
             }
-            if !prev_pipeline_data.is_null() {
+            if prev_render_pass != vk::RenderPass::null() {
                 renderer_context.end_render_pass(command_buffer);
             }
         }
@@ -2051,10 +2090,26 @@ impl<'a> RendererData<'a> {
         );
 
         // Generate Hierarchical Min Z
+        let pre_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[pre_barrier],
+            &[],
+            &[],
+        );
+
         let material_instance_data = engine_resources.get_material_instance_data("common/generate_min_z").borrow();
         let pipeline_binding_data = material_instance_data.get_pipeline_binding_data("generate_min_z/generate_min_z");
         let pipeline_data = &pipeline_binding_data.get_pipeline_data().borrow();
         let dispatch_count = self._render_context_hiz._descriptor_sets.len();
+        let mip_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
         renderer_context.begin_compute_pipeline(command_buffer, pipeline_data);
         for mip_level in 0..dispatch_count {
             let descriptor_sets = Some(&self._render_context_hiz._descriptor_sets[mip_level]);
@@ -2064,13 +2119,34 @@ impl<'a> RendererData<'a> {
                 pipeline_binding_data,
                 descriptor_sets,
             );
-            renderer_context.dispatch_compute_pipeline(
-                command_buffer,
-                self._render_context_hiz._dispatch_group_x >> (mip_level + 1),
-                self._render_context_hiz._dispatch_group_y >> (mip_level + 1),
-                1,
-            );
+            let dispatch_x = (self._render_context_hiz._dispatch_group_x >> (mip_level + 1))
+                .max(1)
+                .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+            let dispatch_y = (self._render_context_hiz._dispatch_group_y >> (mip_level + 1))
+                .max(1)
+                .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+            renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_x, dispatch_y, 1);
+            if mip_level + 1 < dispatch_count {
+                renderer_context.pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[mip_barrier],
+                    &[],
+                    &[],
+                );
+            }
         }
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[mip_barrier],
+            &[],
+            &[],
+        );
     }
 
     pub fn scene_color_downsampling(
@@ -2116,12 +2192,13 @@ impl<'a> RendererData<'a> {
                 pipeline_binding_data,
                 descriptor_sets,
             );
-            renderer_context.dispatch_compute_pipeline(
-                command_buffer,
-                (self._render_context_scene_color_downsampling._dispatch_group_x >> (mip_level + 1)).max(1),
-                (self._render_context_scene_color_downsampling._dispatch_group_y >> (mip_level + 1)).max(1),
-                1,
-            );
+            let dispatch_x = (self._render_context_scene_color_downsampling._dispatch_group_x >> (mip_level + 1))
+                .max(1)
+                .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+            let dispatch_y = (self._render_context_scene_color_downsampling._dispatch_group_y >> (mip_level + 1))
+                .max(1)
+                .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+            renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_x, dispatch_y, 1);
             // Synchronize each mip level before the next compute dispatch reads it
             renderer_context.pipeline_barrier(
                 command_buffer,
@@ -2264,10 +2341,25 @@ impl<'a> RendererData<'a> {
             self.composite_gbuffer(renderer_context, command_buffer, swapchain_index, quad_geometry_data);
         }
 
-        // SceneColor Downsampling
-        {
+        // SceneColor Downsampling:
+        // When RenderAtmosphere is enabled, SceneColor mip chain is generated once after atmosphere compositing.
+        // Ocean refraction only samples mip 0, so a lightweight color-to-fragment barrier suffices before render_ocean.
+        if !self.has_render_option(RenderOption::RenderAtmosphere) {
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "SceneColorMips");
             self.scene_color_downsampling(command_buffer, swapchain_index, renderer_context);
+        } else if self.has_render_option(RenderOption::RenderOcean) {
+            let color_to_frag_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+            renderer_context.pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[color_to_frag_barrier],
+                &[],
+                &[],
+            );
         }
     }
 
@@ -2506,6 +2598,9 @@ impl<'a> RendererData<'a> {
                     cascade_idx as i32,
                 );
 
+                let cascade_cull = Some(ShadowCullVolume::OrthoViewProjection(
+                    main_light._light_data._csm_view_projections[cascade_idx],
+                ));
                 self.render_solid_object_with_viewport(
                     renderer_context,
                     command_buffer,
@@ -2515,6 +2610,7 @@ impl<'a> RendererData<'a> {
                     Some((viewport, scissor)),
                     None,
                     false,
+                    cascade_cull,
                 );
                 self.render_solid_object_with_viewport(
                     renderer_context,
@@ -2525,6 +2621,7 @@ impl<'a> RendererData<'a> {
                     Some((viewport, scissor)),
                     None,
                     false,
+                    cascade_cull,
                 );
             }
 
@@ -2643,6 +2740,7 @@ impl<'a> RendererData<'a> {
                             crate::utilities::system::convert_to_bytes(&update_payload),
                         );
 
+                        let dpsm_cull = Some(ShadowCullVolume::Sphere(pl._light_position, pl._radius.max(0.1)));
                         if static_fb.is_some() {
                             self.render_solid_object_with_viewport(
                                 renderer_context,
@@ -2653,6 +2751,7 @@ impl<'a> RendererData<'a> {
                                 Some((viewport, scissor)),
                                 static_fb,
                                 true,
+                                dpsm_cull,
                             );
                         }
                         if skeletal_fb.is_some() {
@@ -2665,6 +2764,7 @@ impl<'a> RendererData<'a> {
                                 Some((viewport, scissor)),
                                 skeletal_fb,
                                 true,
+                                dpsm_cull,
                             );
                         }
                     }

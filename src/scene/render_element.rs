@@ -1,3 +1,4 @@
+use crate::scene::bounding_box::BoundingBox;
 use crate::scene::material_instance::MaterialInstanceData;
 use crate::scene::mesh::MeshData;
 use crate::scene::render_object::RenderObjectData;
@@ -11,6 +12,7 @@ pub struct RenderElementData<'a> {
     pub _material_instance_data: RcRefCell<MaterialInstanceData<'a>>,
     pub _push_constant_data_list: Vec<PipelinePushConstantData>, // possible multiple push-constants for a render element
     pub _num_render_instances: u32,
+    pub _bounding_box: BoundingBox,
 }
 
 #[derive(Clone, Debug)]

@@ -76,6 +76,58 @@ impl BoundingBox {
         (self._center - pos).magnitude_squared() < self._radius * self._radius
     }
 
+    /// Exact AABB-sphere intersection test against `[self._min, self._max]`.
+    pub fn intersects_sphere(&self, center: &Vector3<f32>, radius: f32) -> bool {
+        if radius < 0.0 {
+            return false;
+        }
+        let dx = if center.x < self._min.x {
+            self._min.x - center.x
+        } else if center.x > self._max.x {
+            center.x - self._max.x
+        } else {
+            0.0
+        };
+        let dy = if center.y < self._min.y {
+            self._min.y - center.y
+        } else if center.y > self._max.y {
+            center.y - self._max.y
+        } else {
+            0.0
+        };
+        let dz = if center.z < self._min.z {
+            self._min.z - center.z
+        } else if center.z > self._max.z {
+            center.z - self._max.z
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy + dz * dz <= radius * radius
+    }
+
+    /// Conservative AABB test against an affine orthographic Vulkan view-projection
+    /// matrix (NDC X/Y in `[-1, 1]`, NDC Z in `[0, 1]`, `w == 1`).
+    pub fn intersects_ortho_view_projection(&self, view_projection: &Matrix4<f32>) -> bool {
+        let center = (self._min + self._max) * 0.5;
+        let extents = (self._max - self._min) * 0.5;
+        let proj_c = view_projection * Vector4::new(center.x, center.y, center.z, 1.0);
+        let proj_ex = view_projection[(0, 0)].abs() * extents.x
+            + view_projection[(0, 1)].abs() * extents.y
+            + view_projection[(0, 2)].abs() * extents.z;
+        let proj_ey = view_projection[(1, 0)].abs() * extents.x
+            + view_projection[(1, 1)].abs() * extents.y
+            + view_projection[(1, 2)].abs() * extents.z;
+        let proj_ez = view_projection[(2, 0)].abs() * extents.x
+            + view_projection[(2, 1)].abs() * extents.y
+            + view_projection[(2, 2)].abs() * extents.z;
+        proj_c.x + proj_ex >= -1.0
+            && proj_c.x - proj_ex <= 1.0
+            && proj_c.y + proj_ey >= -1.0
+            && proj_c.y - proj_ey <= 1.0
+            && proj_c.z + proj_ez >= 0.0
+            && proj_c.z - proj_ez <= 1.0
+    }
+
     pub fn collide_bound_box(&self, min: &Vector3<f32>, max: &Vector3<f32>) -> bool {
         self._min.x < max.x
             && min.x < self._max.x
@@ -215,5 +267,30 @@ mod tests {
         // R_y(+90deg) * (2, 2, 2) = (+2, +2, -2) + (10, 0, 0) = (12, 2, -2)
         assert!((obb._center - Vector3::new(12.0, 2.0, -2.0)).norm() < 1e-4);
         assert!((obb._extents - Vector3::new(2.0, 2.0, 2.0)).norm() < 1e-4);
+    }
+
+    #[test]
+    fn test_bounding_box_intersects_sphere() {
+        let bb = BoundingBox::create_bounding_box(&Vector3::new(-2.0, 0.0, -2.0), &Vector3::new(2.0, 4.0, 2.0));
+        assert!(bb.intersects_sphere(&Vector3::new(0.0, 2.0, 0.0), 0.5));
+        assert!(bb.intersects_sphere(&Vector3::new(4.0, 2.0, 0.0), 2.0));
+        assert!(!bb.intersects_sphere(&Vector3::new(4.1, 2.0, 0.0), 2.0));
+        // Corner touch: distance from (2, 4, 2) to (3, 5, 3) is sqrt(3) ~= 1.732
+        assert!(bb.intersects_sphere(&Vector3::new(3.0, 5.0, 3.0), 1.8));
+        assert!(!bb.intersects_sphere(&Vector3::new(3.0, 5.0, 3.0), 1.7));
+    }
+
+    #[test]
+    fn test_bounding_box_intersects_ortho_view_projection() {
+        let vp = math::orthogonal(-10.0, 10.0, -10.0, 10.0, -20.0, 20.0);
+        let inside = BoundingBox::create_bounding_box(&Vector3::new(-1.0, -1.0, -1.0), &Vector3::new(1.0, 1.0, 1.0));
+        let edge_touch = BoundingBox::create_bounding_box(&Vector3::new(9.5, -1.0, 0.0), &Vector3::new(12.0, 1.0, 5.0));
+        let outside_x = BoundingBox::create_bounding_box(&Vector3::new(10.5, -1.0, 0.0), &Vector3::new(15.0, 1.0, 5.0));
+        let outside_z =
+            BoundingBox::create_bounding_box(&Vector3::new(-1.0, -1.0, 21.0), &Vector3::new(1.0, 1.0, 25.0));
+        assert!(inside.intersects_ortho_view_projection(&vp));
+        assert!(edge_touch.intersects_ortho_view_projection(&vp));
+        assert!(!outside_x.intersects_ortho_view_projection(&vp));
+        assert!(!outside_z.intersects_ortho_view_projection(&vp));
     }
 }

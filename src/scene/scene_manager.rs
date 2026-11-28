@@ -1,4 +1,3 @@
-use std::cmp::Ordering::{Greater, Less};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -1076,32 +1075,27 @@ impl<'a> SceneManager<'a> {
             *height_map_bounding_box = BoundingBox::create_bounding_box(&bound_min, &bound_max);
         }
 
-        // sort render element info list by mesh
-        render_element_info_list.sort_by(|lhs: &RenderElementInfo<'a>, rhs: &RenderElementInfo<'a>| {
-            if lhs._mesh_data.as_ptr() < rhs._mesh_data.as_ptr() {
-                return Less;
-            } else if rhs._mesh_data.as_ptr() < lhs._mesh_data.as_ptr() {
-                return Greater;
-            }
-
-            if lhs._geometry_data.as_ptr() < rhs._geometry_data.as_ptr() {
-                return Less;
-            } else if rhs._geometry_data.as_ptr() < lhs._geometry_data.as_ptr() {
-                return Greater;
-            }
-
-            if lhs._material_instance_data.as_ptr() < rhs._material_instance_data.as_ptr() {
-                return Less;
-            } else if rhs._material_instance_data.as_ptr() < lhs._material_instance_data.as_ptr() {
-                return Greater;
-            }
-            return Less;
+        // sort render element info list by material instance first (maximizes pipeline & render-pass batching), then mesh/geometry
+        render_element_info_list.sort_by_key(|info: &RenderElementInfo<'a>| {
+            (
+                info._material_instance_data.as_ptr() as usize,
+                info._mesh_data.as_ptr() as usize,
+                info._geometry_data.as_ptr() as usize,
+            )
         });
 
         // build render element data
+        let init_bound_min = Vector3::new(f32::MAX, f32::MAX, f32::MAX) * 0.5;
+        let init_bound_max = Vector3::new(f32::MIN, f32::MIN, f32::MIN) * 0.5;
         let mut render_element_count: usize = 0;
+        let mut render_batch_min = init_bound_min;
+        let mut render_batch_max = init_bound_max;
         let mut render_shadow_element_count: usize = 0;
+        let mut shadow_batch_min = init_bound_min;
+        let mut shadow_batch_max = init_bound_max;
         let mut capture_height_map_element_count: usize = 0;
+        let mut height_map_batch_min = init_bound_min;
+        let mut height_map_batch_max = init_bound_max;
         let mut capture_height_map_non_terrain_elements: Vec<RenderElementData<'a>> = Vec::new();
         let num_render_element_info = render_element_info_list.len();
         for render_element_index in 0..num_render_element_info {
@@ -1112,6 +1106,10 @@ impl<'a> SceneManager<'a> {
             } else {
                 1
             };
+
+            let prev_render_element_count = render_element_count;
+            let prev_render_shadow_element_count = render_shadow_element_count;
+            let prev_capture_height_map_element_count = capture_height_map_element_count;
 
             // update transform offset
             for instance_index in 0..instancing_count {
@@ -1136,6 +1134,19 @@ impl<'a> SceneManager<'a> {
                     *transform_offset_index_for_height_map += 1;
                     capture_height_map_element_count += 1;
                 }
+            }
+
+            if render_element_count > prev_render_element_count {
+                render_batch_min = math::get_min(&render_batch_min, &render_object_data._bounding_box._min);
+                render_batch_max = math::get_max(&render_batch_max, &render_object_data._bounding_box._max);
+            }
+            if render_shadow_element_count > prev_render_shadow_element_count {
+                shadow_batch_min = math::get_min(&shadow_batch_min, &render_object_data._bounding_box._min);
+                shadow_batch_max = math::get_max(&shadow_batch_max, &render_object_data._bounding_box._max);
+            }
+            if capture_height_map_element_count > prev_capture_height_map_element_count {
+                height_map_batch_min = math::get_min(&height_map_batch_min, &render_object_data._bounding_box._min);
+                height_map_batch_max = math::get_max(&height_map_batch_max, &render_object_data._bounding_box._max);
             }
 
             let next_render_element_info =
@@ -1176,8 +1187,11 @@ impl<'a> SceneManager<'a> {
                             _material_instance_data: render_element_info._material_instance_data.clone(),
                             _push_constant_data_list: push_constant_data_list.clone(),
                             _num_render_instances: render_element_count as u32,
+                            _bounding_box: BoundingBox::create_bounding_box(&render_batch_min, &render_batch_max),
                         });
                         render_element_count = 0;
+                        render_batch_min = init_bound_min;
+                        render_batch_max = init_bound_max;
                     }
                 }
 
@@ -1200,8 +1214,11 @@ impl<'a> SceneManager<'a> {
                             _material_instance_data: render_element_info._material_instance_data.clone(),
                             _push_constant_data_list: push_constant_data_list.clone(),
                             _num_render_instances: render_shadow_element_count as u32,
+                            _bounding_box: BoundingBox::create_bounding_box(&shadow_batch_min, &shadow_batch_max),
                         });
                         render_shadow_element_count = 0;
+                        shadow_batch_min = init_bound_min;
+                        shadow_batch_max = init_bound_max;
                     }
                 }
 
@@ -1224,6 +1241,10 @@ impl<'a> SceneManager<'a> {
                             _material_instance_data: render_element_info._material_instance_data.clone(),
                             _push_constant_data_list: push_constant_data_list.clone(),
                             _num_render_instances: capture_height_map_element_count as u32,
+                            _bounding_box: BoundingBox::create_bounding_box(
+                                &height_map_batch_min,
+                                &height_map_batch_max,
+                            ),
                         };
                         if capture_scene_top_view && !render_object_data._is_render_height_map {
                             capture_height_map_non_terrain_elements.push(element);
@@ -1231,6 +1252,8 @@ impl<'a> SceneManager<'a> {
                             capture_height_map_elements.push(element);
                         }
                         capture_height_map_element_count = 0;
+                        height_map_batch_min = init_bound_min;
+                        height_map_batch_max = init_bound_max;
                     }
                 }
             }
