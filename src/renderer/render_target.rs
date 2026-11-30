@@ -86,8 +86,8 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
     };
 
     let precomputed_atmosphere_texture_create_info = TextureCreateInfo {
-        _texture_width: render_viewport_width / 4,
-        _texture_height: render_viewport_height / 4,
+        _texture_width: (render_viewport_width / 2).max(1),
+        _texture_height: (render_viewport_height / 2).max(1),
         _texture_format: vk::Format::R16G16B16A16_SFLOAT,
         _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
         ..Default::default()

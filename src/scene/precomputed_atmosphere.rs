@@ -3,7 +3,7 @@ use crate::renderer::push_constants::{PushConstant, PushConstantName};
 use crate::renderer::render_context::RenderContext_TAA_Simple;
 use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_context::RendererContext;
-use crate::renderer::renderer_data::{DEFAULT_PIPELINE, RendererData};
+use crate::renderer::renderer_data::RendererData;
 use crate::renderer::shader_buffer_data::AtmosphereConstants;
 use crate::renderer::utility;
 use crate::vulkan_context::debug_utils::ScopedDebugLabel;
@@ -1075,7 +1075,7 @@ impl<'a> Atmosphere<'a> {
             _inscatter_power: 0.25,
             _noise_contrast: 1.0,
             _noise_coverage: 1.0,
-            _noise_tiling: 0.00010,
+            _noise_tiling: 0.00054,
             _ground_bounce_albedo: Vector3::new(0.48, 0.40, 0.27),
             _fog_density: 0.0020,
             _fog_tint: Vector3::new(0.42, 0.62, 0.88),
@@ -1246,11 +1246,13 @@ impl<'a> Atmosphere<'a> {
         let material_instance =
             engine_resources.get_material_instance_data("precomputed_atmosphere/precomputed_atmosphere").borrow();
 
-        // render precomputed atmosphere
-        self._render_context_precomputed_atmosphere.initialize(
+        // render precomputed atmosphere temporal resolve
+        self._render_context_precomputed_atmosphere.initialize_with_pipeline(
             device,
             debug_utils_device,
             engine_resources,
+            "precomputed_atmosphere/precomputed_atmosphere",
+            Some("resolve_atmosphere/default"),
             renderer_data.get_render_target(RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR),
             renderer_data.get_render_target(RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED),
             renderer_data.get_render_target(RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED_PREV),
@@ -1406,6 +1408,14 @@ impl<'a> Atmosphere<'a> {
         self._render_context_precomputed_atmosphere.update();
     }
 
+    pub fn resolve_taa_ping_pong_index(current_taa_resolved: RenderTargetType) -> usize {
+        match current_taa_resolved {
+            RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED => 0,
+            RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED_PREV => 1,
+            _ => panic!("not matched render target. {:?}", current_taa_resolved),
+        }
+    }
+
     pub fn render_precomputed_atmosphere(
         &self,
         command_buffer: vk::CommandBuffer,
@@ -1431,33 +1441,44 @@ impl<'a> Atmosphere<'a> {
             render_option,
         );
 
-        // Anti-Aliasing
-        let (taa_framebuffer, taa_descriptor_sets, composite_descriptor_sets) =
-            match self._render_context_precomputed_atmosphere._current_taa_resolved {
-                RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED => (
-                    Some(&self._render_context_precomputed_atmosphere._framebuffer_data0),
-                    Some(&self._render_context_precomputed_atmosphere._descriptor_sets0),
-                    Some(&self._composite_atmosphere_descriptor_sets1),
-                ),
-                RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED_PREV => (
-                    Some(&self._render_context_precomputed_atmosphere._framebuffer_data1),
-                    Some(&self._render_context_precomputed_atmosphere._descriptor_sets1),
-                    Some(&self._composite_atmosphere_descriptor_sets0),
-                ),
-                _ => panic!(
-                    "not matched render target. {:?}",
-                    self._render_context_precomputed_atmosphere._current_taa_resolved
-                ),
-            };
+        // Analytical temporal reprojection & resolve for sky/clouds (write & composite same ping-pong slot)
+        let (taa_framebuffer, taa_descriptor_sets, composite_descriptor_sets) = match Self::resolve_taa_ping_pong_index(
+            self._render_context_precomputed_atmosphere._current_taa_resolved,
+        ) {
+            0 => (
+                Some(&self._render_context_precomputed_atmosphere._framebuffer_data0),
+                Some(&self._render_context_precomputed_atmosphere._descriptor_sets0),
+                Some(&self._composite_atmosphere_descriptor_sets0),
+            ),
+            _ => (
+                Some(&self._render_context_precomputed_atmosphere._framebuffer_data1),
+                Some(&self._render_context_precomputed_atmosphere._descriptor_sets1),
+                Some(&self._composite_atmosphere_descriptor_sets1),
+            ),
+        };
         renderer_context.render_material_instance(
             command_buffer,
             swapchain_index,
-            "common/render_taa",
-            DEFAULT_PIPELINE,
+            "precomputed_atmosphere/precomputed_atmosphere",
+            "resolve_atmosphere/default",
             quad_geometry_data,
             taa_framebuffer,
             taa_descriptor_sets,
             None,
+        );
+
+        // Ensure resolved atmosphere color write is visible before full-res composite reads it
+        let resolve_to_composite_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[resolve_to_composite_barrier],
+            &[],
+            &[],
         );
 
         // Composite Atmosphere
@@ -1473,6 +1494,37 @@ impl<'a> Atmosphere<'a> {
                 _render_light_probe_mode: if render_light_probe_mode { 1 } else { 0 },
                 ..Default::default()
             }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_atmosphere_cloud_defaults_and_ping_pong_index() {
+        let mut atmosphere = Atmosphere::create_atmosphere(true);
+        assert!(
+            atmosphere._noise_tiling > atmosphere._cloud_tiling * 3.0,
+            "detail noise tiling must be significantly higher frequency than base cloud tiling"
+        );
+
+        atmosphere.set_cloud_coverage(1.4);
+        assert_eq!(atmosphere.get_cloud_coverage(), 1.0);
+        assert_eq!(atmosphere._atmosphere_constants._cloud_coverage, 1.0);
+
+        atmosphere.set_cloud_coverage(-0.2);
+        assert_eq!(atmosphere.get_cloud_coverage(), 0.0);
+        assert_eq!(atmosphere._atmosphere_constants._cloud_coverage, 0.0);
+
+        assert_eq!(
+            Atmosphere::resolve_taa_ping_pong_index(RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED),
+            0
+        );
+        assert_eq!(
+            Atmosphere::resolve_taa_ping_pong_index(RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED_PREV),
+            1
         );
     }
 }

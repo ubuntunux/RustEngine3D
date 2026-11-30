@@ -80,16 +80,28 @@ void main()
     // Sky / Outer-Space pixels (depth == 0.0 in Reverse-Z): composite crisp full-res Sun, Textured Moon & Milky Way behind atmosphere & clouds
     if (device_depth == 0.0)
     {
-        // Smooth 5-tap tent upsample of 1/4-res atmosphere/clouds eliminates upscaling stipple on ground while preserving Earth's crisp limb in space
+        // Sky-depth-aware 5-tap bilateral upsample of half-res atmosphere/clouds: eliminates foreground silhouette halos while keeping clouds crisp
         float cloud_smooth = 1.0 - smoothstep(15.0, 60.0, cam_alt_km);
         if (cloud_smooth > 0.005)
         {
-            vec2 atm_texel = 0.65 / max(vec2(textureSize(texture_atmosphere, 0)), vec2(1.0));
-            vec4 c_l = max(textureLod(texture_atmosphere, clamp(texcoord + vec2(-atm_texel.x, 0.0), vec2(0.0), vec2(1.0)), 0.0), vec4(0.0));
-            vec4 c_r = max(textureLod(texture_atmosphere, clamp(texcoord + vec2( atm_texel.x, 0.0), vec2(0.0), vec2(1.0)), 0.0), vec4(0.0));
-            vec4 c_u = max(textureLod(texture_atmosphere, clamp(texcoord + vec2(0.0, -atm_texel.y), vec2(0.0), vec2(1.0)), 0.0), vec4(0.0));
-            vec4 c_d = max(textureLod(texture_atmosphere, clamp(texcoord + vec2(0.0,  atm_texel.y), vec2(0.0), vec2(1.0)), 0.0), vec4(0.0));
-            vec4 smooth_color = color * 0.40 + (c_l + c_r + c_u + c_d) * 0.15;
+            vec2 atm_texel = 0.5 / max(vec2(textureSize(texture_atmosphere, 0)), vec2(1.0));
+            vec2 uv_l = clamp(texcoord + vec2(-atm_texel.x, 0.0), vec2(0.0), vec2(1.0));
+            vec2 uv_r = clamp(texcoord + vec2( atm_texel.x, 0.0), vec2(0.0), vec2(1.0));
+            vec2 uv_u = clamp(texcoord + vec2(0.0, -atm_texel.y), vec2(0.0), vec2(1.0));
+            vec2 uv_d = clamp(texcoord + vec2(0.0,  atm_texel.y), vec2(0.0), vec2(1.0));
+
+            float w_l = (textureLod(texture_depth, uv_l, 0.0).x == 0.0) ? 0.1125 : 0.0;
+            float w_r = (textureLod(texture_depth, uv_r, 0.0).x == 0.0) ? 0.1125 : 0.0;
+            float w_u = (textureLod(texture_depth, uv_u, 0.0).x == 0.0) ? 0.1125 : 0.0;
+            float w_d = (textureLod(texture_depth, uv_d, 0.0).x == 0.0) ? 0.1125 : 0.0;
+            float w_c = 0.55;
+            float w_sum = w_c + w_l + w_r + w_u + w_d;
+
+            vec4 c_l = max(textureLod(texture_atmosphere, uv_l, 0.0), vec4(0.0));
+            vec4 c_r = max(textureLod(texture_atmosphere, uv_r, 0.0), vec4(0.0));
+            vec4 c_u = max(textureLod(texture_atmosphere, uv_u, 0.0), vec4(0.0));
+            vec4 c_d = max(textureLod(texture_atmosphere, uv_d, 0.0), vec4(0.0));
+            vec4 smooth_color = (color * w_c + c_l * w_l + c_r * w_r + c_u * w_u + c_d * w_d) / max(w_sum, 1e-5);
             color = mix(color, smooth_color, cloud_smooth);
         }
         const bool is_light_probe = (0 != pushConstant._render_light_probe_mode);
@@ -239,6 +251,16 @@ void main()
 
     // PreMultipliedAlpha blending: src_color * 1.0 + dst_color * (1.0 - src_alpha)
     vec3 fog_contribution = mix(aerial_fog_color, color.xyz, far_blend) * final_alpha;
-    fs_output.xyz = fog_contribution + inscatter_color * (1.0 - final_alpha);
+    vec3 out_rgb = fog_contribution + inscatter_color * (1.0 - final_alpha);
+
+    // Composite clouds that lie strictly in front of distant terrain (e.g., flying inside/above cloud deck)
+    float fg_cloud_alpha = saturate(color.a) * smoothstep(0.5, 1.5, cam_alt_km);
+    if (fg_cloud_alpha > 0.001)
+    {
+        out_rgb = color.xyz * fg_cloud_alpha + out_rgb * (1.0 - fg_cloud_alpha);
+        final_alpha = saturate(fg_cloud_alpha + final_alpha * (1.0 - fg_cloud_alpha));
+    }
+
+    fs_output.xyz = out_rgb;
     fs_output.w = final_alpha;
 }

@@ -522,8 +522,38 @@ impl<'a> RenderContext_TAA_Simple<'a> {
         current_taa_resolved: RenderTargetType,
         previous_taa_resolved: RenderTargetType,
     ) {
-        let render_copy_material_instance = engine_resources.get_material_instance_data("common/render_taa").borrow();
-        let pipeline_binding_data = render_copy_material_instance.get_default_pipeline_binding_data();
+        self.initialize_with_pipeline(
+            device,
+            debug_utils_device,
+            engine_resources,
+            "common/render_taa",
+            None,
+            texture_ssr,
+            texture_taa_resolved,
+            texture_taa_resolved_prev,
+            current_taa_resolved,
+            previous_taa_resolved,
+        );
+    }
+
+    pub fn initialize_with_pipeline(
+        &mut self,
+        device: &Device,
+        debug_utils_device: &ext::debug_utils::Device,
+        engine_resources: &EngineResources<'a>,
+        material_instance_name: &str,
+        pipeline_name: Option<&str>,
+        texture_input: &TextureData,
+        texture_taa_resolved: &TextureData,
+        texture_taa_resolved_prev: &TextureData,
+        current_taa_resolved: RenderTargetType,
+        previous_taa_resolved: RenderTargetType,
+    ) {
+        let material_instance = engine_resources.get_material_instance_data(material_instance_name).borrow();
+        let pipeline_binding_data = match pipeline_name {
+            Some(name) => material_instance.get_pipeline_binding_data(name),
+            None => material_instance.get_default_pipeline_binding_data(),
+        };
         let layer: u32 = 0;
         let mip_level: u32 = 0;
         let (framebuffer_data0, descriptor_sets0) = utility::create_framebuffer_and_descriptor_sets(
@@ -538,7 +568,7 @@ impl<'a> RenderContext_TAA_Simple<'a> {
                 (
                     render_taa::SEMANTIC_TEXTURE_INPUT.to_string(),
                     utility::create_descriptor_image_info_swapchain_array(
-                        texture_ssr.get_sub_image_info(layer, mip_level),
+                        texture_input.get_sub_image_info(layer, mip_level),
                     ),
                 ),
                 (
@@ -561,7 +591,7 @@ impl<'a> RenderContext_TAA_Simple<'a> {
                 (
                     render_taa::SEMANTIC_TEXTURE_INPUT.to_string(),
                     utility::create_descriptor_image_info_swapchain_array(
-                        texture_ssr.get_sub_image_info(layer, mip_level),
+                        texture_input.get_sub_image_info(layer, mip_level),
                     ),
                 ),
                 (

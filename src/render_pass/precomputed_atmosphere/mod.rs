@@ -6,3 +6,4 @@ pub mod compute_scattering_density;
 pub mod compute_single_scattering;
 pub mod compute_transmittance;
 pub mod render_atmosphere;
+pub mod resolve_atmosphere;
