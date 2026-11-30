@@ -241,6 +241,9 @@ impl<'a> SceneManager<'a> {
     pub fn request_scene_top_view_capture(&mut self) {
         self._capture_height_map.request_scene_top_view();
     }
+    pub fn on_render_targets_recreated(&mut self) {
+        self._capture_height_map.on_render_targets_recreated();
+    }
     pub fn get_height_map_data(&self) -> &HeightMapData {
         &self._capture_height_map._height_map_data
     }

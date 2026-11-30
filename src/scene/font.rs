@@ -283,6 +283,27 @@ impl FontData {
         }
     }
 
+    pub fn sync_dynamic_font_atlas_render_target(&self, renderer_context: &RendererContext) {
+        if let Some(atlas_cell) = &self._dynamic_atlas {
+            let atlas = atlas_cell.borrow();
+            let renderer_data = renderer_context.get_renderer_data();
+            if let Some(rt) = renderer_data
+                ._render_target_data_map
+                .get(&crate::renderer::render_target::RenderTargetType::DynamicFontAtlas)
+            {
+                renderer_context.update_texture_region(
+                    rt,
+                    0,
+                    0,
+                    atlas._atlas_width,
+                    atlas._atlas_height,
+                    &atlas._pixels,
+                    atlas._atlas_width,
+                );
+            }
+        }
+    }
+
     pub fn get_stroke_bias(&self) -> f32 {
         self._dynamic_atlas.as_ref().map(|atlas| atlas.borrow().get_stroke_bias()).unwrap_or(0.0)
     }
@@ -629,6 +650,7 @@ impl FontManager {
             renderer_context.get_device(),
             renderer_context.get_debug_utils(),
         );
+        self._ascii.borrow().sync_dynamic_font_atlas_render_target(renderer_context);
     }
 
     pub fn destroy_font_descriptor_sets(&mut self) {
@@ -645,6 +667,7 @@ impl FontManager {
             renderer_context.get_device(),
             renderer_context.get_debug_utils(),
         );
+        self._ascii.borrow().sync_dynamic_font_atlas_render_target(renderer_context);
     }
 
     pub fn destroy_font_manager(&mut self, device: &Device) {

@@ -127,6 +127,20 @@ impl<'a> CaptureHeightMap<'a> {
         self._skeletal_render_elements.clear();
         self._state = CaptureHeightMapState::Idle;
     }
+    pub fn on_render_targets_recreated(&mut self) {
+        self._static_render_elements.clear();
+        self._skeletal_render_elements.clear();
+        self._state = match self._state {
+            // Restart Stage 1 if terrain capture or readback was in flight when GPU render targets were destroyed
+            CaptureHeightMapState::PendingTerrainCapture
+            | CaptureHeightMapState::RenderingTerrain
+            | CaptureHeightMapState::WaitingTerrainReadback { .. } => CaptureHeightMapState::PendingTerrainCapture,
+            // Re-render GPU top-view into the recreated CaptureHeightMap/CaptureNormalMap targets on the next frame
+            CaptureHeightMapState::Idle
+            | CaptureHeightMapState::PendingSceneTopView
+            | CaptureHeightMapState::RenderingSceneTopView => CaptureHeightMapState::PendingSceneTopView,
+        };
+    }
     pub fn add_static_render_elements(&mut self, render_element: RenderElementData<'a>) {
         self._static_render_elements.push(render_element);
     }
@@ -342,5 +356,41 @@ mod tests {
         // X extents map tightly to [-1, 1]
         assert!((p_min_x.x.abs() - 1.0).abs() < 1e-4, "min_x={}", p_min_x.x);
         assert!((p_max_x.x.abs() - 1.0).abs() < 1e-4, "max_x={}", p_max_x.x);
+    }
+
+    #[test]
+    fn test_on_render_targets_recreated_state_transitions() {
+        let mut capture = CaptureHeightMap::create_capture_height_map(uuid::Uuid::new_v4());
+
+        // Idle -> PendingSceneTopView so recreated GPU CaptureHeightMap/CaptureNormalMap re-render immediately
+        capture._state = CaptureHeightMapState::Idle;
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingSceneTopView);
+        assert!(capture.is_capture_height_map_complete());
+        assert!(!capture.need_to_render_height_map());
+
+        // Stage 2 states stay/return to PendingSceneTopView
+        capture._state = CaptureHeightMapState::PendingSceneTopView;
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingSceneTopView);
+
+        capture._state = CaptureHeightMapState::RenderingSceneTopView;
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingSceneTopView);
+
+        // Stage 1 states (including WaitingTerrainReadback) restart PendingTerrainCapture so readback never reads empty targets
+        capture._state = CaptureHeightMapState::PendingTerrainCapture;
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingTerrainCapture);
+
+        capture._state = CaptureHeightMapState::RenderingTerrain;
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingTerrainCapture);
+
+        capture._state = CaptureHeightMapState::WaitingTerrainReadback { _target_frame: 10 };
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingTerrainCapture);
+        assert!(!capture.need_to_read_back_height_map(10));
+        assert!(!capture.is_capture_height_map_complete());
     }
 }

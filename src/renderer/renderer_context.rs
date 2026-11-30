@@ -1216,6 +1216,7 @@ impl<'a> RendererContext<'a> {
         get_engine_resources_mut().load_graphics_data_list(render_context_ref);
         self.save_pipeline_cache();
         get_scene_manager_mut().update_render_object_data_resources();
+        get_scene_manager_mut().on_render_targets_recreated();
         self.prepare_framebuffer_and_descriptors();
         self.set_is_first_rendering(true);
     }
@@ -1245,6 +1246,9 @@ impl<'a> RendererContext<'a> {
         get_engine_resources_mut().unload_render_pass_data_create_infos(render_context_ref);
         get_engine_resources_mut().load_render_pass_data_create_infos(render_context_ref);
         get_engine_resources_mut().load_framebuffer_data_list(render_context_ref);
+        // set_is_first_rendering(true) clears LightProbeColor* via clear_render_targets();
+        // reset light probe timer so the environment cube re-renders immediately on the next frame.
+        get_renderer_data_mut().reset_render_light_probe_time();
         self.set_is_first_rendering(true);
     }
 
