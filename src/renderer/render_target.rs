@@ -12,6 +12,7 @@ use strum_macros::{Display, EnumString};
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Display, EnumString, Copy)]
 pub enum RenderTargetType {
     SceneColor,
+    SceneColorOpaqueCopy,
     PostProcessedColor,
     SceneDepth,
     HierarchicalMinZ,
@@ -98,6 +99,13 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
             _texture_width: render_viewport_width,
             _texture_height: render_viewport_height,
             _enable_mipmap: true,
+            ..hdr_texture_create_info.clone()
+        },
+        TextureCreateInfo {
+            _texture_name: RenderTargetType::SceneColorOpaqueCopy.to_string(),
+            _texture_width: render_viewport_width,
+            _texture_height: render_viewport_height,
+            _enable_mipmap: false,
             ..hdr_texture_create_info.clone()
         },
         TextureCreateInfo {

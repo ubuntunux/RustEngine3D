@@ -8,8 +8,9 @@ use crate::render_pass::fft_ocean::render_fft_waves;
 use crate::renderer::push_constants::{PushConstant, PushConstantName};
 use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_context::RendererContext;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{OceanQuality, RendererData};
 use crate::renderer::utility;
+use crate::scene::camera::CameraObjectData;
 use crate::utilities::system::newRcRefCell;
 use crate::vulkan_context::debug_utils::ScopedDebugLabel;
 use crate::vulkan_context::framebuffer::{self, FramebufferData};
@@ -17,6 +18,7 @@ use crate::vulkan_context::geometry_buffer::{self, GeometryData};
 use crate::vulkan_context::texture::TextureCreateInfo;
 use crate::vulkan_context::vulkan_context::{Layers, MipLevels, SwapchainArray};
 use ash::{Device, vk};
+use nalgebra::Vector4;
 
 const CM: f64 = 0.23;
 const KM: f64 = 370.0;
@@ -39,8 +41,13 @@ const INVERSE_GRID_SIZES: [f32; 4] = [
     2.0 * std::f32::consts::PI * FFT_SIZE as f32 / GRID3_SIZE,
     2.0 * std::f32::consts::PI * FFT_SIZE as f32 / GRID4_SIZE,
 ];
-const GRID_VERTEX_COUNT: u32 = 200;
-const GRID_CELL_SIZE: [f32; 2] = [1.0 / GRID_VERTEX_COUNT as f32, 1.0 / GRID_VERTEX_COUNT as f32];
+const GRID_VERTEX_COUNT_MEDIUM: u32 = 128;
+const GRID_VERTEX_COUNT_HIGH: u32 = 200;
+const GRID_CELL_SIZE_MEDIUM: [f32; 2] = [
+    1.0 / GRID_VERTEX_COUNT_MEDIUM as f32,
+    1.0 / GRID_VERTEX_COUNT_MEDIUM as f32,
+];
+const GRID_CELL_SIZE_HIGH: [f32; 2] = [1.0 / GRID_VERTEX_COUNT_HIGH as f32, 1.0 / GRID_VERTEX_COUNT_HIGH as f32];
 const DEFAULT_FFT_SEED: i32 = 1234;
 
 #[repr(C)]
@@ -59,7 +66,7 @@ pub struct PushConstant_FFT_Ocean {
     pub _n_slope_variance: f32,
     pub _slope_variance_delta: f32,
     pub _c: f32,
-    pub _reserved0: i32,
+    pub _ocean_quality: i32,
     pub _reserved1: i32,
 }
 
@@ -80,6 +87,7 @@ pub struct FFTOcean<'a> {
     _simulation_wind: f32,
     _simulation_amplitude: f32,
     _simulation_scale: f32,
+    _ocean_quality: OceanQuality,
     _is_render_ocean: bool,
     _is_slope_variance_computed: bool,
     _acc_time: f32,
@@ -115,6 +123,7 @@ impl<'a> Default for FFTOcean<'a> {
             _simulation_wind: 1.0,
             _simulation_amplitude: 2.0,
             _simulation_scale: simulation_scale,
+            _ocean_quality: constants::get_ocean_quality(),
             _is_render_ocean: true,
             _is_slope_variance_computed: false,
             _acc_time: 0.0,
@@ -191,6 +200,52 @@ impl<'a> FFTOcean<'a> {
         self._height = sea_height
     }
 
+    pub fn set_ocean_quality(&mut self, quality: OceanQuality) {
+        self._ocean_quality = quality;
+    }
+
+    pub fn get_ocean_quality(&self) -> OceanQuality {
+        self._ocean_quality
+    }
+
+    pub fn is_ocean_visible(&self, camera: &CameraObjectData) -> bool {
+        if self._height <= -1e10 || !self._height.is_finite() {
+            return false;
+        }
+        const OCEAN_SLAB_MARGIN: f32 = 6.0;
+        let slab_min_y = self._height - OCEAN_SLAB_MARGIN;
+        let slab_max_y = self._height + OCEAN_SLAB_MARGIN;
+
+        let cam_y = camera.get_camera_position().y;
+        let mut frustum_min_y = cam_y;
+        let mut frustum_max_y = cam_y;
+
+        // Reversed-Z NDC: z = 1.0 (near plane), z = 0.0 (far plane)
+        for &z in &[1.0f32, 0.0f32] {
+            for &y in &[-1.0f32, 1.0f32] {
+                for &x in &[-1.0f32, 1.0f32] {
+                    let ndc = Vector4::new(x, y, z, 1.0);
+                    let world = &camera._inv_view_projection * ndc;
+                    if world.w.abs() < 1e-6 {
+                        return true;
+                    }
+                    let wy = world.y / world.w;
+                    if !wy.is_finite() {
+                        return true;
+                    }
+                    if wy < frustum_min_y {
+                        frustum_min_y = wy;
+                    }
+                    if wy > frustum_max_y {
+                        frustum_max_y = wy;
+                    }
+                }
+            }
+        }
+
+        frustum_min_y <= slab_max_y && frustum_max_y >= slab_min_y
+    }
+
     pub fn is_slope_variance_computed(&self) -> bool {
         self._is_slope_variance_computed
     }
@@ -203,9 +258,15 @@ impl<'a> FFTOcean<'a> {
 
         self._fft_seed = DEFAULT_FFT_SEED;
 
-        // create fft mesh & textures
+        // create fft meshes per quality level & textures
+        if false == engine_resources.has_mesh_data("fft_grid_medium") {
+            let fft_grid_medium =
+                geometry_buffer::plane_mesh_create_info(GRID_VERTEX_COUNT_MEDIUM, GRID_VERTEX_COUNT_MEDIUM, false);
+            engine_resources.register_mesh_data(&renderer_context, &String::from("fft_grid_medium"), fft_grid_medium);
+        }
         if false == engine_resources.has_mesh_data("fft_grid") {
-            let fft_grid = geometry_buffer::plane_mesh_create_info(GRID_VERTEX_COUNT, GRID_VERTEX_COUNT, false);
+            let fft_grid =
+                geometry_buffer::plane_mesh_create_info(GRID_VERTEX_COUNT_HIGH, GRID_VERTEX_COUNT_HIGH, false);
             engine_resources.register_mesh_data(&renderer_context, &String::from("fft_grid"), fft_grid);
         }
 
@@ -432,10 +493,11 @@ impl<'a> FFTOcean<'a> {
             )],
         );
 
-        // fft a generate mips
+        // fft a generate mips (signed-safe downsampling preserves negative wave troughs and slopes)
         let downsampling_material_instance =
             engine_resources.get_material_instance_data("common/downsampling").borrow();
-        let pipeline_binding_data = downsampling_material_instance.get_default_pipeline_binding_data();
+        let pipeline_binding_data =
+            downsampling_material_instance.get_pipeline_binding_data("downsampling/downsampling_signed");
         let layer_count = texture_fft_a._image_layers;
         let dispatch_count: u32 = texture_fft_a._image_mip_levels - 1;
         for layer in 0..layer_count {
@@ -782,40 +844,41 @@ impl<'a> FFTOcean<'a> {
         );
 
         let material_instance_data = engine_resources.get_material_instance_data("common/downsampling").borrow();
-        let pipeline_binding_data = material_instance_data.get_default_pipeline_binding_data();
+        let pipeline_binding_data =
+            material_instance_data.get_pipeline_binding_data("downsampling/downsampling_signed");
         let pipeline_data = &pipeline_binding_data.get_pipeline_data().borrow();
         let mip_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ);
         renderer_context.begin_compute_pipeline(command_buffer, pipeline_data);
         let layer_count = self._fft_a_generate_mips_descriptor_sets.len();
-        for layer in 0..layer_count {
-            let mip_level_descriptor_sets = &self._fft_a_generate_mips_descriptor_sets[layer];
-            let mip_levels = mip_level_descriptor_sets.len();
-            for mip_level in 0..mip_levels {
-                let descriptor_sets = Some(&mip_level_descriptor_sets[mip_level]);
+        let mip_levels = self._fft_a_generate_mips_descriptor_sets.first().map(|v| v.len()).unwrap_or(0);
+        // Batch all layers per mip level so we emit 1 barrier per mip instead of per (layer, mip)
+        for mip_level in 0..mip_levels {
+            let dispatch_x = max(1, self._fft_a_generate_mips_dispatch_group_x >> (mip_level + 1))
+                .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+            let dispatch_y = max(1, self._fft_a_generate_mips_dispatch_group_y >> (mip_level + 1))
+                .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
+            for layer in 0..layer_count {
+                let descriptor_sets = Some(&self._fft_a_generate_mips_descriptor_sets[layer][mip_level]);
                 renderer_context.bind_descriptor_sets(
                     command_buffer,
                     swapchain_index,
                     pipeline_binding_data,
                     descriptor_sets,
                 );
-                let dispatch_x = max(1, self._fft_a_generate_mips_dispatch_group_x >> (mip_level + 1))
-                    .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
-                let dispatch_y = max(1, self._fft_a_generate_mips_dispatch_group_y >> (mip_level + 1))
-                    .div_ceil(constants::COMPUTE_WORKGROUP_SIZE_2D);
                 renderer_context.dispatch_compute_pipeline(command_buffer, dispatch_x, dispatch_y, 1);
-                if mip_level + 1 < mip_levels {
-                    renderer_context.pipeline_barrier(
-                        command_buffer,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[mip_barrier],
-                        &[],
-                        &[],
-                    );
-                }
+            }
+            if mip_level + 1 < mip_levels {
+                renderer_context.pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[mip_barrier],
+                    &[],
+                    &[],
+                );
             }
         }
         renderer_context.pipeline_barrier(
@@ -836,14 +899,19 @@ impl<'a> FFTOcean<'a> {
         renderer_context: &RendererContext<'a>,
     ) {
         let engine_resources = get_engine_resources();
-        let fft_grid_mesh = engine_resources.get_mesh_data("fft_grid").borrow();
+        let (mesh_name, cell_size) = match self._ocean_quality {
+            OceanQuality::Low | OceanQuality::Medium => ("fft_grid_medium", GRID_CELL_SIZE_MEDIUM),
+            OceanQuality::High | OceanQuality::Ultra => ("fft_grid", GRID_CELL_SIZE_HIGH),
+        };
+        let fft_grid_mesh = engine_resources.get_mesh_data(mesh_name).borrow();
         let fft_grid = fft_grid_mesh.get_default_geometry_data().borrow();
         let push_constant = PushConstant_FFT_Ocean {
             _simulation_size: self._simulation_size.clone(),
-            _cell_size: GRID_CELL_SIZE.clone(),
+            _cell_size: cell_size,
             _simulation_wind: self._simulation_wind,
             _simulation_amplitude: self._simulation_amplitude,
             _t: self._acc_time * self._simulation_wind,
+            _ocean_quality: self._ocean_quality as i32,
             ..Default::default()
         };
         renderer_context.render_material_instance(
@@ -856,5 +924,43 @@ impl<'a> FFTOcean<'a> {
             None,
             Some(&push_constant),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::{Vector2, Vector3};
+
+    #[test]
+    fn test_ocean_visibility_culling() {
+        let mut ocean = FFTOcean::default();
+        let mut cam = CameraObjectData::create_camera_object_data(
+            uuid::Uuid::nil(),
+            &String::from("test_cam"),
+            &Default::default(),
+        );
+        cam._window_size = Vector2::new(1920, 1080);
+        cam._aspect = 16.0 / 9.0;
+        cam._fov = 60.0;
+        cam._near = 0.1;
+        cam._far = 1000.0;
+
+        // Unset sea height (f32::MIN) should never be visible
+        assert!(!ocean.is_ocean_visible(&cam));
+
+        ocean.set_height(0.0);
+        // Camera at y=10 looking horizontally (pitch=0) sees sea plane at y=0
+        cam._transform_object.set_position(&Vector3::new(0.0, 10.0, 0.0));
+        cam._transform_object.set_rotation(&Vector3::new(0.0, 0.0, 0.0));
+        cam.update_projection();
+        cam.update_camera_object_data();
+        assert!(ocean.is_ocean_visible(&cam));
+
+        // Camera at y=20 looking straight up (pitch = -85 deg, fov 60 deg -> bottom ray still > +55 deg up)
+        cam._transform_object.set_position(&Vector3::new(0.0, 20.0, 0.0));
+        cam._transform_object.set_rotation(&Vector3::new(-1.48, 0.0, 0.0));
+        cam.update_camera_object_data();
+        assert!(!ocean.is_ocean_visible(&cam));
     }
 }

@@ -1086,12 +1086,22 @@ impl<'a> RendererContext<'a> {
         push_constant_data: &dyn PushConstant,
     ) {
         let constants: &[u8] = push_constant_data.convert_to_bytes();
+        self.upload_push_constant_bytes(command_buffer, pipeline_data, 0, constants);
+    }
+
+    pub fn upload_push_constant_bytes(
+        &self,
+        command_buffer: CommandBuffer,
+        pipeline_data: &PipelineData,
+        offset: u32,
+        constants: &[u8],
+    ) {
         unsafe {
             self._device.cmd_push_constants(
                 command_buffer,
                 pipeline_data._pipeline_layout,
                 vk::ShaderStageFlags::ALL,
-                0,
+                offset,
                 constants,
             );
         }

@@ -178,19 +178,56 @@ impl ColorGradingLut {
 )]
 #[repr(usize)]
 pub enum PointLightShadowMode {
-    None = 0,
     #[default]
-    ContactShadow = 1,
-    DualParaboloidShadow = 2,
+    #[serde(alias = "ContactShadow")]
+    None = 0,
+    DualParaboloidShadow = 1,
 }
 
 impl PointLightShadowMode {
     pub fn display_name(&self) -> &'static str {
         match self {
             PointLightShadowMode::None => "None",
-            PointLightShadowMode::ContactShadow => "Contact Shadow",
             PointLightShadowMode::DualParaboloidShadow => "Dual Paraboloid Shadow",
         }
+    }
+}
+
+pub const DPSM_BONE_COUNT_OFFSET: usize = std::mem::offset_of!(
+    crate::renderer::push_constants::PushConstant_RenderObjectBase,
+    _bone_count
+);
+const DPSM_BONE_COUNT_MASK: u32 = 0xFFFF;
+const DPSM_VIEW_SHIFT: u32 = 16;
+
+#[inline]
+pub fn pack_dpsm_view_into_bone_count(bone_count: u32, light_idx: u32, hemi: u32) -> u32 {
+    let dpsm_view = ((light_idx & 0x7FFF) << 1) | (hemi & 1);
+    (bone_count & DPSM_BONE_COUNT_MASK) | (dpsm_view << DPSM_VIEW_SHIFT)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OceanQuality {
+    Low = 0,
+    Medium = 1,
+    High = 2,
+    Ultra = 3,
+}
+
+impl OceanQuality {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            OceanQuality::Low => "Low",
+            OceanQuality::Medium => "Medium",
+            OceanQuality::High => "High",
+            OceanQuality::Ultra => "Ultra",
+        }
+    }
+}
+
+impl Default for OceanQuality {
+    fn default() -> Self {
+        OceanQuality::Medium
     }
 }
 
@@ -216,8 +253,8 @@ pub enum RenderOption {
     RenderDepthOfField = 1 << 17,
     RenderStylizedOutline = 1 << 18,
     RenderVolumetricFog = 1 << 19,
-    RenderLocalContactShadow = 1 << 20,
     RenderPointLightDPSM = 1 << 21,
+    RenderOceanCaustics = 1 << 22,
     ALL = 0xffffffff,
 }
 
@@ -586,6 +623,14 @@ impl<'a> RendererData<'a> {
         self._csm_cascade_count
     }
 
+    pub fn set_ocean_quality(&mut self, quality: OceanQuality) {
+        self._fft_ocean.set_ocean_quality(quality);
+    }
+
+    pub fn get_ocean_quality(&self) -> OceanQuality {
+        self._fft_ocean.get_ocean_quality()
+    }
+
     pub fn set_render_scene(&mut self, enable: bool) {
         self._is_render_scene = enable;
     }
@@ -696,11 +741,18 @@ impl<'a> RendererData<'a> {
             &ShaderBufferDataType::ViewConstants,
             &self._view_constants,
         );
+        let mut light_data = main_light.get_light_data().clone();
+        light_data._dpsm_params[2] = if self.has_render_option(RenderOption::RenderPointLightDPSM) {
+            (scene_manager.get_render_point_light_count().max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS)
+                as i32
+        } else {
+            0
+        };
         self.upload_shader_buffer_data(
             command_buffer,
             swapchain_index,
             &ShaderBufferDataType::LightData,
-            main_light.get_light_data(),
+            &light_data,
         );
         self.upload_shader_buffer_data(
             command_buffer,
@@ -1666,6 +1718,223 @@ impl<'a> RendererData<'a> {
         }
     }
 
+    pub fn render_dpsm_shadow_objects(
+        &self,
+        renderer_context: &RendererContext<'a>,
+        command_buffer: vk::CommandBuffer,
+        swapchain_index: u32,
+        render_pass_name: &str,
+        render_elements: &[RenderElementData],
+        custom_framebuffer: &crate::vulkan_context::framebuffer::FramebufferData<'a>,
+        point_lights: &[crate::scene::light::PointLightData],
+        tile_w: u32,
+        tile_h: u32,
+    ) {
+        let dpsm_light_count = point_lights.len().min(constants::MAX_SHADOW_POINT_LIGHTS);
+        if render_elements.is_empty() || dpsm_light_count == 0 {
+            return;
+        }
+
+        let _label_render_dpsm = ScopedDebugLabel::create_scoped_cmd_label(
+            renderer_context.get_debug_utils(),
+            command_buffer,
+            render_pass_name,
+        );
+
+        let mut view_rects = [(vk::Viewport::default(), vk::Rect2D::default()); constants::MAX_SHADOW_POINT_LIGHTS * 2];
+        for light_idx in 0..dpsm_light_count {
+            for hemi in 0..2usize {
+                let view_idx = light_idx * 2 + hemi;
+                view_rects[view_idx] = (
+                    vk::Viewport {
+                        x: (light_idx as u32 * tile_w) as f32,
+                        y: (hemi as u32 * tile_h) as f32,
+                        width: tile_w as f32,
+                        height: tile_h as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    },
+                    vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: (light_idx as u32 * tile_w) as i32,
+                            y: (hemi as u32 * tile_h) as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: tile_w,
+                            height: tile_h,
+                        },
+                    },
+                );
+            }
+        }
+
+        unsafe {
+            let mut prev_render_pass: vk::RenderPass = vk::RenderPass::null();
+            let mut prev_pipeline_data: *const PipelineData = std::ptr::null();
+            let mut prev_pipeline_binding_data: *const PipelineBindingData = std::ptr::null();
+            let mut active_view_idx: usize = usize::MAX;
+
+            for render_element in render_elements.iter() {
+                let mut light_mask: u32 = 0;
+                for (light_idx, pl) in point_lights[..dpsm_light_count].iter().enumerate() {
+                    if render_element._bounding_box.intersects_sphere(&pl._light_position, pl._radius.max(0.1)) {
+                        light_mask |= 1u32 << light_idx;
+                    }
+                }
+                if light_mask == 0 {
+                    continue;
+                }
+
+                let material_instance = render_element._material_instance_data.borrow();
+                let render_pass_pipeline_data_names =
+                    material_instance.get_render_pass_pipeline_data_names(render_pass_name);
+                let geometry_data = render_element._geometry_data.borrow();
+                for render_pass_pipeline_data_name in render_pass_pipeline_data_names.iter() {
+                    let pipeline_binding_data: *const PipelineBindingData =
+                        material_instance.get_pipeline_binding_data(render_pass_pipeline_data_name);
+                    let render_pass_data = &(*pipeline_binding_data).get_render_pass_data().borrow();
+                    let pipeline_data = (*pipeline_binding_data).get_pipeline_data();
+                    let pipeline_data_ptr: *const PipelineData = pipeline_data.as_ptr();
+                    let pipeline_data: &PipelineData = &pipeline_data.borrow();
+
+                    if prev_pipeline_data != pipeline_data_ptr {
+                        let pipeline_override = if pipeline_data._dpsm_pipeline != vk::Pipeline::null() {
+                            Some(pipeline_data._dpsm_pipeline)
+                        } else {
+                            None
+                        };
+                        if prev_render_pass != render_pass_data._render_pass {
+                            if prev_render_pass != vk::RenderPass::null() {
+                                renderer_context.end_render_pass(command_buffer);
+                            }
+                            renderer_context.begin_render_pass_pipeline_with_override(
+                                command_buffer,
+                                swapchain_index,
+                                render_pass_data,
+                                pipeline_data,
+                                Some(custom_framebuffer),
+                                pipeline_override,
+                            );
+                            prev_render_pass = render_pass_data._render_pass;
+                        } else {
+                            renderer_context.bind_graphics_pipeline_only(
+                                command_buffer,
+                                render_pass_data,
+                                pipeline_data,
+                                Some(custom_framebuffer),
+                                None,
+                                pipeline_override,
+                            );
+                        }
+                        prev_pipeline_data = pipeline_data_ptr;
+                        prev_pipeline_binding_data = std::ptr::null();
+                        active_view_idx = usize::MAX;
+                    }
+
+                    if prev_pipeline_binding_data != pipeline_binding_data {
+                        prev_pipeline_binding_data = pipeline_binding_data;
+                        renderer_context.bind_descriptor_sets(
+                            command_buffer,
+                            swapchain_index,
+                            &(*pipeline_binding_data),
+                            None,
+                        );
+                    }
+
+                    // Upload any secondary push constants once per element; pack DPSM view into base _bone_count
+                    for push_constant_data in render_element._push_constant_data_list.iter().skip(1) {
+                        renderer_context.upload_push_constant_data(
+                            command_buffer,
+                            pipeline_data,
+                            push_constant_data._push_constant.as_ref(),
+                        );
+                    }
+
+                    let base_pc_bytes =
+                        render_element._push_constant_data_list.first().map(|pc| pc._push_constant.convert_to_bytes());
+                    let orig_bone_count = base_pc_bytes
+                        .filter(|bytes| bytes.len() >= DPSM_BONE_COUNT_OFFSET + 4)
+                        .map(|bytes| {
+                            u32::from_ne_bytes([
+                                bytes[DPSM_BONE_COUNT_OFFSET],
+                                bytes[DPSM_BONE_COUNT_OFFSET + 1],
+                                bytes[DPSM_BONE_COUNT_OFFSET + 2],
+                                bytes[DPSM_BONE_COUNT_OFFSET + 3],
+                            ])
+                        })
+                        .unwrap_or(0);
+                    let mut uploaded_full_base_pc = false;
+
+                    for light_idx in 0..dpsm_light_count {
+                        if (light_mask & (1u32 << light_idx)) == 0 {
+                            continue;
+                        }
+                        for hemi in 0..2usize {
+                            let view_idx = light_idx * 2 + hemi;
+                            if active_view_idx != view_idx {
+                                let (viewport, scissor) = view_rects[view_idx];
+                                renderer_context.set_viewport_and_scissor(command_buffer, viewport, scissor);
+                                active_view_idx = view_idx;
+                            }
+
+                            if let Some(raw_bytes) = base_pc_bytes {
+                                let packed_bone_count =
+                                    pack_dpsm_view_into_bone_count(orig_bone_count, light_idx as u32, hemi as u32);
+                                if !uploaded_full_base_pc {
+                                    if raw_bytes.len() >= DPSM_BONE_COUNT_OFFSET + 4 && raw_bytes.len() <= 256 {
+                                        let mut patched = [0u8; 256];
+                                        patched[..raw_bytes.len()].copy_from_slice(raw_bytes);
+                                        patched[DPSM_BONE_COUNT_OFFSET..DPSM_BONE_COUNT_OFFSET + 4]
+                                            .copy_from_slice(&packed_bone_count.to_ne_bytes());
+                                        renderer_context.upload_push_constant_bytes(
+                                            command_buffer,
+                                            pipeline_data,
+                                            0,
+                                            &patched[..raw_bytes.len()],
+                                        );
+                                    } else {
+                                        renderer_context.upload_push_constant_bytes(
+                                            command_buffer,
+                                            pipeline_data,
+                                            0,
+                                            raw_bytes,
+                                        );
+                                        if raw_bytes.len() >= DPSM_BONE_COUNT_OFFSET + 4 {
+                                            renderer_context.upload_push_constant_bytes(
+                                                command_buffer,
+                                                pipeline_data,
+                                                DPSM_BONE_COUNT_OFFSET as u32,
+                                                &packed_bone_count.to_ne_bytes(),
+                                            );
+                                        }
+                                    }
+                                    uploaded_full_base_pc = true;
+                                } else if raw_bytes.len() >= DPSM_BONE_COUNT_OFFSET + 4 {
+                                    renderer_context.upload_push_constant_bytes(
+                                        command_buffer,
+                                        pipeline_data,
+                                        DPSM_BONE_COUNT_OFFSET as u32,
+                                        &packed_bone_count.to_ne_bytes(),
+                                    );
+                                }
+                            }
+
+                            renderer_context.draw_elements_instanced(
+                                command_buffer,
+                                &geometry_data,
+                                &[],
+                                render_element._num_render_instances,
+                            );
+                        }
+                    }
+                }
+            }
+            if prev_render_pass != vk::RenderPass::null() {
+                renderer_context.end_render_pass(command_buffer);
+            }
+        }
+    }
+
     // TEST_CODE
     fn render_ray_tracing(
         &self,
@@ -2223,6 +2492,72 @@ impl<'a> RendererData<'a> {
         );
     }
 
+    pub fn copy_scene_color_opaque(&self, command_buffer: vk::CommandBuffer, renderer_context: &RendererContext<'a>) {
+        let src = self.get_render_target(RenderTargetType::SceneColor);
+        let dst = self.get_render_target(RenderTargetType::SceneColorOpaqueCopy);
+        let width = src._image_width.min(dst._image_width);
+        let height = src._image_height.min(dst._image_height);
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        // Wait for composite_gbuffer color writes to SceneColor mip 0 and prior ocean reads from SceneColorOpaqueCopy
+        let pre_copy_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[pre_copy_barrier],
+            &[],
+            &[],
+        );
+
+        let subresource = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let copy_region = vk::ImageCopy {
+            src_subresource: subresource,
+            src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            dst_subresource: subresource,
+            dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        unsafe {
+            renderer_context.get_device().cmd_copy_image(
+                command_buffer,
+                src._image,
+                vk::ImageLayout::GENERAL,
+                dst._image,
+                vk::ImageLayout::GENERAL,
+                &[copy_region],
+            );
+        }
+
+        // Ensure copy finishes before render_ocean samples SceneColorOpaqueCopy and writes SceneColor mip 0
+        let post_copy_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+        renderer_context.pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::DependencyFlags::empty(),
+            &[post_copy_barrier],
+            &[],
+            &[],
+        );
+    }
+
     pub fn render_volumetric_fog(
         &self,
         renderer_context: &RendererContext<'a>,
@@ -2343,23 +2678,10 @@ impl<'a> RendererData<'a> {
 
         // SceneColor Downsampling:
         // When RenderAtmosphere is enabled, SceneColor mip chain is generated once after atmosphere compositing.
-        // Ocean refraction only samples mip 0, so a lightweight color-to-fragment barrier suffices before render_ocean.
+        // Ocean refraction and SSR sample a dedicated full-res SceneColorOpaqueCopy captured right before render_ocean.
         if !self.has_render_option(RenderOption::RenderAtmosphere) {
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "SceneColorMips");
             self.scene_color_downsampling(command_buffer, swapchain_index, renderer_context);
-        } else if self.has_render_option(RenderOption::RenderOcean) {
-            let color_to_frag_barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ);
-            renderer_context.pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[color_to_frag_barrier],
-                &[],
-                &[],
-            );
         }
     }
 
@@ -2688,100 +3010,34 @@ impl<'a> RendererData<'a> {
 
                 let tile_w = (point_shadow_target._image_width / constants::MAX_SHADOW_POINT_LIGHTS as u32).max(1);
                 let tile_h = (point_shadow_target._image_height / 2).max(1);
-                let light_buffer = self.get_shader_buffer_data(&ShaderBufferDataType::LightData);
-                let dpsm_offset =
-                    std::mem::offset_of!(crate::scene::light::LightData, _dpsm_light_pos_radius) as vk::DeviceSize;
-                let render_point_lights = scene_manager.get_render_point_lights();
-                let static_fb = self._render_context_point_light_shadow._static_framebuffer_data.as_ref();
-                let skeletal_fb = self._render_context_point_light_shadow._skeletal_framebuffer_data.as_ref();
-
-                #[repr(C)]
-                struct DpsmUniformUpdate {
-                    _light_pos_radius: [f32; 4],
-                    _params: [i32; 4],
+                let render_point_lights =
+                    &scene_manager.get_render_point_lights()._point_light_data[..dpsm_light_count];
+                if let Some(static_fb) = self._render_context_point_light_shadow._static_framebuffer_data.as_ref() {
+                    self.render_dpsm_shadow_objects(
+                        renderer_context,
+                        command_buffer,
+                        swapchain_index,
+                        render_shadow::get_render_pass_name(RenderObjectType::Static),
+                        &static_shadow_render_elements,
+                        static_fb,
+                        render_point_lights,
+                        tile_w,
+                        tile_h,
+                    );
                 }
-
-                for light_idx in 0..dpsm_light_count {
-                    let pl = &render_point_lights._point_light_data[light_idx];
-                    for hemi in 0..2u32 {
-                        let viewport = vk::Viewport {
-                            x: (light_idx as u32 * tile_w) as f32,
-                            y: (hemi * tile_h) as f32,
-                            width: tile_w as f32,
-                            height: tile_h as f32,
-                            min_depth: 0.0,
-                            max_depth: 1.0,
-                        };
-                        let scissor = vk::Rect2D {
-                            offset: vk::Offset2D {
-                                x: (light_idx as u32 * tile_w) as i32,
-                                y: (hemi * tile_h) as i32,
-                            },
-                            extent: vk::Extent2D {
-                                width: tile_w,
-                                height: tile_h,
-                            },
-                        };
-
-                        let update_payload = DpsmUniformUpdate {
-                            _light_pos_radius: [
-                                pl._light_position.x,
-                                pl._light_position.y,
-                                pl._light_position.z,
-                                pl._radius.max(0.1),
-                            ],
-                            _params: [1, hemi as i32, dpsm_light_count as i32, 0],
-                        };
-                        renderer_context.update_shader_buffer_bytes_at_offset(
-                            command_buffer,
-                            swapchain_index,
-                            light_buffer,
-                            dpsm_offset,
-                            crate::utilities::system::convert_to_bytes(&update_payload),
-                        );
-
-                        let dpsm_cull = Some(ShadowCullVolume::Sphere(pl._light_position, pl._radius.max(0.1)));
-                        if static_fb.is_some() {
-                            self.render_solid_object_with_viewport(
-                                renderer_context,
-                                command_buffer,
-                                swapchain_index,
-                                render_shadow::get_render_pass_name(RenderObjectType::Static),
-                                &static_shadow_render_elements,
-                                Some((viewport, scissor)),
-                                static_fb,
-                                true,
-                                dpsm_cull,
-                            );
-                        }
-                        if skeletal_fb.is_some() {
-                            self.render_solid_object_with_viewport(
-                                renderer_context,
-                                command_buffer,
-                                swapchain_index,
-                                render_shadow::get_render_pass_name(RenderObjectType::Skeletal),
-                                &skeletal_shadow_render_elements,
-                                Some((viewport, scissor)),
-                                skeletal_fb,
-                                true,
-                                dpsm_cull,
-                            );
-                        }
-                    }
+                if let Some(skeletal_fb) = self._render_context_point_light_shadow._skeletal_framebuffer_data.as_ref() {
+                    self.render_dpsm_shadow_objects(
+                        renderer_context,
+                        command_buffer,
+                        swapchain_index,
+                        render_shadow::get_render_pass_name(RenderObjectType::Skeletal),
+                        &skeletal_shadow_render_elements,
+                        skeletal_fb,
+                        render_point_lights,
+                        tile_w,
+                        tile_h,
+                    );
                 }
-
-                // Clear active DPSM write flag while keeping active shadow point light count in _dpsm_params.z
-                let final_payload = DpsmUniformUpdate {
-                    _light_pos_radius: [0.0, 0.0, 0.0, 1.0],
-                    _params: [0, 0, dpsm_light_count as i32, 0],
-                };
-                renderer_context.update_shader_buffer_bytes_at_offset(
-                    command_buffer,
-                    swapchain_index,
-                    light_buffer,
-                    dpsm_offset,
-                    crate::utilities::system::convert_to_bytes(&final_payload),
-                );
 
                 // Ensure DPSM atlas writes are visible to fragment & volumetric fog compute shaders
                 let dpsm_barrier = vk::MemoryBarrier::default()
@@ -2799,8 +3055,10 @@ impl<'a> RendererData<'a> {
             }
         }
 
-        // fft-simulation
-        if self.has_render_option(RenderOption::RenderOcean) {
+        // fft-simulation (skip when ocean is disabled or completely outside camera frustum)
+        let is_ocean_visible =
+            self.has_render_option(RenderOption::RenderOcean) && self._fft_ocean.is_ocean_visible(&main_camera);
+        if is_ocean_visible {
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "FFTOceanSim");
             if !self._fft_ocean.is_slope_variance_computed() {
                 self._fft_ocean.compute_slope_variance_texture(
@@ -2950,13 +3208,14 @@ impl<'a> RendererData<'a> {
         }
 
         // render ocean
-        if self.has_render_option(RenderOption::RenderOcean) {
+        if is_ocean_visible {
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "RenderOcean");
             let _label_render_ocean = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),
                 command_buffer,
                 "render_ocean",
             );
+            self.copy_scene_color_opaque(command_buffer, renderer_context);
             self._fft_ocean.render_ocean(command_buffer, swapchain_index, &renderer_context);
         }
 
@@ -3165,5 +3424,34 @@ impl<'a> RendererData<'a> {
             };
             font_manager.render_text(command_buffer, swapchain_index, &renderer_context, &render_text_info);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pack_dpsm_view_into_bone_count() {
+        assert_eq!(DPSM_BONE_COUNT_OFFSET, 20);
+        for light_idx in 0..(constants::MAX_SHADOW_POINT_LIGHTS as u32) {
+            for hemi in 0..2u32 {
+                let packed = pack_dpsm_view_into_bone_count(128, light_idx, hemi);
+                assert_eq!(packed & 0xFFFF, 128);
+                let dpsm_view = packed >> 16;
+                assert_eq!(dpsm_view & 1, hemi);
+                assert_eq!(dpsm_view >> 1, light_idx);
+            }
+        }
+    }
+
+    #[test]
+    fn test_point_light_shadow_mode_legacy_contact_shadow_alias() {
+        let legacy: PointLightShadowMode = serde_json::from_str("\"ContactShadow\"").unwrap();
+        assert_eq!(legacy, PointLightShadowMode::None);
+        let none: PointLightShadowMode = serde_json::from_str("\"None\"").unwrap();
+        assert_eq!(none, PointLightShadowMode::None);
+        let dpsm: PointLightShadowMode = serde_json::from_str("\"DualParaboloidShadow\"").unwrap();
+        assert_eq!(dpsm, PointLightShadowMode::DualParaboloidShadow);
     }
 }

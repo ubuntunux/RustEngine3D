@@ -1,1 +1,4 @@
-{"pipelines":[ {"render_pass": "downsampling", "pipeline": "downsampling"} ]}
+{"pipelines":[
+    {"render_pass": "downsampling", "pipeline": "downsampling"},
+    {"render_pass": "downsampling", "pipeline": "downsampling_signed"}
+]}

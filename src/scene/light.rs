@@ -22,9 +22,9 @@ pub struct LightData {
     pub _inv_csm_view_projections: [Matrix4<f32>; constants::CSM_CASCADE_COUNT],
     pub _csm_split_distances: Vector4<f32>,
     pub _csm_atlas_rects: [Vector4<f32>; constants::CSM_CASCADE_COUNT],
-    // Dual-Paraboloid Point Light Shadow parameters (updated per hemisphere via vkCmdUpdateBuffer)
-    // _dpsm_light_pos_radius: xyz = world pos, w = radius
-    // _dpsm_params: x = active (0=CSM, 1=DPSM), y = hemisphere (0=+Z, 1=-Z), z = shadow point light count, w = reserved
+    // Dual-Paraboloid Point Light Shadow parameters:
+    // _dpsm_light_pos_radius: reserved (per-view light index/hemisphere packed in push constant _bone_count high 16 bits)
+    // _dpsm_params: z = active shadow point light count (uploaded once per frame in LightData UBO)
     pub _dpsm_light_pos_radius: Vector4<f32>,
     pub _dpsm_params: Vector4<i32>,
 }

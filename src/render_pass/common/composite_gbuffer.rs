@@ -26,7 +26,6 @@ const COMPOSITE_GBUFFER_SPECIALIZATION_MASK: u32 = (RenderOption::RenderShadow a
     | (RenderOption::RenderPCSS as u32)
     | (RenderOption::RenderHeightFog as u32)
     | (RenderOption::RenderVolumetricFog as u32)
-    | (RenderOption::RenderLocalContactShadow as u32)
     | (RenderOption::RenderPointLightDPSM as u32);
 
 pub const SEMANTIC_TEXTURE_SHADOW_AO: &str = "TEXTURE_SHADOW_AO";

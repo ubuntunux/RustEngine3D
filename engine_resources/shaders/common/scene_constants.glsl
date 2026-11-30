@@ -91,8 +91,8 @@ const uint RenderOption_RenderGodRays = 1u << 16u;
 const uint RenderOption_RenderDepthOfField = 1u << 17u;
 const uint RenderOption_RenderStylizedOutline = 1u << 18u;
 const uint RenderOption_RenderVolumetricFog = 1u << 19u;
-const uint RenderOption_RenderLocalContactShadow = 1u << 20u;
 const uint RenderOption_RenderPointLightDPSM = 1u << 21u;
+const uint RenderOption_RenderOceanCaustics = 1u << 22u;
 
 // uniform_buffer_data_list.rs - struct SceneConstants
 struct SCENE_CONSTANTS

@@ -1,3 +1,8 @@
+const int OCEAN_QUALITY_LOW = 0;
+const int OCEAN_QUALITY_MEDIUM = 1;
+const int OCEAN_QUALITY_HIGH = 2;
+const int OCEAN_QUALITY_ULTRA = 3;
+
 layout( push_constant ) uniform PushConstant_FFT_Ocean
 {
     vec4 _grid_sizes;
@@ -12,6 +17,6 @@ layout( push_constant ) uniform PushConstant_FFT_Ocean
     float _n_slope_variance;
     float _slope_variance_delta;
     float _c;
-    int _reserved0;
+    int _ocean_quality;
     int _reserved1;
 } pushConstant;

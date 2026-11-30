@@ -223,7 +223,6 @@ void main() {
         depth,
         IS_COMBINED_SHADOW,
         local_lighting_data,
-        textureSceneDepth,
         textureVolumetricFog,
         texturePointLightShadow
     );

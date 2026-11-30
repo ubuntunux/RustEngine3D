@@ -17,9 +17,10 @@ void main() {
     const uint local_matrix_prev_offset = transform_matrix_offset;
     const uint local_matrix_offset = local_matrix_prev_offset + 1;
     const uint prev_bone_matrix_offset = local_matrix_offset + 1;
-    const uint bone_matrix_offset = prev_bone_matrix_offset + GET_PUSH_CONSTANT_BASE()._bone_count;
+    const uint actual_bone_count = GET_PUSH_CONSTANT_BASE()._bone_count & 0xFFFFu;
+    const uint bone_matrix_offset = prev_bone_matrix_offset + actual_bone_count;
 
-    if (0 < GET_PUSH_CONSTANT_BASE()._bone_count)
+    if (0u < actual_bone_count)
     {
         for(int i = 0; i < MAX_BONES_PER_VERTEX; ++i)
         {
@@ -81,9 +82,12 @@ void main() {
 #elif (RenderMode_Shadow == RenderMode)
     vec3 world_pos = relative_pos + view_constants.CAMERA_POSITION;
     #if defined(SHADOW_MODE_DPSM)
-        vec3 light_pos = light_data.DPSM_LIGHT_POS_RADIUS.xyz;
-        float light_radius = max(light_data.DPSM_LIGHT_POS_RADIUS.w, 0.001);
-        float hemi_sign = (light_data.DPSM_PARAMS.y == 0) ? 1.0 : -1.0;
+        uint dpsm_view = GET_PUSH_CONSTANT_BASE()._bone_count >> 16u;
+        uint light_idx = min(dpsm_view >> 1u, uint(MAX_SHADOW_POINT_LIGHTS - 1));
+        uint hemi = dpsm_view & 1u;
+        vec3 light_pos = point_lights.point_light_data[light_idx].LIGHT_POSITION;
+        float light_radius = max(point_lights.point_light_data[light_idx].RADIUS, 0.001);
+        float hemi_sign = (hemi == 0u) ? 1.0 : -1.0;
         vec3 L = world_pos - light_pos;
         // 180-deg Y-axis rotation for back hemisphere preserves triangle winding (det = +1)
         L.x *= hemi_sign;

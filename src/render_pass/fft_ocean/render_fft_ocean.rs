@@ -18,12 +18,20 @@ use crate::scene::fft_ocean::PushConstant_FFT_Ocean;
 
 pub fn get_framebuffer_data_create_info(renderer_data: &RendererData) -> FramebufferDataCreateInfo {
     framebuffer::create_framebuffer_data_create_info(
-        &[RenderTargetInfo {
-            _texture_data: renderer_data.get_render_target(RenderTargetType::SceneColor),
-            _target_layer: 0,
-            _target_mip_level: 0,
-            _clear_value: None,
-        }],
+        &[
+            RenderTargetInfo {
+                _texture_data: renderer_data.get_render_target(RenderTargetType::SceneColor),
+                _target_layer: 0,
+                _target_mip_level: 0,
+                _clear_value: None,
+            },
+            RenderTargetInfo {
+                _texture_data: renderer_data.get_render_target(RenderTargetType::SceneVelocity),
+                _target_layer: 0,
+                _target_mip_level: 0,
+                _clear_value: None,
+            },
+        ],
         &[RenderTargetInfo {
             _texture_data: renderer_data.get_render_target(RenderTargetType::SceneDepth),
             _target_layer: 0,
@@ -142,9 +150,8 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
             },
             DescriptorDataCreateInfo {
                 _descriptor_binding_index: 6,
-                _descriptor_name: enum_to_string(&RenderTargetType::SceneColor),
+                _descriptor_name: enum_to_string(&RenderTargetType::SceneColorOpaqueCopy),
                 _descriptor_resource_type: DescriptorResourceType::RenderTarget,
-                _descriptor_image_mip_level: 2,
                 _descriptor_shader_stage: vk::ShaderStageFlags::FRAGMENT,
                 ..Default::default()
             },

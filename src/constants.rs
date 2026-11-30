@@ -1,6 +1,8 @@
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::renderer::renderer_data::{ColorGradingLut, RenderOption, RenderQualityLevel, ToneMappingMode};
+use crate::renderer::renderer_data::{
+    ColorGradingLut, OceanQuality, RenderOption, RenderQualityLevel, ToneMappingMode,
+};
 use ash::vk;
 
 pub const ENGINE_NAME: &str = "RustEngine3D";
@@ -127,6 +129,7 @@ pub struct EngineConfig {
     pub _capture_height_map_size: u32,
     pub _enable_upscale: bool,
     pub _render_quality_level: RenderQualityLevel,
+    pub _ocean_quality: OceanQuality,
     pub _tone_mapping_mode: ToneMappingMode,
     pub _color_grading_lut: ColorGradingLut,
     pub _exposure: f32,
@@ -177,6 +180,7 @@ impl Default for EngineConfig {
             _capture_height_map_size: 512,
             _enable_upscale: false,
             _render_quality_level: RenderQualityLevel::Medium,
+            _ocean_quality: OceanQuality::Medium,
             _tone_mapping_mode: ToneMappingMode::AgX,
             _color_grading_lut: ColorGradingLut::None,
             _exposure: 0.90,
@@ -291,6 +295,10 @@ pub fn get_capture_height_map_size() -> u32 {
 
 pub fn get_render_quality_level() -> RenderQualityLevel {
     get_engine_config()._render_quality_level
+}
+
+pub fn get_ocean_quality() -> OceanQuality {
+    get_engine_config()._ocean_quality
 }
 
 pub fn get_render_viewport_size(window_width: u32, window_height: u32) -> (u32, u32) {

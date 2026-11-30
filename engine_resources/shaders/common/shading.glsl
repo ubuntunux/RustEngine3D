@@ -591,63 +591,6 @@ float get_point_light_shadow_dpsm_fast(
     return (receiver_rev_z < (sample_depth - 0.006)) ? 0.0 : 1.0;
 }
 
-// Screen-Space Contact Shadow ray march toward a local point/spot light
-float compute_local_light_contact_shadow(
-    const in VIEW_CONSTANTS view_constants,
-    const in SCENE_CONSTANTS scene_constants,
-    const in ivec2 screen_pos,
-    const in vec3 world_position,
-    const in vec3 N,
-    const in vec3 light_dir,
-    const float light_dist,
-    const float linear_depth,
-    sampler2D texture_scene_depth
-)
-{
-    if (linear_depth > 40.0 || light_dist < 0.08)
-    {
-        return 1.0;
-    }
-    const int LOCAL_CONTACT_STEPS = 6;
-    const float max_ray_len = min(light_dist * 0.92, mix(0.65, 2.25, saturate(linear_depth / 22.0)));
-    const float thickness = 0.06 + linear_depth * 0.015;
-    const float jitter = fract(interleaved_gradient_noise(screen_pos + ivec2(37, 17)) + float(scene_constants.ELAPSED_FRAME & 3u) * 0.25);
-    const vec3 ray_origin_rel = (world_position - view_constants.CAMERA_POSITION) + N * (0.02 + linear_depth * 0.0025);
-
-    float occlusion = 0.0;
-    for (int step_i = 0; step_i < LOCAL_CONTACT_STEPS; ++step_i)
-    {
-        float t = (float(step_i) + 0.35 + 0.65 * jitter) / float(LOCAL_CONTACT_STEPS);
-        vec3 sample_rel = ray_origin_rel + light_dir * (t * max_ray_len);
-        vec4 proj = view_constants.VIEW_ORIGIN_PROJECTION_JITTER * vec4(sample_rel, 1.0);
-        if (proj.w <= 0.0)
-        {
-            break;
-        }
-        proj.xyz /= proj.w;
-        vec2 sample_uv = proj.xy * 0.5 + 0.5;
-        if (sample_uv.x <= 0.0 || sample_uv.x >= 1.0 || sample_uv.y <= 0.0 || sample_uv.y >= 1.0)
-        {
-            break;
-        }
-        float sample_depth = textureLod(texture_scene_depth, sample_uv, 0.0).x;
-        if (sample_depth <= 0.0)
-        {
-            continue;
-        }
-        float ray_linear = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, proj.z);
-        float scene_linear = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, sample_depth);
-        float depth_diff = ray_linear - scene_linear;
-        if (depth_diff > 0.012 && depth_diff < thickness)
-        {
-            float fade = (1.0 - t) * (1.0 - depth_diff / thickness);
-            occlusion = max(occlusion, saturate(fade * 1.65));
-        }
-    }
-    float dist_fade = 1.0 - smoothstep(26.0, 40.0, linear_depth);
-    return 1.0 - occlusion * dist_fade * 0.88;
-}
-
 // Evaluate box-volume Local Light Probes (smooth edge falloff + priority weighting)
 void evaluate_local_light_probes(
     const in LOCAL_LIGHTING_DATA local_lighting_data,
@@ -974,7 +917,6 @@ vec4 surface_shading(
     const in bool IS_COMBINED_SHADOW
 #ifdef ENABLE_DEFERRED_LIGHTING_AND_FOG
     , const in LOCAL_LIGHTING_DATA local_lighting_data
-    , const in sampler2D texture_scene_depth
     , const in sampler3D texture_volumetric_fog
     , const in sampler2D texture_point_light_shadow
 #endif
@@ -1255,12 +1197,10 @@ vec4 surface_shading(
     diffuse_light *= inv_sea_ratio;
     specular_light *= inv_sea_ratio;
 
-    // Point Lights (physical inverse-square attenuation + Contact Shadow or Dual-Paraboloid Shadow Map)
+    // Point Lights (physical inverse-square attenuation + Dual-Paraboloid Shadow Map)
     const int light_count = min(MAX_POINT_LIGHTS, scene_constants.RENDER_POINT_LIGHT_COUNT);
-    const bool enable_local_contact_shadow = (EFFECTIVE_RENDER_OPTION & RenderOption_RenderLocalContactShadow) != 0u;
     const bool enable_point_light_dpsm = (EFFECTIVE_RENDER_OPTION & RenderOption_RenderPointLightDPSM) != 0u;
     const int dpsm_shadow_count = enable_point_light_dpsm ? clamp(light_data.DPSM_PARAMS.z, 0, MAX_SHADOW_POINT_LIGHTS) : 0;
-    int point_contact_shadow_budget = 4;
     for(int i = 0; i < light_count; ++i)
     {
         const float point_light_radius = point_lights.point_light_data[i].RADIUS;
@@ -1292,21 +1232,6 @@ vec4 surface_shading(
                         texture_point_light_shadow
                     );
                 }
-                else if (enable_local_contact_shadow && point_contact_shadow_budget > 0 && point_light_attenuation > 0.015)
-                {
-                    local_shadow = compute_local_light_contact_shadow(
-                        view_constants,
-                        scene_constants,
-                        frag_pixel_pos,
-                        world_position,
-                        N,
-                        point_light_dir,
-                        point_light_dist,
-                        scene_linear_depth,
-                        texture_scene_depth
-                    );
-                    point_contact_shadow_budget -= 1;
-                }
 #endif
                 const vec3 point_light_color = point_lights.point_light_data[i].LIGHT_COLOR * point_light_attenuation * local_shadow;
 
@@ -1322,9 +1247,8 @@ vec4 surface_shading(
     }
 
 #ifdef ENABLE_DEFERRED_LIGHTING_AND_FOG
-    // Spot Lights (smooth inner/outer cone falloff + inverse-square attenuation + Screen-Space Contact Shadows)
+    // Spot Lights (smooth inner/outer cone falloff + inverse-square attenuation)
     const int spot_count = min(MAX_SPOT_LIGHTS, local_lighting_data.SPOT_LIGHT_COUNT);
-    int spot_contact_shadow_budget = 4;
     for (int i = 0; i < spot_count; ++i)
     {
         SPOT_LIGHT_DATA spot = local_lighting_data.spot_lights[i];
@@ -1347,24 +1271,7 @@ vec4 surface_shading(
                     window *= window;
                     float spot_attenuation = (window * cone_attenuation) / (1.0 + spot_dist * spot_dist * 0.25);
 
-                    float spot_shadow = 1.0;
-                    if (enable_local_contact_shadow && spot_contact_shadow_budget > 0 && spot_attenuation > 0.01)
-                    {
-                        spot_shadow = compute_local_light_contact_shadow(
-                            view_constants,
-                            scene_constants,
-                            frag_pixel_pos,
-                            world_position,
-                            N,
-                            spot_dir,
-                            spot_dist,
-                            scene_linear_depth,
-                            texture_scene_depth
-                        );
-                        spot_contact_shadow_budget -= 1;
-                    }
-
-                    vec3 spot_color = spot.LIGHT_COLOR * spot_attenuation * spot_shadow;
+                    vec3 spot_color = spot.LIGHT_COLOR * spot_attenuation;
                     vec3 spot_half = normalize(V + spot_dir);
                     float spot_NoL = saturate(raw_spot_NoL);
                     float spot_NoH = clamp(dot(N, spot_half), 0.001, 1.0);

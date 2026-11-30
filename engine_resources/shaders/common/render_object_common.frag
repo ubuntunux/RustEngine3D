@@ -103,10 +103,13 @@ void main() {
     outDepth = gl_FragCoord.z;
 #elif (RenderMode_Shadow == RenderMode)
     #if defined(SHADOW_MODE_DPSM)
+        uint dpsm_view = GET_PUSH_CONSTANT_BASE()._bone_count >> 16u;
+        uint light_idx = min(dpsm_view >> 1u, uint(MAX_SHADOW_POINT_LIGHTS - 1));
+        uint hemi = dpsm_view & 1u;
         vec3 world_pos = in_vertex_output._relative_position.xyz + view_constants.CAMERA_POSITION;
-        vec3 light_pos = light_data.DPSM_LIGHT_POS_RADIUS.xyz;
-        float light_radius = max(light_data.DPSM_LIGHT_POS_RADIUS.w, 0.001);
-        float hemi_sign = (light_data.DPSM_PARAMS.y == 0) ? 1.0 : -1.0;
+        vec3 light_pos = point_lights.point_light_data[light_idx].LIGHT_POSITION;
+        float light_radius = max(point_lights.point_light_data[light_idx].RADIUS, 0.001);
+        float hemi_sign = (hemi == 0u) ? 1.0 : -1.0;
         vec3 L = world_pos - light_pos;
         L.x *= hemi_sign;
         L.z *= hemi_sign;
