@@ -9,6 +9,7 @@ use crate::renderer::push_constants::{PushConstant, PushConstantName};
 use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_context::RendererContext;
 use crate::renderer::renderer_data::{OceanQuality, RendererData};
+use crate::renderer::shader_buffer_data::{MAX_OCEAN_RIPPLES, OceanRippleData};
 use crate::renderer::utility;
 use crate::scene::camera::CameraObjectData;
 use crate::utilities::system::newRcRefCell;
@@ -80,6 +81,18 @@ impl PushConstantName for PushConstant_FFT_Ocean {
 
 impl PushConstant for PushConstant_FFT_Ocean {}
 
+#[derive(Debug, Clone, Copy)]
+struct OceanRipple {
+    _world_x: f32,
+    _world_z: f32,
+    _age: f32,
+    _lifetime: f32,
+    _strength: f32,
+    _expand_speed: f32,
+    _initial_radius: f32,
+    _foam_strength: f32,
+}
+
 pub struct FFTOcean<'a> {
     _name: String,
     _height: f32,
@@ -111,6 +124,8 @@ pub struct FFTOcean<'a> {
     _fft_a_generate_mips_dispatch_group_x: u32,
     _fft_a_generate_mips_dispatch_group_y: u32,
     _render_fft_ocean_descriptor_sets: SwapchainArray<vk::DescriptorSet>,
+    _ripples: Vec<OceanRipple>,
+    _ocean_ripple_data: OceanRippleData,
 }
 
 impl<'a> Default for FFTOcean<'a> {
@@ -152,6 +167,8 @@ impl<'a> Default for FFTOcean<'a> {
             _fft_a_generate_mips_dispatch_group_x: 1,
             _fft_a_generate_mips_dispatch_group_y: 1,
             _render_fft_ocean_descriptor_sets: Vec::new(),
+            _ripples: Vec::with_capacity(MAX_OCEAN_RIPPLES),
+            _ocean_ripple_data: OceanRippleData::default(),
         }
     }
 }
@@ -227,6 +244,64 @@ impl<'a> FFTOcean<'a> {
         }
         let deep_max = self.get_max_wave_height();
         deep_max.min(water_depth * OCEAN_SHALLOW_WAVE_DEPTH_CAP_RATIO)
+    }
+
+    pub fn add_water_ripple(
+        &mut self,
+        world_x: f32,
+        world_z: f32,
+        strength: f32,
+        expand_speed: f32,
+        lifetime: f32,
+        initial_radius: f32,
+        foam_strength: f32,
+    ) {
+        if lifetime <= 0.0 || strength <= 0.0 {
+            return;
+        }
+        if self._ripples.len() >= MAX_OCEAN_RIPPLES {
+            // Evict the oldest active ripple so recent swimmer/splash ripples stay visible
+            if let Some((oldest_idx, _)) =
+                self._ripples.iter().enumerate().max_by(|(_, a), (_, b)| a._age.total_cmp(&b._age))
+            {
+                self._ripples.swap_remove(oldest_idx);
+            }
+        }
+        self._ripples.push(OceanRipple {
+            _world_x: world_x,
+            _world_z: world_z,
+            _age: 0.0,
+            _lifetime: lifetime,
+            _strength: strength,
+            _expand_speed: expand_speed.max(0.1),
+            _initial_radius: initial_radius.max(0.0),
+            _foam_strength: foam_strength.max(0.0),
+        });
+        self.sync_ocean_ripple_data();
+    }
+
+    pub fn clear_water_ripples(&mut self) {
+        self._ripples.clear();
+        self._ocean_ripple_data._ripple_count = 0;
+    }
+
+    pub fn get_ocean_ripple_data(&self) -> &OceanRippleData {
+        &self._ocean_ripple_data
+    }
+
+    fn sync_ocean_ripple_data(&mut self) {
+        let count = self._ripples.len().min(MAX_OCEAN_RIPPLES);
+        self._ocean_ripple_data._ripple_count = count as i32;
+        for (i, ripple) in self._ripples.iter().take(count).enumerate() {
+            self._ocean_ripple_data._ripples[i] =
+                Vector4::new(ripple._world_x, ripple._world_z, ripple._age, ripple._lifetime);
+            self._ocean_ripple_data._ripple_meta[i] = Vector4::new(
+                ripple._strength,
+                ripple._expand_speed,
+                ripple._initial_radius,
+                ripple._foam_strength,
+            );
+        }
     }
 
     pub fn is_ocean_visible(&self, camera: &CameraObjectData) -> bool {
@@ -750,10 +825,18 @@ impl<'a> FFTOcean<'a> {
     }
 
     pub fn update(&mut self, delta_time: f64) {
-        self._acc_time += delta_time as f32;
+        let dt = delta_time as f32;
+        self._acc_time += dt;
         let caustic_count = self._render_fft_ocean_descriptor_sets.len();
         if 0 < caustic_count {
             self._caustic_index = (self._acc_time * 20.0) as u32 % self._render_fft_ocean_descriptor_sets.len() as u32;
+        }
+        if !self._ripples.is_empty() {
+            for ripple in self._ripples.iter_mut() {
+                ripple._age += dt;
+            }
+            self._ripples.retain(|r| r._age < r._lifetime);
+            self.sync_ocean_ripple_data();
         }
     }
 
@@ -994,5 +1077,29 @@ mod tests {
         assert_eq!(ocean.get_max_wave_height_at_depth(-2.0), 0.0);
         assert!((ocean.get_max_wave_height_at_depth(1.0) - OCEAN_SHALLOW_WAVE_DEPTH_CAP_RATIO).abs() < 1e-5);
         assert!((ocean.get_max_wave_height_at_depth(10.0) - deep_max).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_ocean_ripple_lifecycle_and_capacity() {
+        let mut ocean = FFTOcean::default();
+        assert_eq!(ocean.get_ocean_ripple_data()._ripple_count, 0);
+
+        ocean.add_water_ripple(10.0, 20.0, 1.0, 1.8, 1.0, 0.3, 0.8);
+        assert_eq!(ocean.get_ocean_ripple_data()._ripple_count, 1);
+
+        ocean.update(0.4);
+        assert_eq!(ocean.get_ocean_ripple_data()._ripple_count, 1);
+        assert!((ocean.get_ocean_ripple_data()._ripples[0].z - 0.4).abs() < 1e-4);
+
+        // Expires after lifetime
+        ocean.update(0.7);
+        assert_eq!(ocean.get_ocean_ripple_data()._ripple_count, 0);
+
+        // Evicts oldest when exceeding MAX_OCEAN_RIPPLES
+        for i in 0..(MAX_OCEAN_RIPPLES + 5) {
+            ocean.add_water_ripple(i as f32, 0.0, 1.0, 1.8, 2.0, 0.3, 0.5);
+            ocean.update(0.01);
+        }
+        assert_eq!(ocean.get_ocean_ripple_data()._ripple_count as usize, MAX_OCEAN_RIPPLES);
     }
 }

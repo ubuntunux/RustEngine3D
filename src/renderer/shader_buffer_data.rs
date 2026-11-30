@@ -19,6 +19,7 @@ pub enum ShaderBufferDataType {
     LocalLightingData,
     ShadowAOConstants,
     AtmosphereConstants,
+    OceanRippleData,
     LightProbeViewConstants0,
     LightProbeViewConstants1,
     LightProbeViewConstants2,
@@ -174,6 +175,35 @@ pub struct AtmosphereConstants {
 
     pub _fog_tint: Vector3<f32>,
     pub _fog_start_distance: f32,
+}
+
+pub const MAX_OCEAN_RIPPLES: usize = 32;
+
+// fft_ocean/render_fft_ocean_common.glsl - struct OCEAN_RIPPLE_DATA
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct OceanRippleData {
+    pub _ripple_count: i32,
+    pub _reserved0: i32,
+    pub _reserved1: i32,
+    pub _reserved2: i32,
+    // xy = world XZ center, z = age (seconds), w = lifetime (seconds)
+    pub _ripples: [Vector4<f32>; MAX_OCEAN_RIPPLES],
+    // x = strength, y = expand_speed (m/s), z = initial_radius (m), w = foam_strength
+    pub _ripple_meta: [Vector4<f32>; MAX_OCEAN_RIPPLES],
+}
+
+impl Default for OceanRippleData {
+    fn default() -> Self {
+        Self {
+            _ripple_count: 0,
+            _reserved0: 0,
+            _reserved1: 0,
+            _reserved2: 0,
+            _ripples: [Vector4::zeros(); MAX_OCEAN_RIPPLES],
+            _ripple_meta: [Vector4::zeros(); MAX_OCEAN_RIPPLES],
+        }
+    }
 }
 
 #[derive(Clone)]

@@ -778,6 +778,12 @@ impl<'a> RendererData<'a> {
             &ShaderBufferDataType::AtmosphereConstants,
             &self._atmosphere._atmosphere_constants,
         );
+        self.upload_shader_buffer_data(
+            command_buffer,
+            swapchain_index,
+            &ShaderBufferDataType::OceanRippleData,
+            self._fft_ocean.get_ocean_ripple_data(),
+        );
 
         let transform_matrix_count = scene_manager.get_render_element_transform_count();
         if 0 < transform_matrix_count {

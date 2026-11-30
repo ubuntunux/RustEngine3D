@@ -75,6 +75,57 @@ void main()
         slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.w, 2.0)).zw * slope_atten.w;
     }
 
+    // Dynamic circular water ripples & wake rings around swimming/wading characters
+    float ripple_foam_mask = 0.0;
+    if (!isUnderWater && ocean_ripple_data.RIPPLE_COUNT > 0 && dist < 80.0)
+    {
+        int ripple_count = min(ocean_ripple_data.RIPPLE_COUNT, MAX_OCEAN_RIPPLES);
+        for (int i = 0; i < ripple_count; ++i)
+        {
+            vec4 r_pos_age = ocean_ripple_data.RIPPLES[i];
+            vec4 r_meta = ocean_ripple_data.RIPPLE_META[i];
+            float age = r_pos_age.z;
+            float lifetime = max(r_pos_age.w, 0.01);
+            float life = saturate(age / lifetime);
+            if (life >= 1.0)
+            {
+                continue;
+            }
+
+            float expand_speed = r_meta.y;
+            float initial_radius = r_meta.z;
+            float wave_radius = initial_radius + age * expand_speed;
+            float sigma = mix(0.28, 0.65, life);
+            float max_reach = wave_radius + sigma * 3.0;
+
+            vec2 delta = uv - r_pos_age.xy;
+            float dist_sq = dot(delta, delta);
+            if (dist_sq > max_reach * max_reach || dist_sq < 1e-6)
+            {
+                continue;
+            }
+
+            float d = sqrt(dist_sq);
+            float dr = d - wave_radius;
+            float env = exp(-(dr * dr) / (2.0 * sigma * sigma));
+            float birth_fade = smoothstep(0.0, 0.10, age);
+            float death_fade = pow(1.0 - life, 1.35);
+            float spread_atten = 1.0 / (1.0 + d * 0.32);
+            float amp = env * birth_fade * death_fade * spread_atten * r_meta.x;
+
+            // Expanding multi-crest circular wave packet (analytic radial slope -> specular, reflection, refraction)
+            float phase = dr * 8.8;
+            float dh_dr = -sin(phase) * amp * 0.38;
+            vec2 radial_dir = delta / d;
+            slopes += radial_dir * dh_dr;
+
+            // Stylized translucent foam ring along the leading expanding wave crests
+            float ring_crest = pow(saturate(cos(phase) * 0.5 + 0.5), 2.8);
+            float foam_life = pow(1.0 - life, 1.75);
+            ripple_foam_mask = max(ripple_foam_mask, ring_crest * env * birth_fade * foam_life * r_meta.w);
+        }
+    }
+
     const vec3 V_raw = -eye_vector;
     // Mirror V vertically when viewing the underside of the ocean so lighting, Fresnel, and sky reflections match above-water
     const vec3 V = isUnderWater ? vec3(V_raw.x, abs(V_raw.y), V_raw.z) : V_raw;
@@ -286,11 +337,11 @@ void main()
             * smoothstep(0.8, 3.0, vertical_depth)
         );
 
-        if (max(shore_opacity, white_cap) > 0.001)
+        if (max(max(shore_opacity, white_cap), ripple_foam_mask) > 0.001)
         {
             // Broad low-frequency normal-map UV distortion for organic liquid foam wobble
-            vec2 distort_uv1 = uv * 0.14 + vec2(pushConstant._t * 0.045, -pushConstant._t * 0.032);
-            vec2 distort_uv2 = uv * 0.08 + vec2(-pushConstant._t * 0.028, pushConstant._t * 0.038);
+            vec2 distort_uv1 = uv * 0.14 + vec2(pushConstant._t * 0.045, -pushConstant._t * 0.032) * 5.0;
+            vec2 distort_uv2 = uv * 0.08 + vec2(-pushConstant._t * 0.028, pushConstant._t * 0.038) * 5.0;
             vec2 normal_distort1 = texture(texture_foam_normal, distort_uv1).xy * 2.0 - 1.0;
             vec2 normal_distort2 = texture(texture_foam_normal, distort_uv2).xy * 2.0 - 1.0;
             vec2 foam_normal_distort = (normal_distort1 * 0.65 + normal_distort2 * 0.35) * 0.075;
@@ -314,7 +365,12 @@ void main()
             float crest_stylized = smoothstep(crest_cutoff - 0.06, crest_cutoff + 0.06, foam_pattern);
             float crest_alpha = crest_stylized * smoothstep(0.0, 0.45, white_cap) * 0.65;
 
-            foam_amount = saturate(max(shore_alpha, crest_alpha));
+            // Expanding swimming/wading ripple rings: delicate stylized lacy ring crests
+            float ripple_cutoff = mix(0.58, 0.24, saturate(ripple_foam_mask));
+            float ripple_lacy = smoothstep(ripple_cutoff - 0.12, ripple_cutoff + 0.12, foam_pattern * 0.65 + 0.35);
+            float ripple_alpha = ripple_lacy * saturate(ripple_foam_mask) * 0.34;
+
+            foam_amount = saturate(max(max(shore_alpha, crest_alpha), ripple_alpha));
         }
     }
 

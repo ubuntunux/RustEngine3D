@@ -3,8 +3,8 @@ use crate::effect::effect_manager::{
     GpuParticleCountBufferData, GpuParticleDynamicConstants, GpuParticleStaticConstants, GpuParticleUpdateBufferData,
 };
 use crate::renderer::shader_buffer_data::{
-    AtmosphereConstants, RegisterShaderBufferCreateInfo, SceneConstants, ShaderBufferDataMap, ShaderBufferDataType,
-    ShadowAOConstants, TransformMatrices, TransformOffsets, ViewConstants,
+    AtmosphereConstants, OceanRippleData, RegisterShaderBufferCreateInfo, SceneConstants, ShaderBufferDataMap,
+    ShaderBufferDataType, ShadowAOConstants, TransformMatrices, TransformOffsets, ViewConstants,
 };
 use crate::scene::camera::CameraObjectData;
 use crate::scene::capture_height_map::CaptureHeightMap;
@@ -208,6 +208,14 @@ impl ShaderBufferDataType {
             &mut RegisterShaderBufferCreateInfo {
                 _shader_buffer_data_type: ShaderBufferDataType::AtmosphereConstants,
                 _shader_buffer_data_stride: std::mem::size_of::<AtmosphereConstants>(),
+                ..uniform_buffer_create_info
+            },
+        );
+        ShaderBufferDataType::register_shader_buffer_data(
+            debug_utils_device,
+            &mut RegisterShaderBufferCreateInfo {
+                _shader_buffer_data_type: ShaderBufferDataType::OceanRippleData,
+                _shader_buffer_data_stride: std::mem::size_of::<OceanRippleData>(),
                 ..uniform_buffer_create_info
             },
         );

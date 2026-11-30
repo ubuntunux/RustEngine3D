@@ -35,6 +35,21 @@ layout(binding = 15) uniform sampler3D scattering_texture;
 layout(binding = 16) uniform sampler3D single_mie_scattering_texture;
 layout(binding = 17) uniform sampler2D texture_foam_normal;
 
+const int MAX_OCEAN_RIPPLES = 32;
+struct OCEAN_RIPPLE_DATA
+{
+    int RIPPLE_COUNT;
+    int RESERVED0;
+    int RESERVED1;
+    int RESERVED2;
+    vec4 RIPPLES[MAX_OCEAN_RIPPLES];
+    vec4 RIPPLE_META[MAX_OCEAN_RIPPLES];
+};
+layout(binding = 18) uniform OceanRippleData
+{
+    OCEAN_RIPPLE_DATA ocean_ripple_data;
+};
+
 struct VERTEX_OUTPUT
 {
     vec4 uvs;
