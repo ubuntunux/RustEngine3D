@@ -912,6 +912,9 @@ impl<'a> RendererData<'a> {
         ptr_as_mut(self._renderer_context)
     }
 
+    pub fn get_fft_ocean(&self) -> &FFTOcean<'a> {
+        &self._fft_ocean
+    }
     pub fn get_fft_ocean_mut(&self) -> &mut FFTOcean<'a> {
         ptr_as_mut(&self._fft_ocean)
     }

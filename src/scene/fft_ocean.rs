@@ -49,6 +49,8 @@ const GRID_CELL_SIZE_MEDIUM: [f32; 2] = [
 ];
 const GRID_CELL_SIZE_HIGH: [f32; 2] = [1.0 / GRID_VERTEX_COUNT_HIGH as f32, 1.0 / GRID_VERTEX_COUNT_HIGH as f32];
 const DEFAULT_FFT_SEED: i32 = 1234;
+pub const OCEAN_WAVE_CREST_AMPLITUDE_RATIO: f32 = 0.5;
+pub const OCEAN_SHALLOW_WAVE_DEPTH_CAP_RATIO: f32 = 0.28;
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -206,6 +208,25 @@ impl<'a> FFTOcean<'a> {
 
     pub fn get_ocean_quality(&self) -> OceanQuality {
         self._ocean_quality
+    }
+
+    pub fn get_simulation_amplitude(&self) -> f32 {
+        self._simulation_amplitude
+    }
+
+    /// Conservative upper bound of vertical wave crest displacement in deep water.
+    pub fn get_max_wave_height(&self) -> f32 {
+        self._simulation_amplitude.max(0.0) * OCEAN_WAVE_CREST_AMPLITUDE_RATIO
+    }
+
+    /// Conservative upper bound of vertical wave crest displacement at `water_depth`,
+    /// matching the shallow-water breaking height cap in `render_fft_ocean.vert`.
+    pub fn get_max_wave_height_at_depth(&self, water_depth: f32) -> f32 {
+        if water_depth <= 0.0 || !water_depth.is_finite() {
+            return 0.0;
+        }
+        let deep_max = self.get_max_wave_height();
+        deep_max.min(water_depth * OCEAN_SHALLOW_WAVE_DEPTH_CAP_RATIO)
     }
 
     pub fn is_ocean_visible(&self, camera: &CameraObjectData) -> bool {
@@ -962,5 +983,16 @@ mod tests {
         cam._transform_object.set_rotation(&Vector3::new(-1.48, 0.0, 0.0));
         cam.update_camera_object_data();
         assert!(!ocean.is_ocean_visible(&cam));
+    }
+
+    #[test]
+    fn test_ocean_max_wave_height_at_depth() {
+        let ocean = FFTOcean::default();
+        let deep_max = ocean.get_max_wave_height();
+        assert!((deep_max - 1.0).abs() < 1e-5);
+        assert_eq!(ocean.get_max_wave_height_at_depth(0.0), 0.0);
+        assert_eq!(ocean.get_max_wave_height_at_depth(-2.0), 0.0);
+        assert!((ocean.get_max_wave_height_at_depth(1.0) - OCEAN_SHALLOW_WAVE_DEPTH_CAP_RATIO).abs() < 1e-5);
+        assert!((ocean.get_max_wave_height_at_depth(10.0) - deep_max).abs() < 1e-5);
     }
 }

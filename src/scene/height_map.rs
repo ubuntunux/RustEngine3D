@@ -17,6 +17,10 @@ pub struct HeightMapData {
 }
 
 impl HeightMapData {
+    pub fn is_initialized(&self) -> bool {
+        self._initialized
+    }
+
     pub fn initialize_height_map_data(
         &mut self,
         bounding_box: &BoundingBox,
