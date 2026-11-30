@@ -18,6 +18,8 @@
     "common/ibl_brdf_lut": { "format": "RGBA8", "mipmap": false, "srgb": false },
     "common/mouse_cursor": { "format": "RGBA8", "mipmap": false, "srgb": false },
     "common/noise": { "format": "RGBA8", "mipmap": false, "srgb": false },
+    "common/water_foam": { "format": "BC4", "mipmap": true, "srgb": false },
+    "common/water_foam_normal": { "format": "BC5", "mipmap": true, "srgb": false },
     "mutant/mutant_normal": { "format": "BC5", "mipmap": true, "srgb": false },
     "sky/milky_way": { "format": "BC7", "mipmap": true, "srgb": false }
   }

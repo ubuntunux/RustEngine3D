@@ -33,6 +33,7 @@ layout(binding = 13) uniform sampler2D transmittance_texture;
 layout(binding = 14) uniform sampler2D irradiance_texture;
 layout(binding = 15) uniform sampler3D scattering_texture;
 layout(binding = 16) uniform sampler3D single_mie_scattering_texture;
+layout(binding = 17) uniform sampler2D texture_foam_normal;
 
 struct VERTEX_OUTPUT
 {

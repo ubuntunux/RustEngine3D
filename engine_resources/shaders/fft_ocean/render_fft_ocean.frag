@@ -180,22 +180,25 @@ void main()
     vec3 effective_sky_irradiance = sky_irradiance * min(sky_weather_scale, cloud_sky_dim);
     vec3 direct_sun_color = light_data.LIGHT_COLOR.xyz * sun_irradiance * sun_horizon_fade * shadow_factor;
 
-    // Depth-based water volume scattering color (converges smoothly to deep ocean by ~5m)
-    const vec3 shallow_scatter_color = vec3(0.008, 0.052, 0.062);
-    const vec3 mid_scatter_color     = vec3(0.004, 0.028, 0.048);
-    const vec3 deep_scatter_color    = vec3(0.002, 0.014, 0.036);
+    // Pacific Ocean depth-based volume scattering color (clear coastal blue -> cobalt -> deep luminous Pacific navy)
+    const vec3 shallow_scatter_color = vec3(0.0040, 0.0260, 0.0620);
+    const vec3 mid_scatter_color     = vec3(0.0022, 0.0165, 0.0480);
+    const vec3 deep_scatter_color    = vec3(0.0014, 0.0110, 0.0360);
+    const vec3 abyss_scatter_color   = vec3(0.0010, 0.0080, 0.0280);
 
     float color_depth = isUnderWater ? dist : vertical_depth;
     float shallow_to_mid = saturate(1.0 - exp(-color_depth * 0.65));
-    float mid_to_deep = saturate(1.0 - exp(-max(0.0, color_depth - 1.5) * 0.35));
+    float mid_to_deep = saturate(1.0 - exp(-max(0.0, color_depth - 1.2) * 0.42));
+    float deep_to_abyss = saturate(1.0 - exp(-max(0.0, color_depth - 4.0) * 0.25));
     vec3 water_volume_color = mix(shallow_scatter_color, mid_scatter_color, shallow_to_mid);
     water_volume_color = mix(water_volume_color, deep_scatter_color, mid_to_deep);
-    water_volume_color = mix(water_volume_color, deep_scatter_color, saturate(1.0 - exp(-dist * 0.012)) * 0.55);
+    water_volume_color = mix(water_volume_color, abyss_scatter_color, deep_to_abyss);
+    water_volume_color = mix(water_volume_color, abyss_scatter_color, saturate(1.0 - exp(-dist * 0.010)) * 0.40);
 
-    // Physical Beer-Lambert spectral absorption (clear in 0..1.5m shallows, deep ocean blue-teal offshore)
-    const vec3 absorption_coeff = vec3(0.32, 0.11, 0.065);
-    float absorption_dist = isUnderWater ? dist : optical_depth;
-    float cutoff_fade = isUnderWater ? 1.0 : smoothstep(REFRACT_CUTOFF_DIST, REFRACT_CUTOFF_DIST - 8.0, absorption_dist);
+    // Physical two-way Beer-Lambert spectral absorption (open-ocean Pacific profile: strong red/green absorption, clear blue transmission)
+    const vec3 absorption_coeff = vec3(0.50, 0.26, 0.11);
+    float absorption_dist = isUnderWater ? dist : (optical_depth + vertical_depth * 0.45);
+    float cutoff_fade = isUnderWater ? 1.0 : smoothstep(REFRACT_CUTOFF_DIST, REFRACT_CUTOFF_DIST - 8.0, optical_depth);
     vec3 transmittance = needs_refraction
         ? exp(-absorption_coeff * absorption_dist) * cutoff_fade
         : vec3(0.0);
@@ -218,56 +221,100 @@ void main()
         const bool enable_caustics = ((scene_constants.RENDER_OPTION & RenderOption_RenderOceanCaustics) != 0u);
         if (enable_caustics && !isUnderWater && has_scene_depth)
         {
-            float caustic_depth_fade = smoothstep(0.15, 0.75, vertical_depth) * exp(-max(0.0, vertical_depth - 0.5) * 0.45);
+            float caustic_depth_fade = smoothstep(0.02, 0.24, vertical_depth)
+                * exp(-max(0.0, vertical_depth - 0.6) * 0.36);
             if (caustic_depth_fade > 0.001 && shadow_factor > 0.001)
             {
-                vec3 caustic_uv = vec3((ground_pos - L * vertical_depth).xz * 0.30 + N.xz * 0.20, scene_constants.TIME * 0.55);
-                vec3 caustic_pattern;
+                // Project seabed point along sun ray onto water surface for realistic angled caustic ribbons
+                vec2 caustic_proj = ground_pos.xz - L.xz * (vertical_depth / max(L.y, 0.25));
+                vec3 caustic_uv_a = vec3(caustic_proj * 0.26 + N.xz * 0.16, scene_constants.TIME * 0.35);
+                vec3 caustic_rgb;
                 if (ocean_quality >= OCEAN_QUALITY_HIGH)
                 {
-                    const float chroma_sep = 0.0015;
-                    caustic_pattern.r = texture(texture_caustic, caustic_uv + vec3(0.0, chroma_sep, 0.0)).r;
-                    caustic_pattern.g = texture(texture_caustic, caustic_uv + vec3(chroma_sep, 0.0, 0.0)).g;
-                    caustic_pattern.b = texture(texture_caustic, caustic_uv - vec3(chroma_sep, chroma_sep, 0.0)).b;
+                    const float chroma_sep = 0.003;
+                    vec3 caustic_a;
+                    caustic_a.r = texture(texture_caustic, caustic_uv_a + vec3(0.0, chroma_sep, 0.0)).r;
+                    caustic_a.g = texture(texture_caustic, caustic_uv_a + vec3(chroma_sep, 0.0, 0.0)).g;
+                    caustic_a.b = texture(texture_caustic, caustic_uv_a - vec3(chroma_sep, chroma_sep, 0.0)).b;
+
+                    vec3 caustic_uv_b = vec3(
+                        caustic_proj * 0.43 - N.xz * 0.12 + vec2(0.37, 0.71),
+                        scene_constants.TIME * 0.27 + 0.5
+                    );
+                    float caustic_b = texture(texture_caustic, caustic_uv_b).r;
+                    caustic_rgb = caustic_a + vec3(caustic_b) * 0.40;
                 }
                 else
                 {
-                    caustic_pattern = vec3(texture(texture_caustic, caustic_uv).r);
+                    caustic_rgb = vec3(texture(texture_caustic, caustic_uv_a).r);
                 }
-                vec3 caustic_boost = caustic_pattern * (caustic_depth_fade * shadow_factor * screen_fade * 0.75);
-                under_water_color *= (vec3(1.0) + caustic_boost);
+
+                float caustic_weight = caustic_depth_fade * shadow_factor * screen_fade;
+                // Combine seabed albedo modulation with capped direct-sun caustic highlight
+                vec3 sun_caustic_light = min(light_data.LIGHT_COLOR.xyz * sun_irradiance * (1.0 / PI), vec3(1.5));
+                under_water_color += (under_water_color * 1.45 + sun_caustic_light * 0.17) * caustic_rgb * caustic_weight;
             }
         }
     }
 
-    // Subtle shoreline contact foam (0.02..0.28m) + deep-water breaking crest whitecaps
+    // Stylized ocean foam: oscillating swash/backwash shoreline apron + tall sharp wave crests only
     float foam_amount = 0.0;
-    const vec3 foam_albedo = vec3(0.62, 0.68, 0.72);
+    const vec3 foam_albedo = vec3(0.80, 0.85, 0.90);
     if (!isUnderWater)
     {
-        float shore_pulse = sin(pushConstant._t * 1.3 + vertex_noise * 8.0) * 0.035;
-        float shore_foam_mask = (1.0 - smoothstep(0.03, 0.28, vertical_depth + shore_pulse))
-            * smoothstep(0.01, 0.05, vertical_depth);
+        // Back-and-forth coastal swash oscillation (washes in and pulls back out repeatedly, no unidirectional panning)
+        float swash_phase = pushConstant._t * 0.95 + vertex_noise * 5.0 + sin(uv.x * 0.08 + uv.y * 0.07) * 1.2;
+        float swash = sin(swash_phase);
+        float swash_sub = sin(swash_phase * 0.61 + 1.8);
+        float swash_reach = swash * 0.5 + 0.5;
 
-        float wave_height_norm = saturate((vs_output.wave_offset.y - 0.18) * 1.8);
-        float wave_steepness = saturate((1.0 - N.y) * 3.5);
+        // Wider shoreline foam apron: short soft gradation at ground contact, long smooth fade out to sea
+        float base_shore_width = mix(0.32, 0.48, vertex_noise);
+        float shore_width = base_shore_width * mix(0.75, 1.35, swash_reach);
+        float shore_t = saturate((vertical_depth - 0.01) / max(shore_width - 0.01, 0.05));
+        float land_fade = smoothstep(0.005, 0.085, vertical_depth);
+        float sea_fade = pow(1.0 - smoothstep(0.0, 1.0, shore_t), 1.65);
+        float shore_opacity = land_fade * sea_fade * mix(0.78, 1.0, swash_reach);
+
+        // Offshore whitecaps strictly on wave crests that are BOTH high and sharp/choppy
+        float crest_height = smoothstep(0.14, 0.36, vs_output.wave_offset.y);
+        float crest_sharpness = smoothstep(0.10, 0.42, length(slopes) + length(vs_output.wave_offset.xz) * 0.55);
         float white_cap = saturate(
-            pow(wave_height_norm * 0.7 + wave_steepness * 0.5, 4.0)
+            crest_height
+            * crest_sharpness
             * pushConstant._simulation_wind
-            * smoothstep(2.5, 7.0, vertical_depth)
+            * smoothstep(0.8, 3.0, vertical_depth)
         );
 
-        float foam_mask = saturate(shore_foam_mask * 0.45 + white_cap * 0.75);
-        if (foam_mask > 0.001)
+        if (max(shore_opacity, white_cap) > 0.001)
         {
-            vec2 foam_uv1 = uv * 0.28 + vec2(pushConstant._t * 0.02, -pushConstant._t * 0.015) + vertex_noise * 0.18;
-            vec2 foam_uv2 = uv * -0.11 + vec2(-pushConstant._t * 0.012, pushConstant._t * 0.018) + vertex_noise * 0.25;
-            float foam_tex = 0.5 * (
-                pow(texture(texture_foam, foam_uv1).x, 2.2)
-                + pow(texture(texture_foam, foam_uv2).x, 2.2)
-            );
-            float foam_threshold = mix(0.65, 0.20, foam_mask);
-            foam_amount = saturate((foam_tex - foam_threshold) / max(1.0 - foam_threshold, 0.08)) * foam_mask;
+            // Broad low-frequency normal-map UV distortion for organic liquid foam wobble
+            vec2 distort_uv1 = uv * 0.14 + vec2(pushConstant._t * 0.045, -pushConstant._t * 0.032);
+            vec2 distort_uv2 = uv * 0.08 + vec2(-pushConstant._t * 0.028, pushConstant._t * 0.038);
+            vec2 normal_distort1 = texture(texture_foam_normal, distort_uv1).xy * 2.0 - 1.0;
+            vec2 normal_distort2 = texture(texture_foam_normal, distort_uv2).xy * 2.0 - 1.0;
+            vec2 foam_normal_distort = (normal_distort1 * 0.65 + normal_distort2 * 0.35) * 0.075;
+
+            vec2 swash_uv1 = vec2(swash * 0.14 + swash_sub * 0.05, -swash * 0.11 + swash_sub * 0.06);
+            vec2 swash_uv2 = vec2(-swash * 0.09 + swash_sub * 0.08, swash * 0.10 + swash_sub * 0.05);
+            vec2 foam_uv1 = uv * 0.28 + swash_uv1 + foam_normal_distort + N.xz * 0.06;
+            vec2 foam_uv2 = uv * 0.14 + swash_uv2 + foam_normal_distort * 0.65 + vertex_noise * 0.25;
+            float foam_cells = texture(texture_foam, foam_uv1).r;
+            float foam_macro = texture(texture_foam, foam_uv2).r;
+            float foam_pattern = foam_cells * 0.78 + foam_macro * 0.22;
+
+            // Shoreline foam: crisp stylized cells near beach, progressively softer & more translucent out to sea
+            float shore_cutoff = mix(0.34, 0.68, smoothstep(0.0, 1.0, shore_t));
+            float shore_soft = mix(0.055, 0.14, shore_t);
+            float shore_stylized = smoothstep(shore_cutoff - shore_soft, shore_cutoff + shore_soft, foam_pattern);
+            float shore_alpha = shore_stylized * shore_opacity * 0.56;
+
+            // Offshore breaking wave-crest whitecaps
+            float crest_cutoff = mix(0.76, 0.34, white_cap);
+            float crest_stylized = smoothstep(crest_cutoff - 0.06, crest_cutoff + 0.06, foam_pattern);
+            float crest_alpha = crest_stylized * smoothstep(0.0, 0.45, white_cap) * 0.65;
+
+            foam_amount = saturate(max(shore_alpha, crest_alpha));
         }
     }
 
@@ -382,33 +429,35 @@ void main()
         specular_light += cooktorrance_specular(F, clampled_NoL, NoV, NoH, surface_roughness) * clampled_NoL * direct_sun_color;
     }
 
-    // Wave-crest Subsurface Scattering
-    float sss_back = pow(saturate(dot(V, -L + N * 0.45)), 4.0);
-    float sss_crest = saturate(vs_output.wave_offset.y * 1.2 + 0.25) * smoothstep(0.8, 4.5, vertical_depth);
-    float sss_view = pow(1.0 - NoV, 2.0);
-    float sss_factor = (sss_back * 0.8 + 0.25 * sss_view) * sss_crest;
-    const vec3 sss_tint = vec3(0.015, 0.18, 0.17);
-    vec3 sss_radiance = direct_sun_color * sss_tint * sss_factor * 0.65;
+    // Wave-crest & volume Subsurface Scattering (sunlight transmitting through rolling Pacific swells)
+    float sss_back = pow(saturate(dot(V, -L + N * 0.50)), 3.0);
+    float sss_side = pow(1.0 - NoV, 1.8) * (0.45 + 0.55 * saturate(NoL * 0.5 + 0.5));
+    float sss_crest = saturate(vs_output.wave_offset.y * 1.8 + 0.32) * smoothstep(0.6, 3.5, vertical_depth);
+    float sss_factor = (sss_back * 1.35 + sss_side * 0.55) * sss_crest;
+    const vec3 sss_tint = vec3(0.012, 0.115, 0.20);
+    vec3 sss_radiance = direct_sun_color * sss_tint * sss_factor * 0.55;
 
-    // Combine refracted seabed + in-scattered water volume + surface reflection + foam
-    vec3 water_body = diffuse_light * water_volume_color + sss_radiance;
+    // Translucent internal wrap-scattering keeps shaded wave slopes & distant swells luminous deep blue instead of crushed black
+    vec3 internal_scatter = (direct_sun_color * (0.28 + 0.22 * saturate(NoL * 0.5 + 0.5)) + effective_sky_irradiance * 0.35)
+        * water_volume_color;
+
+    // Combine refracted seabed + in-scattered water volume + surface reflection
+    vec3 water_body = diffuse_light * water_volume_color + internal_scatter + sss_radiance;
     vec3 refracted_and_volume = under_water_color * transmittance + water_body * (vec3(1.0) - transmittance);
     float shallow_reflect_fade = isUnderWater ? 1.0 : smoothstep(0.0, 0.22, ray_depth_unrefracted);
     vec3 water_surface = refracted_and_volume * (1.0 - fresnel * shallow_reflect_fade) + specular_light * shallow_reflect_fade;
 
-    vec3 foam_lit = foam_albedo * diffuse_light;
-    vec3 final_ocean = mix(water_surface, foam_lit, foam_amount);
-
-    // Smoothly dissolve the exact 0..18cm water-ground contact edge into the unrefracted seabed
-    float edge_blend = (isUnderWater ? 1.0 : smoothstep(0.0, 0.18, ray_depth_unrefracted)) * screen_fade;
-    if (edge_blend < 0.999)
+    // Smoothly dissolve the exact 0..14cm water-ground contact edge, while preserving crisp shoreline contact foam on top
+    float water_edge_blend = (isUnderWater ? 1.0 : smoothstep(0.0, 0.14, ray_depth_unrefracted)) * screen_fade;
+    vec3 blended_water = water_surface;
+    if (water_edge_blend < 0.999)
     {
         vec3 unrefracted_scene = textureLod(texture_scene, clamped_screen_uv, 0.0).xyz;
-        fs_output.xyz = mix(unrefracted_scene, final_ocean, edge_blend);
+        blended_water = mix(unrefracted_scene, water_surface, water_edge_blend);
     }
-    else
-    {
-        fs_output.xyz = final_ocean;
-    }
+
+    vec3 foam_lit = foam_albedo * diffuse_light;
+    float foam_edge_blend = (isUnderWater ? 0.0 : smoothstep(0.005, 0.070, ray_depth_unrefracted)) * screen_fade;
+    fs_output.xyz = mix(blended_water, foam_lit, foam_amount * foam_edge_blend);
     fs_output.w = 1.0;
 }

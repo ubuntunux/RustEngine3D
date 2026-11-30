@@ -734,6 +734,7 @@ mod tests {
             (TextureRuleFormat::BC1, false, true, vk::Format::BC1_RGB_UNORM_BLOCK, 4),
             (TextureRuleFormat::BC1, true, false, vk::Format::BC1_RGB_SRGB_BLOCK, 1),
             (TextureRuleFormat::BC3, false, true, vk::Format::BC3_UNORM_BLOCK, 4),
+            (TextureRuleFormat::BC4, false, true, vk::Format::BC4_UNORM_BLOCK, 4),
             (TextureRuleFormat::BC5, false, true, vk::Format::BC5_UNORM_BLOCK, 4),
             (TextureRuleFormat::BC7, true, true, vk::Format::BC7_SRGB_BLOCK, 4),
             (TextureRuleFormat::RGBA8, false, false, vk::Format::R8G8B8A8_UNORM, 1),
