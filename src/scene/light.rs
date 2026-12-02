@@ -82,6 +82,7 @@ pub struct PointLightCreateInfo {
     pub _light_position: Vector3<f32>,
     pub _radius: f32,
     pub _light_color: Vector3<f32>,
+    pub _cast_shadow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +91,7 @@ pub struct PointLight {
     pub _light_name: String,
     pub _light_data: PointLightData,
     pub _bounding_box: BoundingBox,
+    pub _cast_shadow: bool,
 }
 
 // scene_constants.glsl - struct SPOT_LIGHT_DATA

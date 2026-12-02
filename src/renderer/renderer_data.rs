@@ -743,8 +743,8 @@ impl<'a> RendererData<'a> {
         );
         let mut light_data = main_light.get_light_data().clone();
         light_data._dpsm_params[2] = if self.has_render_option(RenderOption::RenderPointLightDPSM) {
-            (scene_manager.get_render_point_light_count().max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS)
-                as i32
+            (scene_manager.get_render_shadow_point_light_count().max(0) as usize)
+                .min(constants::MAX_SHADOW_POINT_LIGHTS) as i32
         } else {
             0
         };
@@ -2971,10 +2971,10 @@ impl<'a> RendererData<'a> {
             );
         }
 
-        // render Dual-Paraboloid Point Light Shadow Atlas (up to 4 closest point lights x 2 hemispheres)
+        // render Dual-Paraboloid Point Light Shadow Atlas (up to 4 closest shadow-casting point lights x 2 hemispheres)
         if self.has_render_option(RenderOption::RenderPointLightDPSM) {
-            let dpsm_light_count =
-                (scene_manager.get_render_point_light_count().max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS);
+            let dpsm_light_count = (scene_manager.get_render_shadow_point_light_count().max(0) as usize)
+                .min(constants::MAX_SHADOW_POINT_LIGHTS);
             if dpsm_light_count > 0 {
                 let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "ShadowDPSM");
                 let _label_dpsm = ScopedDebugLabel::create_scoped_cmd_label(

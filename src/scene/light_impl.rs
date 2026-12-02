@@ -313,6 +313,7 @@ impl Default for PointLightCreateInfo {
             _light_position: Vector3::zeros(),
             _radius: 1.0,
             _light_color: Vector3::new(1.0, 1.0, 1.0),
+            _cast_shadow: true,
         }
     }
 }
@@ -348,6 +349,7 @@ impl PointLight {
                 &(light_create_info._light_position - light_radius_offset),
                 &(light_create_info._light_position + light_radius_offset),
             ),
+            _cast_shadow: light_create_info._cast_shadow,
         };
 
         light_data.initialize_point_light();
@@ -368,6 +370,14 @@ impl PointLight {
 
     pub fn get_light_color(&self) -> &Vector3<f32> {
         &self._light_data._light_color
+    }
+
+    pub fn is_cast_shadow(&self) -> bool {
+        self._cast_shadow
+    }
+
+    pub fn set_cast_shadow(&mut self, cast_shadow: bool) {
+        self._cast_shadow = cast_shadow;
     }
 
     pub fn update_light_data(&mut self) {}
@@ -652,5 +662,24 @@ mod tests {
         );
         assert!((probe._probe_data._indoor_factor - 1.0).abs() < 1e-6);
         assert!((probe._bounding_box._extents.x - 5.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_point_light_cast_shadow_default_and_override() {
+        let default_info = PointLightCreateInfo::default();
+        assert!(default_info._cast_shadow);
+
+        let legacy_json = r#"{"_light_position":[1.0,2.0,3.0],"_radius":10.0,"_light_color":[1.0,0.5,0.2]}"#;
+        let legacy_info: PointLightCreateInfo = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_info._cast_shadow);
+
+        let no_shadow_info = PointLightCreateInfo {
+            _cast_shadow: false,
+            ..Default::default()
+        };
+        let mut pl = PointLight::create_point_light(Uuid::new_v4(), &String::from("lantern"), &no_shadow_info);
+        assert!(!pl.is_cast_shadow());
+        pl.set_cast_shadow(true);
+        assert!(pl.is_cast_shadow());
     }
 }

@@ -109,6 +109,7 @@ pub struct SceneManager<'a> {
     pub _point_light_object_map: PointLightObjectMap,
     pub _render_point_lights: PointLights,
     pub _render_point_light_count: i32,
+    pub _render_shadow_point_light_count: i32,
     pub _spot_light_object_map: SpotLightObjectMap,
     pub _local_light_probe_map: LocalLightProbeMap,
     pub _render_local_lighting_data: LocalLightingData,
@@ -223,6 +224,9 @@ impl<'a> SceneManager<'a> {
     pub fn get_render_point_light_count(&self) -> i32 {
         self._render_point_light_count
     }
+    pub fn get_render_shadow_point_light_count(&self) -> i32 {
+        self._render_shadow_point_light_count
+    }
     pub fn get_render_local_lighting_data(&self) -> &LocalLightingData {
         &self._render_local_lighting_data
     }
@@ -310,6 +314,7 @@ impl<'a> SceneManager<'a> {
             _point_light_object_map: HashMap::new(),
             _render_point_lights: PointLights::default(),
             _render_point_light_count: 0,
+            _render_shadow_point_light_count: 0,
             _spot_light_object_map: HashMap::new(),
             _local_light_probe_map: HashMap::new(),
             _render_local_lighting_data: LocalLightingData::default(),
@@ -1411,6 +1416,7 @@ impl<'a> SceneManager<'a> {
         self._directional_light_object_map.clear();
         self._point_light_object_map.clear();
         self._render_point_light_count = 0;
+        self._render_shadow_point_light_count = 0;
         self._spot_light_object_map.clear();
         self._local_light_probe_map.clear();
         self._render_local_lighting_data._spot_light_count = 0;
@@ -1588,21 +1594,20 @@ impl<'a> SceneManager<'a> {
             main_camera.update_camera_object_data();
             let camera_position = *main_camera.get_camera_position();
             main_light.update_light_data_with_camera(main_camera);
-            // Gather closest visible point lights sorted by distance to camera
-            let mut point_light_candidates: Vec<(f32, crate::scene::light::PointLightData)> =
+            // Gather closest visible point lights sorted by distance to camera,
+            // placing shadow-casting lights first so DPSM slots [0..shadow_count) match 1:1.
+            let mut point_light_candidates: Vec<(f32, bool, crate::scene::light::PointLightData)> =
                 Vec::with_capacity(self._point_light_object_map.len());
             for point_light_data in self._point_light_object_map.values() {
                 let pl = point_light_data.borrow();
                 let to_light = pl._light_data._light_position - camera_position;
                 let dist = to_light.norm() - pl._light_data._radius;
-                point_light_candidates.push((dist, pl._light_data.clone()));
+                point_light_candidates.push((dist, pl._cast_shadow, pl._light_data.clone()));
             }
-            point_light_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            self._render_point_light_count = 0;
-            for (_dist, pl_data) in point_light_candidates.into_iter().take(MAX_POINT_LIGHTS) {
-                self._render_point_lights._point_light_data[self._render_point_light_count as usize] = pl_data;
-                self._render_point_light_count += 1;
-            }
+            let (render_count, shadow_count) =
+                SceneManager::pack_render_point_lights(point_light_candidates, &mut self._render_point_lights);
+            self._render_point_light_count = render_count;
+            self._render_shadow_point_light_count = shadow_count;
 
             // Gather closest spot lights sorted by distance to camera
             let mut spot_light_candidates: Vec<(f32, crate::scene::light::SpotLightData)> =
@@ -1670,7 +1675,7 @@ impl<'a> SceneManager<'a> {
                 & (crate::renderer::renderer_data::RenderOption::RenderPointLightDPSM as u32))
                 != 0;
             let shadow_point_light_count = if dpsm_enabled {
-                (self._render_point_light_count.max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS)
+                (self._render_shadow_point_light_count.max(0) as usize).min(constants::MAX_SHADOW_POINT_LIGHTS)
             } else {
                 0
             };
@@ -1734,11 +1739,48 @@ impl<'a> SceneManager<'a> {
             }
         }
     }
+
+    pub fn pack_render_point_lights(
+        mut candidates: Vec<(f32, bool, crate::scene::light::PointLightData)>,
+        out_lights: &mut PointLights,
+    ) -> (i32, i32) {
+        candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut shadow_lights: Vec<crate::scene::light::PointLightData> =
+            Vec::with_capacity(constants::MAX_SHADOW_POINT_LIGHTS);
+        let mut non_shadow_lights: Vec<crate::scene::light::PointLightData> = Vec::with_capacity(MAX_POINT_LIGHTS);
+
+        for (_dist, cast_shadow, pl_data) in candidates.into_iter().take(MAX_POINT_LIGHTS) {
+            if cast_shadow && pl_data._radius > 0.001 && shadow_lights.len() < constants::MAX_SHADOW_POINT_LIGHTS {
+                shadow_lights.push(pl_data);
+            } else {
+                non_shadow_lights.push(pl_data);
+            }
+        }
+
+        let shadow_count = shadow_lights.len() as i32;
+        let mut total_count: i32 = 0;
+        for pl_data in shadow_lights.into_iter().chain(non_shadow_lights.into_iter()) {
+            out_lights._point_light_data[total_count as usize] = pl_data;
+            total_count += 1;
+        }
+        (total_count, shadow_count)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::light::PointLightData;
+
+    fn make_pl(x: f32, radius: f32) -> PointLightData {
+        PointLightData {
+            _light_position: Vector3::new(x, 0.0, 0.0),
+            _radius: radius,
+            _light_color: Vector3::new(1.0, 1.0, 1.0),
+            _reserved0: 0,
+        }
+    }
 
     #[test]
     fn test_update_window_size_without_camera() {
@@ -1748,5 +1790,52 @@ mod tests {
         scene_manager.update_window_size(1920, 1080);
         assert_eq!(scene_manager._window_size.x, 1920);
         assert_eq!(scene_manager._window_size.y, 1080);
+    }
+
+    #[test]
+    fn test_pack_render_point_lights_excludes_non_shadow_lights_from_dpsm_slots() {
+        let mut out_lights = PointLights::default();
+        // Lanterns at dist 0 and 1 have cast_shadow=false; shadow lights are farther at dist 5 and 10
+        let candidates = vec![
+            (0.0, false, make_pl(1.0, 12.0)),
+            (1.0, false, make_pl(2.0, 12.0)),
+            (5.0, true, make_pl(3.0, 20.0)),
+            (10.0, true, make_pl(4.0, 20.0)),
+            (2.0, true, make_pl(5.0, 0.0)), // zero-radius shadow light should not take a DPSM slot
+        ];
+        let (total, shadow) = SceneManager::pack_render_point_lights(candidates, &mut out_lights);
+        assert_eq!(total, 5);
+        assert_eq!(shadow, 2);
+        // Shadow-casting lights occupy slots [0..2) in distance order
+        assert_eq!(out_lights._point_light_data[0]._light_position.x, 3.0);
+        assert_eq!(out_lights._point_light_data[1]._light_position.x, 4.0);
+        // Non-shadow / zero-radius lights occupy slots [2..5)
+        assert_eq!(out_lights._point_light_data[2]._light_position.x, 1.0);
+        assert_eq!(out_lights._point_light_data[3]._light_position.x, 2.0);
+        assert_eq!(out_lights._point_light_data[4]._light_position.x, 5.0);
+    }
+
+    #[test]
+    fn test_pack_render_point_lights_only_non_shadow_lights_gives_zero_shadow_count() {
+        let mut out_lights = PointLights::default();
+        let candidates = vec![(0.0, false, make_pl(10.0, 12.0)), (3.0, false, make_pl(20.0, 12.0))];
+        let (total, shadow) = SceneManager::pack_render_point_lights(candidates, &mut out_lights);
+        assert_eq!(total, 2);
+        assert_eq!(shadow, 0);
+        assert_eq!(out_lights._point_light_data[0]._light_position.x, 10.0);
+        assert_eq!(out_lights._point_light_data[1]._light_position.x, 20.0);
+    }
+
+    #[test]
+    fn test_pack_render_point_lights_caps_shadow_slots_at_max() {
+        let mut out_lights = PointLights::default();
+        let candidates: Vec<_> =
+            (0..(constants::MAX_SHADOW_POINT_LIGHTS + 2)).map(|i| (i as f32, true, make_pl(i as f32, 10.0))).collect();
+        let (total, shadow) = SceneManager::pack_render_point_lights(candidates, &mut out_lights);
+        assert_eq!(total, (constants::MAX_SHADOW_POINT_LIGHTS + 2) as i32);
+        assert_eq!(shadow, constants::MAX_SHADOW_POINT_LIGHTS as i32);
+        for i in 0..(constants::MAX_SHADOW_POINT_LIGHTS + 2) {
+            assert_eq!(out_lights._point_light_data[i]._light_position.x, i as f32);
+        }
     }
 }
