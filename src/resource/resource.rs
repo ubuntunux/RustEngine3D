@@ -69,7 +69,7 @@ pub const SHADER_DIRECTORY: &str = "shaders";
 pub const SCENE_DIRECTORY: &str = "scenes";
 
 pub const EXT_ANIMATION_LAYER: &str = "layer";
-pub const EXT_AUDIO_SOURCE: [&str; 2] = ["wav", "mp3"];
+pub const EXT_AUDIO_SOURCE: [&str; 3] = ["wav", "mp3", ".ogg"];
 pub const EXT_AUDIO_BANK: &str = "bank";
 pub const EXT_EFFECT: &str = "effect";
 pub const EXT_FONT_SOURCE: [&str; 1] = ["ttf"];
