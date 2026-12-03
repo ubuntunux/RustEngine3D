@@ -52,16 +52,10 @@ layout(binding = 18) uniform OceanRippleData
 
 struct VERTEX_OUTPUT
 {
-    vec4 uvs;
-    vec3 wave_offset;
-    float vertex_noise;
-    float screen_fade;
-    vec3 vertex_normal;
-    vec3 relative_pos;
-    vec4 proj_pos;
-    vec4 proj_pos_prev;
-    vec3 sun_irradiance;
-    vec3 sky_irradiance;
+    vec4 uvs_and_wave;          // xy: undisplaced world_pos.xz, z: wave_disp.y, w: length(wave_disp.xz)
+    vec4 relative_pos_and_fade; // xyz: relative_pos, w: screen_fade
+    vec4 normal_and_noise;      // xyz: vertex_normal, w: vertex_noise
+    vec3 proj_pos_prev_xyw;     // xy: proj_pos_prev.xy, z: proj_pos_prev.w
 };
 
 const float OCEAN_ATTEN_MAX_DEPTH = 20.0;

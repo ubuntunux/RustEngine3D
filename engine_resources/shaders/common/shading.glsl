@@ -40,10 +40,14 @@ float get_shadow_factor_func(
     const float shadow_dist = length(world_position.xyz - shadow_world_pos.xyz);
     */
     const vec2 shadow_noise_radius = shadow_texel_size * 3.0;
-    const float rot_angle = interleaved_gradient_noise(screen_pos) * TWO_PI;
-    const float cs = cos(rot_angle);
-    const float sn = sin(rot_angle);
-    const mat2 rot = mat2(cs, -sn, sn, cs);
+    mat2 rot = mat2(1.0, 0.0, 0.0, 1.0);
+    if (sample_count > 4)
+    {
+        const float rot_angle = interleaved_gradient_noise(screen_pos) * TWO_PI;
+        const float cs = cos(rot_angle);
+        const float sn = sin(rot_angle);
+        rot = mat2(cs, -sn, sn, cs);
+    }
 
     float total_shadow_factor = 0.0;
     for(int sample_index = 0; sample_index < sample_count; ++sample_index)
@@ -187,10 +191,14 @@ float get_shadow_factor_atlas(
     const vec2 base_uv = atlas_rect.xy + shadow_proj.xy * atlas_rect.zw;
 
     const vec2 shadow_noise_radius = shadow_texel_size * 2.5;
-    const float rot_angle = interleaved_gradient_noise(screen_pos) * TWO_PI;
-    const float cs = cos(rot_angle);
-    const float sn = sin(rot_angle);
-    const mat2 rot = mat2(cs, -sn, sn, cs);
+    mat2 rot = mat2(1.0, 0.0, 0.0, 1.0);
+    if (sample_count > 4)
+    {
+        const float rot_angle = interleaved_gradient_noise(screen_pos) * TWO_PI;
+        const float cs = cos(rot_angle);
+        const float sn = sin(rot_angle);
+        rot = mat2(cs, -sn, sn, cs);
+    }
 
     float total_shadow_factor = 0.0;
     for(int sample_index = 0; sample_index < sample_count; ++sample_index)
@@ -655,10 +663,14 @@ void evaluate_local_light_probes(
 // [Burley 2012, "Physically-Based Shading at Disney"]
 float diffuse_burley( float Roughness, float NoV, float NoL, float VoH )
 {
-    float FD90 = 0.5 + 2 * VoH * VoH * Roughness;
-    float FdV = 1 + (FD90 - 1) * pow( 1 - NoV, 5.0 );
-    float FdL = 1 + (FD90 - 1) * pow( 1 - NoL, 5.0 );
-    return ( (1 / PI) * FdV * FdL );
+    float FD90 = 0.5 + 2.0 * VoH * VoH * Roughness;
+    float invV = clamp(1.0 - NoV, 0.0, 1.0);
+    float invV2 = invV * invV;
+    float FdV = 1.0 + (FD90 - 1.0) * (invV2 * invV2 * invV);
+    float invL = clamp(1.0 - NoL, 0.0, 1.0);
+    float invL2 = invL * invL;
+    float FdL = 1.0 + (FD90 - 1.0) * (invL2 * invL2 * invL);
+    return ( (1.0 / PI) * FdV * FdL );
 }
 
 // https://en.wikipedia.org/wiki/Oren%E2%80%93Nayar_reflectance_model
@@ -678,12 +690,16 @@ float oren_nayar(float roughness2, float NdotL, float NdotV, vec3 N, vec3 V, vec
 
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
 {
-    return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+    float x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float x2 = x * x;
+    return F0 + (1.0 - F0) * (x2 * x2 * x);
 }
 
 vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness)
 {
-    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - cosTheta, 5.0);
+    float x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float x2 = x * x;
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * (x2 * x2 * x);
 }
 
 float D_blinn(float roughness, float NoH)

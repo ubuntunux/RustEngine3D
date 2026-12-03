@@ -40,7 +40,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
         color_attachment_descriptions.push(ImageAttachmentDescription {
             _attachment_image_format: *format,
             _attachment_image_samples: sample_count,
-            _attachment_load_operation: vk::AttachmentLoadOp::LOAD,
+            _attachment_load_operation: vk::AttachmentLoadOp::DONT_CARE,
             _attachment_store_operation: vk::AttachmentStoreOp::STORE,
             _attachment_initial_layout: vk::ImageLayout::GENERAL,
             _attachment_final_layout: vk::ImageLayout::GENERAL,
@@ -51,13 +51,11 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
     let subpass_dependencies = vec![vk::SubpassDependency {
         src_subpass: vk::SUBPASS_EXTERNAL,
         dst_subpass: 0,
-        src_stage_mask: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-        src_access_mask: vk::AccessFlags::empty(),
-        dst_stage_mask: vk::PipelineStageFlags::ALL_GRAPHICS,
-        dst_access_mask: vk::AccessFlags::SHADER_READ
-            | vk::AccessFlags::SHADER_WRITE
-            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-        dependency_flags: vk::DependencyFlags::BY_REGION,
+        src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        dst_stage_mask: vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        dependency_flags: vk::DependencyFlags::empty(),
     }];
     let pipeline_data_create_infos = vec![
         PipelineDataCreateInfo {

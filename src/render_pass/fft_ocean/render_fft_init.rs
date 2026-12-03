@@ -21,7 +21,7 @@ pub fn get_framebuffer_data_create_info(renderer_data: &RendererData) -> Framebu
             _texture_data: render_target,
             _target_layer: index,
             _target_mip_level: 0,
-            _clear_value: Some(vulkan_context::get_color_clear_value(0.0, 0.0, 0.0, 0.0)),
+            _clear_value: None,
         })
         .collect();
 
@@ -37,7 +37,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
         color_attachment_descriptions.push(ImageAttachmentDescription {
             _attachment_image_format: *format,
             _attachment_image_samples: sample_count,
-            _attachment_load_operation: vk::AttachmentLoadOp::CLEAR,
+            _attachment_load_operation: vk::AttachmentLoadOp::DONT_CARE,
             _attachment_store_operation: vk::AttachmentStoreOp::STORE,
             _attachment_final_layout: vk::ImageLayout::GENERAL,
             _attachment_reference_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,

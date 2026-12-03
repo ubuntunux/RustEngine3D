@@ -12,9 +12,20 @@ use crate::vulkan_context::vulkan_context::{self, BlendOperation};
 use ash::vk;
 
 use crate::renderer::render_target::RenderTargetType;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{RenderOption, RendererData};
 use crate::renderer::shader_buffer_data::ShaderBufferDataType;
 use crate::scene::fft_ocean::PushConstant_FFT_Ocean;
+
+pub const OCEAN_SPEC_QUALITY_SHIFT: u32 = 28;
+pub const OCEAN_SPEC_QUALITY_MASK: u32 = 0x3 << OCEAN_SPEC_QUALITY_SHIFT;
+pub const OCEAN_SPEC_HAS_RIPPLES_BIT: u32 = 1 << 30;
+
+pub const RENDER_FFT_OCEAN_SPECIALIZATION_MASK: u32 = (RenderOption::RenderSSR as u32)
+    | (RenderOption::RenderShadow as u32)
+    | (RenderOption::RenderPCSS as u32)
+    | (RenderOption::RenderOceanCaustics as u32)
+    | OCEAN_SPEC_QUALITY_MASK
+    | OCEAN_SPEC_HAS_RIPPLES_BIT;
 
 pub fn get_framebuffer_data_create_info(renderer_data: &RendererData) -> FramebufferDataCreateInfo {
     framebuffer::create_framebuffer_data_create_info(
@@ -242,6 +253,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
                 ..Default::default()
             },
         ],
+        _specialization_option_mask: RENDER_FFT_OCEAN_SPECIALIZATION_MASK,
         ..Default::default()
     }];
 

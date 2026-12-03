@@ -4,7 +4,7 @@ use std::num::Wrapping;
 use crate::constants;
 use crate::core::engine_service_locator::{get_engine_resources, get_engine_resources_mut};
 use crate::render_pass::common::downsampling;
-use crate::render_pass::fft_ocean::render_fft_waves;
+use crate::render_pass::fft_ocean::{render_fft_ocean, render_fft_waves};
 use crate::renderer::push_constants::{PushConstant, PushConstantName};
 use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_context::RendererContext;
@@ -71,6 +71,20 @@ pub struct PushConstant_FFT_Ocean {
     pub _c: f32,
     pub _ocean_quality: i32,
     pub _reserved1: i32,
+    pub _inv_viewport_size: [f32; 2],
+}
+
+pub fn compute_ocean_specialization_key(render_option: u32, quality: OceanQuality, has_ripples: bool) -> u32 {
+    let base =
+        render_option & !(render_fft_ocean::OCEAN_SPEC_QUALITY_MASK | render_fft_ocean::OCEAN_SPEC_HAS_RIPPLES_BIT);
+    let quality_bits =
+        ((quality as u32) << render_fft_ocean::OCEAN_SPEC_QUALITY_SHIFT) & render_fft_ocean::OCEAN_SPEC_QUALITY_MASK;
+    let ripple_bit = if has_ripples {
+        render_fft_ocean::OCEAN_SPEC_HAS_RIPPLES_BIT
+    } else {
+        0
+    };
+    base | quality_bits | ripple_bit
 }
 
 impl PushConstantName for PushConstant_FFT_Ocean {
@@ -1001,6 +1015,9 @@ impl<'a> FFTOcean<'a> {
         command_buffer: vk::CommandBuffer,
         swapchain_index: u32,
         renderer_context: &RendererContext<'a>,
+        render_option: u32,
+        viewport_width: u32,
+        viewport_height: u32,
     ) {
         let engine_resources = get_engine_resources();
         let (mesh_name, cell_size) = match self._ocean_quality {
@@ -1015,10 +1032,17 @@ impl<'a> FFTOcean<'a> {
             _simulation_wind: self._simulation_wind,
             _simulation_amplitude: self._simulation_amplitude,
             _t: self._acc_time * self._simulation_wind,
+            _fft_size: FFT_SIZE,
             _ocean_quality: self._ocean_quality as i32,
+            _inv_viewport_size: [1.0 / viewport_width.max(1) as f32, 1.0 / viewport_height.max(1) as f32],
             ..Default::default()
         };
-        renderer_context.render_material_instance(
+        let spec_key = compute_ocean_specialization_key(
+            render_option,
+            self._ocean_quality,
+            self._ocean_ripple_data._ripple_count > 0,
+        );
+        renderer_context.render_material_instance_specialized(
             command_buffer,
             swapchain_index,
             "fft_ocean/render_fft_ocean",
@@ -1027,6 +1051,7 @@ impl<'a> FFTOcean<'a> {
             None,
             None,
             Some(&push_constant),
+            spec_key,
         );
     }
 }
@@ -1101,5 +1126,32 @@ mod tests {
             ocean.update(0.01);
         }
         assert_eq!(ocean.get_ocean_ripple_data()._ripple_count as usize, MAX_OCEAN_RIPPLES);
+    }
+
+    #[test]
+    fn test_ocean_specialization_key_and_push_constant_layout() {
+        use crate::renderer::renderer_data::RenderOption;
+        assert!(std::mem::size_of::<PushConstant_FFT_Ocean>() <= 128);
+        assert_eq!(std::mem::offset_of!(PushConstant_FFT_Ocean, _inv_viewport_size), 96);
+
+        let base_opts = (RenderOption::RenderShadow as u32) | (RenderOption::RenderOceanCaustics as u32);
+        let key_low_no_ripple = compute_ocean_specialization_key(base_opts, OceanQuality::Low, false);
+        assert_eq!(key_low_no_ripple & render_fft_ocean::OCEAN_SPEC_QUALITY_MASK, 0);
+        assert_eq!(key_low_no_ripple & render_fft_ocean::OCEAN_SPEC_HAS_RIPPLES_BIT, 0);
+        assert_ne!(key_low_no_ripple & (RenderOption::RenderShadow as u32), 0);
+
+        let key_ultra_ripple = compute_ocean_specialization_key(base_opts, OceanQuality::Ultra, true);
+        assert_eq!(
+            (key_ultra_ripple & render_fft_ocean::OCEAN_SPEC_QUALITY_MASK)
+                >> render_fft_ocean::OCEAN_SPEC_QUALITY_SHIFT,
+            OceanQuality::Ultra as u32
+        );
+        assert_ne!(key_ultra_ripple & render_fft_ocean::OCEAN_SPEC_HAS_RIPPLES_BIT, 0);
+        assert_eq!(
+            key_ultra_ripple & render_fft_ocean::RENDER_FFT_OCEAN_SPECIALIZATION_MASK,
+            base_opts
+                | ((OceanQuality::Ultra as u32) << render_fft_ocean::OCEAN_SPEC_QUALITY_SHIFT)
+                | render_fft_ocean::OCEAN_SPEC_HAS_RIPPLES_BIT
+        );
     }
 }

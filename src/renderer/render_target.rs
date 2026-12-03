@@ -103,8 +103,8 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
         },
         TextureCreateInfo {
             _texture_name: RenderTargetType::SceneColorOpaqueCopy.to_string(),
-            _texture_width: render_viewport_width,
-            _texture_height: render_viewport_height,
+            _texture_width: (render_viewport_width / 2).max(1),
+            _texture_height: (render_viewport_height / 2).max(1),
             _enable_mipmap: false,
             ..hdr_texture_create_info.clone()
         },

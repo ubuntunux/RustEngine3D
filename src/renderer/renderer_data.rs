@@ -2504,9 +2504,11 @@ impl<'a> RendererData<'a> {
     pub fn copy_scene_color_opaque(&self, command_buffer: vk::CommandBuffer, renderer_context: &RendererContext<'a>) {
         let src = self.get_render_target(RenderTargetType::SceneColor);
         let dst = self.get_render_target(RenderTargetType::SceneColorOpaqueCopy);
-        let width = src._image_width.min(dst._image_width);
-        let height = src._image_height.min(dst._image_height);
-        if width == 0 || height == 0 {
+        let src_width = src._image_width;
+        let src_height = src._image_height;
+        let dst_width = dst._image_width;
+        let dst_height = dst._image_height;
+        if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
             return;
         }
 
@@ -2530,26 +2532,60 @@ impl<'a> RendererData<'a> {
             base_array_layer: 0,
             layer_count: 1,
         };
-        let copy_region = vk::ImageCopy {
-            src_subresource: subresource,
-            src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            dst_subresource: subresource,
-            dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            extent: vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            },
-        };
-        unsafe {
-            renderer_context.get_device().cmd_copy_image(
-                command_buffer,
-                src._image,
-                vk::ImageLayout::GENERAL,
-                dst._image,
-                vk::ImageLayout::GENERAL,
-                &[copy_region],
-            );
+        if src_width == dst_width && src_height == dst_height {
+            let copy_region = vk::ImageCopy {
+                src_subresource: subresource,
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_subresource: subresource,
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: vk::Extent3D {
+                    width: src_width,
+                    height: src_height,
+                    depth: 1,
+                },
+            };
+            unsafe {
+                renderer_context.get_device().cmd_copy_image(
+                    command_buffer,
+                    src._image,
+                    vk::ImageLayout::GENERAL,
+                    dst._image,
+                    vk::ImageLayout::GENERAL,
+                    &[copy_region],
+                );
+            }
+        } else {
+            let blit_region = vk::ImageBlit {
+                src_subresource: subresource,
+                src_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: src_width as i32,
+                        y: src_height as i32,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: subresource,
+                dst_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: dst_width as i32,
+                        y: dst_height as i32,
+                        z: 1,
+                    },
+                ],
+            };
+            unsafe {
+                renderer_context.get_device().cmd_blit_image(
+                    command_buffer,
+                    src._image,
+                    vk::ImageLayout::GENERAL,
+                    dst._image,
+                    vk::ImageLayout::GENERAL,
+                    &[blit_region],
+                    vk::Filter::LINEAR,
+                );
+            }
         }
 
         // Ensure copy finishes before render_ocean samples SceneColorOpaqueCopy and writes SceneColor mip 0
@@ -3225,7 +3261,15 @@ impl<'a> RendererData<'a> {
                 "render_ocean",
             );
             self.copy_scene_color_opaque(command_buffer, renderer_context);
-            self._fft_ocean.render_ocean(command_buffer, swapchain_index, &renderer_context);
+            let scene_color = self.get_render_target(RenderTargetType::SceneColor);
+            self._fft_ocean.render_ocean(
+                command_buffer,
+                swapchain_index,
+                &renderer_context,
+                self._render_option,
+                scene_color._image_width,
+                scene_color._image_height,
+            );
         }
 
         // render atmosphere

@@ -323,9 +323,11 @@ impl<'a> PipelineData<'a> {
             ..Default::default()
         };
 
+        let mut vert_stage = self._vertex_shader_create_info;
+        vert_stage.p_specialization_info = &spec_info;
         let mut frag_stage = self._fragment_shader_create_info;
         frag_stage.p_specialization_info = &spec_info;
-        let shader_stages = [self._vertex_shader_create_info, frag_stage];
+        let shader_stages = [vert_stage, frag_stage];
         let debug_name = format!("{}_spec_{:#x}", self._pipeline_data_name, key);
         let specialized = build_graphics_pipeline(
             device,

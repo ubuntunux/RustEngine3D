@@ -8,30 +8,42 @@
 #include "render_fft_ocean_common.glsl"
 #include "../common/shading.glsl"
 
-layout (location = 0) in VERTEX_OUTPUT vs_output;
+layout(constant_id = 0) const uint SPEC_RENDER_OPTION = 0xffffffffu;
 
-layout (location = 0) out vec4 fs_output;
-layout (location = 1) out vec2 outVelocity;
+layout(location = 0) in VERTEX_OUTPUT vs_output;
+layout(location = 4) flat in vec3 vs_sun_irradiance;
+layout(location = 5) flat in vec3 vs_sky_irradiance;
+
+layout(location = 0) out vec4 fs_output;
+layout(location = 1) out vec2 outVelocity;
 
 void main()
 {
-    vec2 uv = vs_output.uvs.xy;
-    vec2 screen_texcoord = (vs_output.proj_pos.xy / vs_output.proj_pos.w) * 0.5 + 0.5;
+    const int ocean_quality = int((SPEC_RENDER_OPTION >> OCEAN_SPEC_QUALITY_SHIFT) & OCEAN_SPEC_QUALITY_MASK);
+    const bool spec_has_ripples = (SPEC_RENDER_OPTION & OCEAN_SPEC_HAS_RIPPLES_BIT) != 0u;
+    const bool spec_enable_shadow = (SPEC_RENDER_OPTION & RenderOption_RenderShadow) != 0u;
+    const bool spec_enable_pcss = (ocean_quality >= OCEAN_QUALITY_HIGH) && ((SPEC_RENDER_OPTION & RenderOption_RenderPCSS) != 0u);
+    const bool spec_enable_caustics = (SPEC_RENDER_OPTION & RenderOption_RenderOceanCaustics) != 0u;
+    const bool spec_enable_ssr = (SPEC_RENDER_OPTION & RenderOption_RenderSSR) != 0u;
+
+    vec2 uv = vs_output.uvs_and_wave.xy;
+    float wave_disp_y = vs_output.uvs_and_wave.z;
+    float wave_disp_xz_len = vs_output.uvs_and_wave.w;
+    vec2 screen_texcoord = gl_FragCoord.xy * pushConstant._inv_viewport_size;
     vec2 clamped_screen_uv = clamp(screen_texcoord, vec2(0.001), vec2(0.999));
-    float screen_fade = pow(vs_output.screen_fade, 100.0f);
-    vec3 relative_pos = vs_output.relative_pos;
+    float screen_fade = smoothstep(0.95, 1.0, saturate(vs_output.relative_pos_and_fade.w));
+    vec3 relative_pos = vs_output.relative_pos_and_fade.xyz;
     vec3 world_pos = relative_pos + view_constants.CAMERA_POSITION.xyz;
     float dist = length(relative_pos);
     vec3 eye_vector = (0.0 < dist) ? (relative_pos / dist) : vec3(0.0, 1.0, 0.0);
-    float vertex_noise = vs_output.vertex_noise;
+    float vertex_noise = vs_output.normal_and_noise.w;
     bool isUnderWater = view_constants.CAMERA_POSITION.y < scene_constants.SEA_HEIGHT;
-    int ocean_quality = pushConstant._ocean_quality;
 
     // Write exact ocean surface motion vector to SceneVelocity (matches render_gbuffer, eliminates TAA/motion-blur ghosting)
-    if (vs_output.proj_pos_prev.w > 1e-5)
+    if (vs_output.proj_pos_prev_xyw.z > 1e-5)
     {
-        vec2 curr_ndc = vs_output.proj_pos.xy / vs_output.proj_pos.w;
-        vec2 prev_ndc = vs_output.proj_pos_prev.xy / vs_output.proj_pos_prev.w;
+        vec2 curr_ndc = screen_texcoord * 2.0 - 1.0;
+        vec2 prev_ndc = vs_output.proj_pos_prev_xyw.xy / vs_output.proj_pos_prev_xyw.z;
         outVelocity = (curr_ndc - prev_ndc) * 0.5 - view_constants.JITTER_DELTA;
     }
     else
@@ -55,10 +67,11 @@ void main()
         ? max(0.0, world_pos.y - (scene_relative_pos.y + view_constants.CAMERA_POSITION.y))
         : OCEAN_DEEP_WATER_DEPTH;
 
-    vec3 sun_irradiance = vs_output.sun_irradiance;
-    vec3 sky_irradiance = vs_output.sky_irradiance;
+    const vec3 vertex_normal = normalize(vs_output.normal_and_noise.xyz);
+    vec3 sun_irradiance = vs_sun_irradiance;
+    vec3 sky_irradiance = vs_sky_irradiance * (0.5 + 0.5 * vertex_normal.y);
 
-    // Depth-attenuated FFT wave slopes (quality-scaled cascade count & distance culling on finest ripples)
+    // Depth-attenuated FFT wave slopes (compile-time quality-scaled cascade count & distance culling on finest ripples)
     float frag_atten_depth = isUnderWater ? OCEAN_ATTEN_MAX_DEPTH : min(vertical_depth_unrefracted, OCEAN_ATTEN_MAX_DEPTH);
     vec4 slope_atten = compute_wave_depth_attenuation(frag_atten_depth);
     slope_atten.w = mix(0.20, 1.0, slope_atten.w);
@@ -70,14 +83,17 @@ void main()
     }
     slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.y, 1.0)).zw * slope_atten.y;
     slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.z, 2.0)).xy * slope_atten.z;
-    if (dist < 90.0)
+    const float fine_ripple_cutoff = (ocean_quality <= OCEAN_QUALITY_LOW)
+        ? 45.0
+        : ((ocean_quality == OCEAN_QUALITY_MEDIUM) ? 75.0 : 90.0);
+    if (dist < fine_ripple_cutoff)
     {
         slopes += texture(fftWavesSampler, vec3(uv / pushConstant._simulation_size.w, 2.0)).zw * slope_atten.w;
     }
 
-    // Dynamic circular water ripples & wake rings around swimming/wading characters
+    // Dynamic circular water ripples & wake rings (compile-time DCE when no ripples are active)
     float ripple_foam_mask = 0.0;
-    if (!isUnderWater && ocean_ripple_data.RIPPLE_COUNT > 0 && dist < 80.0)
+    if (spec_has_ripples && !isUnderWater && ocean_ripple_data.RIPPLE_COUNT > 0 && dist < 80.0)
     {
         int ripple_count = min(ocean_ripple_data.RIPPLE_COUNT, MAX_OCEAN_RIPPLES);
         for (int i = 0; i < ripple_count; ++i)
@@ -129,7 +145,6 @@ void main()
     const vec3 V_raw = -eye_vector;
     // Mirror V vertically when viewing the underside of the ocean so lighting, Fresnel, and sky reflections match above-water
     const vec3 V = isUnderWater ? vec3(V_raw.x, abs(V_raw.y), V_raw.z) : V_raw;
-    const vec3 vertex_normal = normalize(vs_output.vertex_normal);
     const vec3 N = normalize(vec3(-slopes.x, 1.0, -slopes.y) + vertex_normal * 0.15);
     const vec3 smooth_normal = normalize(vec3(-slopes.x * 0.5, 1.0, -slopes.y * 0.5) + vertex_normal * 0.35);
     const vec3 L = -light_data.LIGHT_DIRECTION.xyz;
@@ -140,9 +155,7 @@ void main()
     const float NoH = clamp(dot(N, H), 0.001, 1.0);
     const float VoH = clamp(dot(H, V), 0.001, 1.0);
     // Incident view ray is -V; clamp upward slightly to avoid sampling below-horizon probe artifacts
-    vec3 R = reflect(-V, N);
     vec3 smoothR = reflect(-V, smooth_normal);
-    R = normalize(vec3(R.x, max(R.y, 0.02), R.z));
     smoothR = normalize(vec3(smoothR.x, max(smoothR.y, 0.02), smoothR.z));
 
     // Deep-water early-out: skip refraction depth/scene fetches when seabed transmittance is negligible
@@ -179,7 +192,7 @@ void main()
         }
     }
 
-    // Per-pixel CSM/PCSS ocean surface shadow (follows RenderShadow option, skipped at night)
+    // Per-pixel CSM/PCSS ocean surface shadow (compile-time specialized by RenderShadow/RenderPCSS/OceanQuality)
     const ivec2 screen_pos = ivec2(gl_FragCoord.xy);
     const float ocean_linear_depth = device_depth_to_linear_depth(
         view_constants.NEAR_FAR.x,
@@ -187,13 +200,10 @@ void main()
         clamp(gl_FragCoord.z, 0.0, 1.0)
     );
     const float sun_horizon_fade = smoothstep(0.0, 0.05, L.y);
-    const bool enable_ocean_shadow = ((scene_constants.RENDER_OPTION & RenderOption_RenderShadow) != 0u)
-        && (light_data.CSM_CASCADE_COUNT_ACTIVE > 0)
-        && (L.y > 0.0);
     float raw_shadow_factor = 1.0;
-    if (enable_ocean_shadow)
+    if (spec_enable_shadow && (light_data.CSM_CASCADE_COUNT_ACTIVE > 0) && (L.y > 0.0))
     {
-        if (ocean_quality >= OCEAN_QUALITY_HIGH && ((scene_constants.RENDER_OPTION & RenderOption_RenderPCSS) != 0u))
+        if (spec_enable_pcss)
         {
             raw_shadow_factor = get_shadow_factor_pcss_csm(
                 scene_constants.TIME,
@@ -206,18 +216,37 @@ void main()
                 texture_shadow
             );
         }
-        else
+        else if (ocean_quality <= OCEAN_QUALITY_LOW)
         {
-            int ocean_shadow_samples = (ocean_quality <= OCEAN_QUALITY_LOW)
-                ? 4
-                : min(light_data.SHADOW_SAMPLES, (ocean_quality == OCEAN_QUALITY_MEDIUM) ? 8 : light_data.SHADOW_SAMPLES);
+            raw_shadow_factor = get_shadow_factor_csm_fast(
+                world_pos,
+                ocean_linear_depth,
+                light_data,
+                texture_shadow
+            );
+        }
+        else if (ocean_quality == OCEAN_QUALITY_MEDIUM)
+        {
             raw_shadow_factor = get_shadow_factor_csm(
                 scene_constants.TIME,
                 screen_pos,
                 world_pos,
                 ocean_linear_depth,
                 light_data,
-                ocean_shadow_samples,
+                4,
+                SHADOW_BIAS,
+                texture_shadow
+            );
+        }
+        else
+        {
+            raw_shadow_factor = get_shadow_factor_csm(
+                scene_constants.TIME,
+                screen_pos,
+                world_pos,
+                ocean_linear_depth,
+                light_data,
+                light_data.SHADOW_SAMPLES,
                 SHADOW_BIAS,
                 texture_shadow
             );
@@ -246,31 +275,30 @@ void main()
     water_volume_color = mix(water_volume_color, abyss_scatter_color, deep_to_abyss);
     water_volume_color = mix(water_volume_color, abyss_scatter_color, saturate(1.0 - exp(-dist * 0.010)) * 0.40);
 
-    // Physical two-way Beer-Lambert spectral absorption (open-ocean Pacific profile: strong red/green absorption, clear blue transmission)
-    const vec3 absorption_coeff = vec3(0.50, 0.26, 0.11);
-    float absorption_dist = isUnderWater ? dist : (optical_depth + vertical_depth * 0.45);
-    float cutoff_fade = isUnderWater ? 1.0 : smoothstep(REFRACT_CUTOFF_DIST, REFRACT_CUTOFF_DIST - 8.0, optical_depth);
-    vec3 transmittance = needs_refraction
-        ? exp(-absorption_coeff * absorption_dist) * cutoff_fade
-        : vec3(0.0);
-
-    // Refracted seabed (above water) or refracted sky/terrain (underwater looking up)
+    // Physical two-way Beer-Lambert spectral absorption + refracted seabed (or sky/terrain when underwater)
+    vec3 transmittance = vec3(0.0);
+    vec3 raw_under_water_color = vec3(0.0);
     vec3 under_water_color = vec3(0.0);
     if (needs_refraction)
     {
+        const vec3 absorption_coeff = vec3(0.50, 0.26, 0.11);
+        float absorption_dist = isUnderWater ? dist : (optical_depth + vertical_depth * 0.45);
+        float cutoff_fade = isUnderWater ? 1.0 : smoothstep(REFRACT_CUTOFF_DIST, REFRACT_CUTOFF_DIST - 8.0, optical_depth);
+        transmittance = exp(-absorption_coeff * absorption_dist) * cutoff_fade;
+
         if (isUnderWater && !has_scene_depth)
         {
             // Sky pixels are not yet rendered into SceneColor before render_atmosphere; sample sky probe directly
             vec3 sky_refract_dir = normalize(eye_vector + vec3(N.x, 0.0, N.z) * 0.15);
-            under_water_color = textureLod(texture_probe, sky_refract_dir, 0.0).xyz;
+            raw_under_water_color = textureLod(texture_probe, sky_refract_dir, 0.0).xyz;
         }
         else
         {
-            under_water_color = textureLod(texture_scene, final_refract_uv, 0.0).xyz;
+            raw_under_water_color = textureLod(texture_scene, final_refract_uv, 0.0).xyz;
         }
+        under_water_color = raw_under_water_color;
 
-        const bool enable_caustics = ((scene_constants.RENDER_OPTION & RenderOption_RenderOceanCaustics) != 0u);
-        if (enable_caustics && !isUnderWater && has_scene_depth)
+        if (spec_enable_caustics && !isUnderWater && has_scene_depth)
         {
             float caustic_depth_fade = smoothstep(0.02, 0.24, vertical_depth)
                 * exp(-max(0.0, vertical_depth - 0.6) * 0.36);
@@ -313,23 +341,32 @@ void main()
     const vec3 foam_albedo = vec3(0.80, 0.85, 0.90);
     if (!isUnderWater)
     {
-        // Back-and-forth coastal swash oscillation (washes in and pulls back out repeatedly, no unidirectional panning)
-        float swash_phase = pushConstant._t * 0.95 + vertex_noise * 5.0 + sin(uv.x * 0.08 + uv.y * 0.07) * 1.2;
-        float swash = sin(swash_phase);
-        float swash_sub = sin(swash_phase * 0.61 + 1.8);
-        float swash_reach = swash * 0.5 + 0.5;
+        // Only evaluate shoreline swash trig in shallow coastal water (< 0.75m); skips 3 sin() + pow() on ~90% of ocean pixels
+        float swash = 0.0;
+        float swash_sub = 0.0;
+        bool has_swash = false;
+        float shore_t = 1.0;
+        float shore_opacity = 0.0;
+        if (vertical_depth < 0.75)
+        {
+            float swash_phase = pushConstant._t * 0.95 + vertex_noise * 5.0 + sin(uv.x * 0.08 + uv.y * 0.07) * 1.2;
+            swash = sin(swash_phase);
+            swash_sub = sin(swash_phase * 0.61 + 1.8);
+            has_swash = true;
+            float swash_reach = swash * 0.5 + 0.5;
 
-        // Wider shoreline foam apron: short soft gradation at ground contact, long smooth fade out to sea
-        float base_shore_width = mix(0.32, 0.48, vertex_noise);
-        float shore_width = base_shore_width * mix(0.75, 1.35, swash_reach);
-        float shore_t = saturate((vertical_depth - 0.01) / max(shore_width - 0.01, 0.05));
-        float land_fade = smoothstep(0.005, 0.085, vertical_depth);
-        float sea_fade = pow(1.0 - smoothstep(0.0, 1.0, shore_t), 1.65);
-        float shore_opacity = land_fade * sea_fade * mix(0.78, 1.0, swash_reach);
+            float base_shore_width = mix(0.32, 0.48, vertex_noise);
+            float shore_width = base_shore_width * mix(0.75, 1.35, swash_reach);
+            shore_t = saturate((vertical_depth - 0.01) / max(shore_width - 0.01, 0.05));
+            float land_fade = smoothstep(0.005, 0.085, vertical_depth);
+            float inv_shore = 1.0 - smoothstep(0.0, 1.0, shore_t);
+            float sea_fade = inv_shore * sqrt(max(inv_shore, 0.0));
+            shore_opacity = land_fade * sea_fade * mix(0.78, 1.0, swash_reach);
+        }
 
         // Offshore whitecaps strictly on wave crests that are BOTH high and sharp/choppy
-        float crest_height = smoothstep(0.14, 0.36, vs_output.wave_offset.y);
-        float crest_sharpness = smoothstep(0.10, 0.42, length(slopes) + length(vs_output.wave_offset.xz) * 0.55);
+        float crest_height = smoothstep(0.14, 0.36, wave_disp_y);
+        float crest_sharpness = smoothstep(0.10, 0.42, length(slopes) + wave_disp_xz_len * 0.55);
         float white_cap = saturate(
             crest_height
             * crest_sharpness
@@ -339,12 +376,27 @@ void main()
 
         if (max(max(shore_opacity, white_cap), ripple_foam_mask) > 0.001)
         {
+            if (!has_swash)
+            {
+                float swash_phase = pushConstant._t * 0.95 + vertex_noise * 5.0 + sin(uv.x * 0.08 + uv.y * 0.07) * 1.2;
+                swash = sin(swash_phase);
+                swash_sub = sin(swash_phase * 0.61 + 1.8);
+            }
+
             // Broad low-frequency normal-map UV distortion for organic liquid foam wobble
             vec2 distort_uv1 = uv * 0.14 + vec2(pushConstant._t * 0.045, -pushConstant._t * 0.032) * 5.0;
-            vec2 distort_uv2 = uv * 0.08 + vec2(-pushConstant._t * 0.028, pushConstant._t * 0.038) * 5.0;
             vec2 normal_distort1 = texture(texture_foam_normal, distort_uv1).xy * 2.0 - 1.0;
-            vec2 normal_distort2 = texture(texture_foam_normal, distort_uv2).xy * 2.0 - 1.0;
-            vec2 foam_normal_distort = (normal_distort1 * 0.65 + normal_distort2 * 0.35) * 0.075;
+            vec2 foam_normal_distort;
+            if (ocean_quality <= OCEAN_QUALITY_LOW)
+            {
+                foam_normal_distort = normal_distort1 * 0.075;
+            }
+            else
+            {
+                vec2 distort_uv2 = uv * 0.08 + vec2(-pushConstant._t * 0.028, pushConstant._t * 0.038) * 5.0;
+                vec2 normal_distort2 = texture(texture_foam_normal, distort_uv2).xy * 2.0 - 1.0;
+                foam_normal_distort = (normal_distort1 * 0.65 + normal_distort2 * 0.35) * 0.075;
+            }
 
             vec2 swash_uv1 = vec2(swash * 0.14 + swash_sub * 0.05, -swash * 0.11 + swash_sub * 0.06);
             vec2 swash_uv2 = vec2(-swash * 0.09 + swash_sub * 0.08, swash * 0.10 + swash_sub * 0.05);
@@ -366,9 +418,13 @@ void main()
             float crest_alpha = crest_stylized * smoothstep(0.0, 0.45, white_cap) * 0.65;
 
             // Expanding swimming/wading ripple rings: delicate stylized lacy ring crests
-            float ripple_cutoff = mix(0.58, 0.24, saturate(ripple_foam_mask));
-            float ripple_lacy = smoothstep(ripple_cutoff - 0.12, ripple_cutoff + 0.12, foam_pattern * 0.65 + 0.35);
-            float ripple_alpha = ripple_lacy * saturate(ripple_foam_mask) * 0.34;
+            float ripple_alpha = 0.0;
+            if (spec_has_ripples && ripple_foam_mask > 0.001)
+            {
+                float ripple_cutoff = mix(0.58, 0.24, saturate(ripple_foam_mask));
+                float ripple_lacy = smoothstep(ripple_cutoff - 0.12, ripple_cutoff + 0.12, foam_pattern * 0.65 + 0.35);
+                ripple_alpha = ripple_lacy * saturate(ripple_foam_mask) * 0.34;
+            }
 
             foam_amount = saturate(max(max(shore_alpha, crest_alpha), ripple_alpha));
         }
@@ -380,15 +436,11 @@ void main()
     float water_roughness = mix(0.04, 0.16, saturate(dist / 250.0));
     float surface_roughness = mix(water_roughness, 0.75, foam_amount);
 
-    // Optional Ocean Screen-Space Reflections (follows global RenderSSR option, HiZ raycast)
+    // Optional Ocean Screen-Space Reflections (compile-time DCE when RenderSSR is disabled)
     vec4 scene_reflect_color = vec4(0.0);
-    const bool enable_ocean_ssr = !isUnderWater
-        && ((scene_constants.RENDER_OPTION & RenderOption_RenderSSR) != 0u)
-        && (foam_amount < 0.85)
-        && (dist < 140.0);
-    if (enable_ocean_ssr)
+    if (spec_enable_ssr && !isUnderWater && (foam_amount < 0.85) && (dist < 140.0))
     {
-        int ssr_steps = (ocean_quality >= OCEAN_QUALITY_ULTRA)
+        const int ssr_steps = (ocean_quality >= OCEAN_QUALITY_ULTRA)
             ? 28
             : ((ocean_quality >= OCEAN_QUALITY_HIGH) ? 16 : ((ocean_quality == OCEAN_QUALITY_MEDIUM) ? 12 : 8));
         float step_offset = fract(interleaved_gradient_noise(screen_pos) + float(scene_constants.ELAPSED_FRAME & 15u) * 0.61803398875) - 0.5;
@@ -439,7 +491,7 @@ void main()
     const float sky_visibility = 1.0;
 
     // Mask out stylized shadow tint & character rim light so water shadows and horizon reflections stay natural
-    uint ocean_render_option = scene_constants.RENDER_OPTION & ~(RenderOption_RenderShadowTint | RenderOption_RenderRimLight);
+    const uint ocean_render_option = SPEC_RENDER_OPTION & ~(RenderOption_RenderShadowTint | RenderOption_RenderRimLight);
 
     apply_image_based_lighting(
         ocean_render_option,
@@ -486,9 +538,11 @@ void main()
     }
 
     // Wave-crest & volume Subsurface Scattering (sunlight transmitting through rolling Pacific swells)
-    float sss_back = pow(saturate(dot(V, -L + N * 0.50)), 3.0);
-    float sss_side = pow(1.0 - NoV, 1.8) * (0.45 + 0.55 * saturate(NoL * 0.5 + 0.5));
-    float sss_crest = saturate(vs_output.wave_offset.y * 1.8 + 0.32) * smoothstep(0.6, 3.5, vertical_depth);
+    float sss_back_base = saturate(dot(V, -L + N * 0.50));
+    float sss_back = sss_back_base * sss_back_base * sss_back_base;
+    float sss_side_base = 1.0 - NoV;
+    float sss_side = (sss_side_base * sss_side_base) * (0.45 + 0.55 * saturate(NoL * 0.5 + 0.5));
+    float sss_crest = saturate(wave_disp_y * 1.8 + 0.32) * smoothstep(0.6, 3.5, vertical_depth);
     float sss_factor = (sss_back * 1.35 + sss_side * 0.55) * sss_crest;
     const vec3 sss_tint = vec3(0.012, 0.115, 0.20);
     vec3 sss_radiance = direct_sun_color * sss_tint * sss_factor * 0.55;
@@ -508,7 +562,9 @@ void main()
     vec3 blended_water = water_surface;
     if (water_edge_blend < 0.999)
     {
-        vec3 unrefracted_scene = textureLod(texture_scene, clamped_screen_uv, 0.0).xyz;
+        vec3 unrefracted_scene = (needs_refraction && !isUnderWater && ray_depth_unrefracted < 0.15)
+            ? raw_under_water_color
+            : textureLod(texture_scene, clamped_screen_uv, 0.0).xyz;
         blended_water = mix(unrefracted_scene, water_surface, water_edge_blend);
     }
 
