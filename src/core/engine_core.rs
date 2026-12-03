@@ -1102,6 +1102,14 @@ impl<'a> EngineCore<'a> {
                         || !scene_manager.get_capture_height_map().is_capture_height_map_complete();
                     engine_service_locator::get_engine_resources_mut().update_async_loading_with_mode(is_scene_loading);
                 }
+                {
+                    let main_camera = scene_manager.get_main_camera();
+                    audio_manager.set_listener(
+                        main_camera.get_camera_position(),
+                        main_camera.get_camera_front(),
+                        main_camera.get_camera_right(),
+                    );
+                }
                 let fixed_steps = self._time_data.accumulate_fixed_time(delta_time);
                 let fixed_dt = self._time_data._fixed_delta_time;
                 for _ in 0..fixed_steps {
@@ -1122,6 +1130,12 @@ impl<'a> EngineCore<'a> {
                 scene_manager.update_scene_manager(delta_time);
                 {
                     let _prof = cpu_profile_scope("Audio");
+                    let main_camera = scene_manager.get_main_camera();
+                    audio_manager.set_listener(
+                        main_camera.get_camera_position(),
+                        main_camera.get_camera_front(),
+                        main_camera.get_camera_right(),
+                    );
                     audio_manager.update_audio_manager();
                 }
                 {
@@ -1385,6 +1399,7 @@ struct EngineAppHandler<'a> {
     _window_mode: WindowMode,
     _application: *const dyn ApplicationBase<'a>,
     _sdl: Sdl,
+    _sdl_event_pump: Option<sdl2::EventPump>,
     _maybe_engine_core: Option<Box<EngineCore<'a>>>,
     _window: Option<Window>,
     _initialize_done: bool,
@@ -1578,22 +1593,60 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
             engine_core.clear_and_update_input_data_list();
 
             // process sdl event
-            for event in self._sdl.event_pump().unwrap().poll_iter() {
-                match event {
-                    event::Event::ControllerAxisMotion { axis, value, .. } => {
-                        engine_core._joystick_input_data.update_controller_axis_motion(axis, value);
-                        engine_core.set_keyboard_input_mode(false);
+            if let Some(event_pump) = self._sdl_event_pump.as_mut() {
+                for event in event_pump.poll_iter() {
+                    match event {
+                        event::Event::ControllerDeviceAdded { which, .. } => {
+                            if engine_core._joystick_input_data.on_controller_device_added(which) {
+                                engine_core.set_keyboard_input_mode(false);
+                            }
+                        }
+                        event::Event::ControllerDeviceRemoved { which, .. } => {
+                            if engine_core._joystick_input_data.on_controller_device_removed(which)
+                                && !engine_core._joystick_input_data.has_game_controller()
+                            {
+                                engine_core.set_keyboard_input_mode(true);
+                            }
+                        }
+                        event::Event::ControllerDeviceRemapped { which, .. } => {
+                            log::info!("Game controller remapped (instance_id: {})", which);
+                        }
+                        event::Event::ControllerAxisMotion { which, axis, value, .. } => {
+                            let is_active_motion = match axis {
+                                sdl2::controller::Axis::TriggerLeft | sdl2::controller::Axis::TriggerRight => value > 0,
+                                _ => value.saturating_abs() > constants::JOYSTICK_SENSOR_DEAD_ZONE,
+                            };
+                            let should_apply = if is_active_motion {
+                                engine_core._joystick_input_data.activate_controller_on_input(which)
+                            } else {
+                                engine_core._joystick_input_data.is_active_controller(which)
+                            };
+                            if should_apply {
+                                engine_core._joystick_input_data.update_controller_axis_motion(axis, value);
+                                if is_active_motion {
+                                    engine_core.set_keyboard_input_mode(false);
+                                }
+                            }
+                        }
+                        event::Event::ControllerButtonDown { which, button, .. } => {
+                            if engine_core._joystick_input_data.activate_controller_on_input(which) {
+                                engine_core
+                                    ._joystick_input_data
+                                    .update_controller_button_state(button, ButtonState::Pressed);
+                                engine_core.set_keyboard_input_mode(false);
+                            }
+                        }
+                        event::Event::ControllerButtonUp { which, button, .. } => {
+                            if engine_core._joystick_input_data.is_active_controller(which) {
+                                engine_core
+                                    ._joystick_input_data
+                                    .update_controller_button_state(button, ButtonState::Released);
+                                engine_core.set_keyboard_input_mode(false);
+                            }
+                        }
+                        event::Event::Quit { .. } => break,
+                        _ => (),
                     }
-                    event::Event::ControllerButtonDown { button, .. } => {
-                        engine_core._joystick_input_data.update_controller_button_state(button, ButtonState::Pressed);
-                        engine_core.set_keyboard_input_mode(false);
-                    }
-                    event::Event::ControllerButtonUp { button, .. } => {
-                        engine_core._joystick_input_data.update_controller_button_state(button, ButtonState::Released);
-                        engine_core.set_keyboard_input_mode(false);
-                    }
-                    event::Event::Quit { .. } => break,
-                    _ => (),
                 }
             }
         }
@@ -1797,7 +1850,15 @@ pub fn run_application<'a>(
 
     // sdl2
     sdl2::hint::set("SDL_JOYSTICK_THREAD", "1");
+    sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
     let sdl = sdl2::init().expect("failed to sdl2::init");
+    let sdl_event_pump = match sdl.event_pump() {
+        Ok(pump) => Some(pump),
+        Err(e) => {
+            log::warn!("failed to create SDL event pump: {}", e);
+            None
+        }
+    };
 
     let mut event_loop = EventLoop::new().unwrap();
 
@@ -1809,6 +1870,7 @@ pub fn run_application<'a>(
         _window_mode: window_mode,
         _application: application,
         _sdl: sdl,
+        _sdl_event_pump: sdl_event_pump,
         _maybe_engine_core: None,
         _window: None,
         _initialize_done: false,

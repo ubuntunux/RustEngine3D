@@ -93,6 +93,9 @@ pub const PROCESS_GPU_PARTICLE_WORK_GROUP_SIZE: i32 = 64;
 pub const DEFAULT_AUDIO_VOLUME: i32 = 32;
 pub const MAX_AUDIO_VOLUME: i32 = 128;
 pub const MAX_AUDIO_CHANNEL_COUNT: i32 = 128;
+pub const DEFAULT_AUDIO_3D_MIN_DISTANCE: f32 = 10.0;
+pub const DEFAULT_AUDIO_3D_MAX_DISTANCE: f32 = 45.0;
+pub const AUDIO_3D_DEDUP_CELL_SIZE: f32 = 2.0;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {

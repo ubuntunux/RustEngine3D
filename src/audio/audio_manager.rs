@@ -1,19 +1,113 @@
+use nalgebra::Vector3;
 use rand::RngExt;
 use sdl2::mixer::{AUDIO_S16LSB, Channel, Chunk, DEFAULT_CHANNELS, InitFlag, Sdl2MixerContext};
 use sdl2::{self, AudioSubsystem, Sdl};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
-use crate::constants::{DEFAULT_AUDIO_VOLUME, MAX_AUDIO_CHANNEL_COUNT, MAX_AUDIO_VOLUME};
+use crate::constants::{
+    AUDIO_3D_DEDUP_CELL_SIZE, DEFAULT_AUDIO_3D_MAX_DISTANCE, DEFAULT_AUDIO_3D_MIN_DISTANCE, DEFAULT_AUDIO_VOLUME,
+    MAX_AUDIO_CHANNEL_COUNT, MAX_AUDIO_VOLUME,
+};
 use crate::core::engine_service_locator::get_engine_resources_mut;
 use crate::resource::resource::ResourceData;
 use crate::utilities::system::{RcRefCell, newRcRefCell};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioLoop {
     ONCE,
     SOME(i32),
     LOOP,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioSpatialData {
+    pub _world_position: Vector3<f32>,
+    pub _min_distance: f32,
+    pub _max_distance: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioListener3D {
+    pub _position: Vector3<f32>,
+    pub _front: Vector3<f32>,
+    pub _right: Vector3<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpatialAttenuation {
+    pub _angle: i16,
+    pub _distance: u8,
+    pub _is_culled: bool,
+}
+
+impl Default for AudioListener3D {
+    fn default() -> Self {
+        Self {
+            _position: Vector3::zeros(),
+            _front: Vector3::new(0.0, 0.0, 1.0),
+            _right: Vector3::new(1.0, 0.0, 0.0),
+        }
+    }
+}
+
+impl AudioListener3D {
+    pub fn set_transform(&mut self, position: &Vector3<f32>, front: &Vector3<f32>, right: &Vector3<f32>) {
+        self._position.copy_from(position);
+        let front_norm = front.norm();
+        if front_norm > f32::EPSILON {
+            self._front = front / front_norm;
+        }
+        let right_norm = right.norm();
+        if right_norm > f32::EPSILON {
+            self._right = right / right_norm;
+        }
+    }
+
+    pub fn compute_spatial_attenuation(
+        &self,
+        source_position: &Vector3<f32>,
+        min_distance: f32,
+        max_distance: f32,
+    ) -> SpatialAttenuation {
+        let to_source = source_position - self._position;
+        let distance = to_source.norm();
+        let min_dist = min_distance.max(0.0);
+        let max_dist = max_distance.max(min_dist + 0.001);
+
+        if distance >= max_dist {
+            return SpatialAttenuation {
+                _angle: 0,
+                _distance: 255,
+                _is_culled: true,
+            };
+        }
+
+        let sdl_distance = if distance <= min_dist {
+            0
+        } else {
+            let ratio = ((distance - min_dist) / (max_dist - min_dist)).clamp(0.0, 1.0);
+            (ratio * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+
+        // Compute azimuth angle in SDL_mixer convention: 0 = front, 90 = right, 180 = back, 270 = left
+        let front_dot = to_source.dot(&self._front);
+        let right_dot = to_source.dot(&self._right);
+        let horizontal_len_sq = front_dot * front_dot + right_dot * right_dot;
+        let angle = if horizontal_len_sq <= 1e-6 {
+            0
+        } else {
+            (right_dot.atan2(front_dot).to_degrees().rem_euclid(360.0).round() as i16) % 360
+        };
+
+        SpatialAttenuation {
+            _angle: angle,
+            _distance: sdl_distance,
+            _is_culled: false,
+        }
+    }
 }
 
 pub struct AudioData {
@@ -37,6 +131,7 @@ pub struct AudioInstance {
     pub _audio_data: RcRefCell<AudioData>,
     pub _channel: Result<Channel, String>,
     pub _volume: Option<f32>,
+    pub _spatial: Option<AudioSpatialData>,
 }
 
 pub struct AudioManager {
@@ -48,6 +143,7 @@ pub struct AudioManager {
     pub _audio_subsystem: AudioSubsystem,
     pub _mixer_context: Sdl2MixerContext,
     pub _volume: i32,
+    pub _listener: AudioListener3D,
 }
 
 // impl fmt::Debug for AudioData {
@@ -79,6 +175,7 @@ impl AudioInstance {
         audio_data: &RcRefCell<AudioData>,
         audio_loop: AudioLoop,
         audio_volume: Option<f32>,
+        spatial: Option<AudioSpatialData>,
     ) -> RcRefCell<AudioInstance> {
         let audio_loop = match audio_loop {
             AudioLoop::ONCE => 0,
@@ -91,6 +188,7 @@ impl AudioInstance {
             _audio_data: audio_data.clone(),
             _channel: Channel::all().play(chunk, audio_loop),
             _volume: audio_volume,
+            _spatial: spatial,
         })
     }
 }
@@ -136,7 +234,16 @@ impl AudioManager {
             _audio_subsystem: audio_subsystem,
             _mixer_context: mixer_context,
             _volume: DEFAULT_AUDIO_VOLUME,
+            _listener: AudioListener3D::default(),
         })
+    }
+
+    pub fn set_listener(&mut self, position: &Vector3<f32>, front: &Vector3<f32>, right: &Vector3<f32>) {
+        self._listener.set_transform(position, front, right);
+    }
+
+    pub fn get_listener(&self) -> &AudioListener3D {
+        &self._listener
     }
 
     pub fn initialize_audio_manager(&mut self) {
@@ -155,19 +262,88 @@ impl AudioManager {
         self._played_audio_names_per_frame.clear();
     }
 
+    fn apply_channel_volume_and_spatial(
+        &self,
+        channel: Channel,
+        volume: Option<f32>,
+        spatial: Option<AudioSpatialData>,
+    ) {
+        let instance_volume = volume.unwrap_or(1.0);
+        if let Some(spatial_data) = spatial {
+            let attenuation = self._listener.compute_spatial_attenuation(
+                &spatial_data._world_position,
+                spatial_data._min_distance,
+                spatial_data._max_distance,
+            );
+            let _ = channel.set_position(attenuation._angle, attenuation._distance);
+            let target_volume = if attenuation._is_culled {
+                0
+            } else {
+                (self._volume as f32 * instance_volume) as i32
+            };
+            channel.set_volume(target_volume);
+        } else {
+            // Clear any leftover 3D spatial effect from a previous occupant of this reused channel.
+            let _ = channel.unset_position();
+            channel.set_volume((self._volume as f32 * instance_volume) as i32);
+        }
+    }
+
     fn register_audio_instance(&mut self, audio_instance: &RcRefCell<AudioInstance>, volume: Option<f32>) {
-        match audio_instance.borrow()._channel {
-            Ok(channel) => {
-                channel.set_volume(if volume.is_some() {
-                    (self._volume as f32 * volume.unwrap()) as i32
-                } else {
-                    self._volume
-                });
-                let Channel(channel_num) = channel;
-                self._audio_instances.insert(channel_num, audio_instance.clone())
-            }
-            _ => None,
+        let (channel_result, spatial) = {
+            let borrowed = audio_instance.borrow();
+            (borrowed._channel.clone(), borrowed._spatial)
         };
+        if let Ok(channel) = channel_result {
+            self.apply_channel_volume_and_spatial(channel, volume, spatial);
+            let Channel(channel_num) = channel;
+            self._audio_instances.insert(channel_num, audio_instance.clone());
+        }
+    }
+
+    fn make_dedup_key(audio_name: &str, spatial: Option<AudioSpatialData>) -> String {
+        if let Some(spatial_data) = spatial {
+            let cx = (spatial_data._world_position.x / AUDIO_3D_DEDUP_CELL_SIZE).floor() as i32;
+            let cz = (spatial_data._world_position.z / AUDIO_3D_DEDUP_CELL_SIZE).floor() as i32;
+            format!("{}@{},{}", audio_name, cx, cz)
+        } else {
+            audio_name.to_string()
+        }
+    }
+
+    fn play_audio_data_internal(
+        &mut self,
+        audio_data: &RcRefCell<AudioData>,
+        audio_loop: AudioLoop,
+        audio_volume: Option<f32>,
+        spatial: Option<AudioSpatialData>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        if let Some(spatial_data) = spatial {
+            let is_oneshot = matches!(audio_loop, AudioLoop::ONCE);
+            if is_oneshot {
+                let attenuation = self._listener.compute_spatial_attenuation(
+                    &spatial_data._world_position,
+                    spatial_data._min_distance,
+                    spatial_data._max_distance,
+                );
+                if attenuation._is_culled {
+                    return None;
+                }
+            }
+        }
+
+        let dedup_key = {
+            let audio_name = &audio_data.borrow()._audio_name;
+            Self::make_dedup_key(audio_name, spatial)
+        };
+        if self._played_audio_names_per_frame.contains(&dedup_key) {
+            return None;
+        }
+        self._played_audio_names_per_frame.insert(dedup_key);
+
+        let audio_instance = AudioInstance::play_audio_instance(audio_data, audio_loop, audio_volume, spatial);
+        self.register_audio_instance(&audio_instance, audio_volume);
+        Some(audio_instance)
     }
 
     pub fn play_audio_data(
@@ -176,15 +352,24 @@ impl AudioManager {
         audio_loop: AudioLoop,
         audio_volume: Option<f32>,
     ) -> Option<RcRefCell<AudioInstance>> {
-        let audio_name = &audio_data.borrow()._audio_name;
-        if self._played_audio_names_per_frame.contains(audio_name) {
-            return None;
-        }
-        self._played_audio_names_per_frame.insert(audio_name.clone());
+        self.play_audio_data_internal(audio_data, audio_loop, audio_volume, None)
+    }
 
-        let audio_instance = AudioInstance::play_audio_instance(audio_data, audio_loop, audio_volume);
-        self.register_audio_instance(&audio_instance, audio_volume);
-        Some(audio_instance)
+    pub fn play_audio_data_3d(
+        &mut self,
+        audio_data: &RcRefCell<AudioData>,
+        audio_loop: AudioLoop,
+        audio_volume: Option<f32>,
+        world_position: &Vector3<f32>,
+        min_distance: Option<f32>,
+        max_distance: Option<f32>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        let spatial = AudioSpatialData {
+            _world_position: *world_position,
+            _min_distance: min_distance.unwrap_or(DEFAULT_AUDIO_3D_MIN_DISTANCE),
+            _max_distance: max_distance.unwrap_or(DEFAULT_AUDIO_3D_MAX_DISTANCE),
+        };
+        self.play_audio_data_internal(audio_data, audio_loop, audio_volume, Some(spatial))
     }
 
     pub fn play_audio(
@@ -196,6 +381,29 @@ impl AudioManager {
         let engine_resources = get_engine_resources_mut();
         if let ResourceData::Audio(audio_data) = engine_resources.get_audio_data(audio_name) {
             return self.play_audio_data(&audio_data, audio_loop, audio_volume);
+        }
+        None
+    }
+
+    pub fn play_audio_3d(
+        &mut self,
+        audio_name: &str,
+        audio_loop: AudioLoop,
+        audio_volume: Option<f32>,
+        world_position: &Vector3<f32>,
+        min_distance: Option<f32>,
+        max_distance: Option<f32>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        let engine_resources = get_engine_resources_mut();
+        if let ResourceData::Audio(audio_data) = engine_resources.get_audio_data(audio_name) {
+            return self.play_audio_data_3d(
+                &audio_data,
+                audio_loop,
+                audio_volume,
+                world_position,
+                min_distance,
+                max_distance,
+            );
         }
         None
     }
@@ -213,19 +421,71 @@ impl AudioManager {
         None
     }
 
+    pub fn play_audio_bank_3d(
+        &mut self,
+        audio_name_bank: &str,
+        audio_loop: AudioLoop,
+        audio_volume: Option<f32>,
+        world_position: &Vector3<f32>,
+        min_distance: Option<f32>,
+        max_distance: Option<f32>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        let engine_resources = get_engine_resources_mut();
+        if let ResourceData::AudioBank(audio_bank_data) = engine_resources.get_audio_bank_data(audio_name_bank) {
+            return self.play_audio_bank_data_3d(
+                &audio_bank_data,
+                audio_loop,
+                audio_volume,
+                world_position,
+                min_distance,
+                max_distance,
+            );
+        }
+        None
+    }
+
+    fn pick_audio_data_from_bank(audio_bank_data: &RcRefCell<AudioBankData>) -> Option<RcRefCell<AudioData>> {
+        let bank = audio_bank_data.borrow();
+        let audio_data_count = bank._audio_data_list.len() as u32;
+        if 0 < audio_data_count {
+            let mut rng = rand::rng();
+            let n: u32 = rng.random();
+            let audio_data_index: u32 = if 1 < audio_data_count { n % audio_data_count } else { 0 };
+            return Some(bank._audio_data_list[audio_data_index as usize].clone());
+        }
+        None
+    }
+
     pub fn play_audio_bank_data(
         &mut self,
         audio_bank_data: &RcRefCell<AudioBankData>,
         audio_loop: AudioLoop,
         audio_volume: Option<f32>,
     ) -> Option<RcRefCell<AudioInstance>> {
-        let audio_data_count = audio_bank_data.borrow()._audio_data_list.len() as u32;
-        if 0 < audio_data_count {
-            let mut rng = rand::rng();
-            let n: u32 = rng.random();
-            let audio_data_index: u32 = if 1 < audio_data_count { n % audio_data_count } else { 0 };
-            let audio_data = audio_bank_data.borrow()._audio_data_list[audio_data_index as usize].clone();
+        if let Some(audio_data) = Self::pick_audio_data_from_bank(audio_bank_data) {
             return self.play_audio_data(&audio_data, audio_loop, audio_volume);
+        }
+        None
+    }
+
+    pub fn play_audio_bank_data_3d(
+        &mut self,
+        audio_bank_data: &RcRefCell<AudioBankData>,
+        audio_loop: AudioLoop,
+        audio_volume: Option<f32>,
+        world_position: &Vector3<f32>,
+        min_distance: Option<f32>,
+        max_distance: Option<f32>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        if let Some(audio_data) = Self::pick_audio_data_from_bank(audio_bank_data) {
+            return self.play_audio_data_3d(
+                &audio_data,
+                audio_loop,
+                audio_volume,
+                world_position,
+                min_distance,
+                max_distance,
+            );
         }
         None
     }
@@ -242,6 +502,47 @@ impl AudioManager {
                 self.play_audio_bank_data(audio_bank_data, audio_loop, audio_volume)
             }
             _ => None,
+        }
+    }
+
+    pub fn play_audio_resource_data_3d(
+        &mut self,
+        audio_resource_data: &ResourceData,
+        audio_loop: AudioLoop,
+        audio_volume: Option<f32>,
+        world_position: &Vector3<f32>,
+        min_distance: Option<f32>,
+        max_distance: Option<f32>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        match audio_resource_data {
+            ResourceData::Audio(audio_data) => self.play_audio_data_3d(
+                audio_data,
+                audio_loop,
+                audio_volume,
+                world_position,
+                min_distance,
+                max_distance,
+            ),
+            ResourceData::AudioBank(audio_bank_data) => self.play_audio_bank_data_3d(
+                audio_bank_data,
+                audio_loop,
+                audio_volume,
+                world_position,
+                min_distance,
+                max_distance,
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn set_audio_instance_position(
+        &self,
+        audio_instance: &RcRefCell<AudioInstance>,
+        world_position: &Vector3<f32>,
+    ) {
+        let mut borrowed = audio_instance.borrow_mut();
+        if let Some(spatial) = borrowed._spatial.as_mut() {
+            spatial._world_position.copy_from(world_position);
         }
     }
 
@@ -277,11 +578,18 @@ impl AudioManager {
         self._bgm_audio_instance = None;
     }
 
+    fn is_owned_channel(&self, channel: Channel, audio_instance: &RcRefCell<AudioInstance>) -> bool {
+        let Channel(ch) = channel;
+        self._audio_instances.get(&ch).is_some_and(|registered| Rc::ptr_eq(registered, audio_instance))
+    }
+
     pub fn set_bgm_volume(&mut self, volume: f32) {
         self._bgm_volume = Some(volume);
         if let Some(audio_instance) = self._bgm_audio_instance.as_ref() {
             let audio_instance_borrow = audio_instance.borrow();
-            if let Ok(channel) = audio_instance_borrow._channel.as_ref() {
+            if let Ok(channel) = audio_instance_borrow._channel.as_ref()
+                && self.is_owned_channel(*channel, audio_instance)
+            {
                 let instance_volume = audio_instance_borrow._volume.unwrap_or(1.0);
                 channel.set_volume((MAX_AUDIO_VOLUME as f32 * volume * instance_volume) as i32);
             }
@@ -290,10 +598,10 @@ impl AudioManager {
 
     pub fn set_volume(&mut self, volume: i32) {
         self._volume = volume;
-        let bgm_channel_num = self
-            ._bgm_audio_instance
-            .as_ref()
-            .and_then(|bgm| bgm.borrow()._channel.as_ref().ok().map(|Channel(ch)| *ch));
+        let bgm_channel_num = self._bgm_audio_instance.as_ref().and_then(|bgm| {
+            let borrowed = bgm.borrow();
+            borrowed._channel.as_ref().ok().filter(|&&ch| self.is_owned_channel(ch, bgm)).map(|Channel(ch)| *ch)
+        });
         for (channel_num, audio_instance) in self._audio_instances.iter() {
             if Some(*channel_num) == bgm_channel_num {
                 continue;
@@ -301,8 +609,11 @@ impl AudioManager {
             let audio_instance_borrow = audio_instance.borrow();
             if let Ok(channel) = audio_instance_borrow._channel.as_ref() {
                 if channel.is_playing() {
-                    let instance_volume = audio_instance_borrow._volume.unwrap_or(1.0);
-                    channel.set_volume((self._volume as f32 * instance_volume) as i32);
+                    self.apply_channel_volume_and_spatial(
+                        *channel,
+                        audio_instance_borrow._volume,
+                        audio_instance_borrow._spatial,
+                    );
                 }
             }
         }
@@ -310,24 +621,31 @@ impl AudioManager {
 
     pub fn stop_audio_instance(&self, audio_instance: &RcRefCell<AudioInstance>) {
         let audio_instance_borrow = audio_instance.borrow();
-        if let Ok(channel) = audio_instance_borrow._channel {
-            channel.halt()
+        if let Ok(channel) = audio_instance_borrow._channel
+            && self.is_owned_channel(channel, audio_instance)
+        {
+            channel.halt();
         }
     }
 
     pub fn is_playing_audio_instance(&self, audio_instance: &RcRefCell<AudioInstance>) -> bool {
         let audio_instance_borrow = audio_instance.borrow();
         if let Ok(channel) = audio_instance_borrow._channel.as_ref() {
-            return channel.is_playing();
+            return self.is_owned_channel(*channel, audio_instance) && channel.is_playing();
         }
         false
     }
 
     pub fn set_audio_instance_volume(&self, audio_instance: &RcRefCell<AudioInstance>, volume: f32) {
-        let mut audio_instance_borrow = audio_instance.borrow_mut();
-        audio_instance_borrow._volume = Some(volume);
-        if let Ok(channel) = audio_instance_borrow._channel.as_ref() {
-            channel.set_volume((self._volume as f32 * volume) as i32);
+        let (channel_result, spatial) = {
+            let mut audio_instance_borrow = audio_instance.borrow_mut();
+            audio_instance_borrow._volume = Some(volume);
+            (audio_instance_borrow._channel.clone(), audio_instance_borrow._spatial)
+        };
+        if let Ok(channel) = channel_result
+            && self.is_owned_channel(channel, audio_instance)
+        {
+            self.apply_channel_volume_and_spatial(channel, Some(volume), spatial);
         }
     }
 
@@ -352,12 +670,18 @@ impl AudioManager {
             }
         }
 
+        let bgm_channel_num = self
+            ._bgm_audio_instance
+            .as_ref()
+            .and_then(|bgm| bgm.borrow()._channel.as_ref().ok().map(|Channel(ch)| *ch));
         let mut remove_audio_instances: Vec<i32> = Vec::new();
         for (key, audio) in self._audio_instances.iter() {
-            let channel = &audio.borrow()._channel;
-            if let Ok(channel) = channel.as_ref() {
+            let borrowed = audio.borrow();
+            if let Ok(channel) = borrowed._channel.as_ref() {
                 if false == channel.is_playing() {
                     remove_audio_instances.push(*key);
+                } else if Some(*key) != bgm_channel_num && borrowed._spatial.is_some() {
+                    self.apply_channel_volume_and_spatial(*channel, borrowed._volume, borrowed._spatial);
                 }
             }
         }
@@ -365,5 +689,65 @@ impl AudioManager {
         for key in remove_audio_instances.iter() {
             self._audio_instances.remove(key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_audio_listener_3d_azimuth_and_distance() {
+        let mut listener = AudioListener3D::default();
+        listener.set_transform(
+            &Vector3::new(0.0, 2.0, 0.0),
+            &Vector3::new(0.0, 0.0, 1.0),
+            &Vector3::new(1.0, 0.0, 0.0),
+        );
+
+        // Directly in front within min_distance
+        let front = listener.compute_spatial_attenuation(&Vector3::new(0.0, 2.0, 5.0), 10.0, 50.0);
+        assert_eq!(front._angle, 0);
+        assert_eq!(front._distance, 0);
+        assert!(!front._is_culled);
+
+        // Directly right at midpoint (distance 30 in [10, 50] => ratio 0.5 => ~128)
+        let right = listener.compute_spatial_attenuation(&Vector3::new(30.0, 2.0, 0.0), 10.0, 50.0);
+        assert_eq!(right._angle, 90);
+        assert!((right._distance as i32 - 128).abs() <= 1);
+        assert!(!right._is_culled);
+
+        // Directly behind
+        let back = listener.compute_spatial_attenuation(&Vector3::new(0.0, 2.0, -20.0), 10.0, 50.0);
+        assert_eq!(back._angle, 180);
+        assert!(!back._is_culled);
+
+        // Directly left
+        let left = listener.compute_spatial_attenuation(&Vector3::new(-20.0, 2.0, 0.0), 10.0, 50.0);
+        assert_eq!(left._angle, 270);
+        assert!(!left._is_culled);
+
+        // Beyond max_distance -> culled
+        let far = listener.compute_spatial_attenuation(&Vector3::new(0.0, 2.0, 55.0), 10.0, 50.0);
+        assert!(far._is_culled);
+        assert_eq!(far._distance, 255);
+    }
+
+    #[test]
+    fn test_spatial_dedup_key_separates_distant_sources() {
+        let s1 = AudioSpatialData {
+            _world_position: Vector3::new(1.0, 0.0, 1.0),
+            _min_distance: 10.0,
+            _max_distance: 45.0,
+        };
+        let s2 = AudioSpatialData {
+            _world_position: Vector3::new(20.0, 0.0, 1.0),
+            _min_distance: 10.0,
+            _max_distance: 45.0,
+        };
+        let k1 = AudioManager::make_dedup_key("footstep", Some(s1));
+        let k2 = AudioManager::make_dedup_key("footstep", Some(s2));
+        assert_ne!(k1, k2);
+        assert_eq!(AudioManager::make_dedup_key("bgm", None), "bgm");
     }
 }

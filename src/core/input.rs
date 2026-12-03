@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use crate::constants::JOYSTICK_SENSOR_DEAD_ZONE;
 use nalgebra::Vector2;
-use sdl2::Sdl;
 use sdl2::controller::{Axis, Button, GameController};
+use sdl2::{GameControllerSubsystem, Sdl};
 use winit::keyboard::KeyCode;
 
 pub type KeyMap = HashMap<KeyCode, bool>;
@@ -94,7 +94,9 @@ pub struct JoystickInputData {
     pub _btn_guide: ButtonState,
     pub _is_any_button_pressed: bool,
     pub _is_any_button_hold: bool,
-    pub _game_controller: Option<GameController>,
+    pub _game_controller_subsystem: Option<GameControllerSubsystem>,
+    pub _game_controllers: HashMap<u32, GameController>,
+    pub _active_controller_id: Option<u32>,
 }
 
 // Implementation
@@ -337,39 +339,65 @@ impl KeyboardInputData {
 
 // Joystick Input Data
 impl JoystickInputData {
-    pub fn create_joystick_input_data(sdl: &Sdl) -> Box<JoystickInputData> {
-        let game_controller_subsystem = sdl.game_controller().expect("failed to game_controller.");
-        let available_joystick_count = game_controller_subsystem
-            .num_joysticks()
-            .map_err(|e| format!("can't enumerate joysticks: {}", e))
-            .expect("failed to get num joysticks.");
-        log::info!("{} joysticks available", available_joystick_count);
-
-        let joystick: Option<GameController> = (0..available_joystick_count).find_map(|id| {
-            if false == game_controller_subsystem.is_game_controller(id) {
-                log::info!("{} is not a game controller", id);
-                return None;
-            }
-
-            log::info!("Attempting to open controller {}", id);
-
-            match game_controller_subsystem.open(id) {
-                Ok(c) => {
-                    // We managed to find and open a game controller,
-                    // exit the loop
-                    log::info!("Success: opened \"{}\"", c.name());
-                    Some(c)
-                }
-                Err(e) => {
-                    log::info!("failed: {:?}", e);
-                    None
-                }
-            }
-        });
-
-        if let Some(joystick_controller) = &joystick {
-            log::info!("Controller mapping: {}", joystick_controller.mapping());
+    fn open_controller_by_index(subsystem: &GameControllerSubsystem, device_index: u32) -> Option<GameController> {
+        if !subsystem.is_game_controller(device_index) {
+            log::info!("{} is not a game controller", device_index);
+            return None;
         }
+
+        log::info!("Attempting to open controller {}", device_index);
+        match subsystem.open(device_index) {
+            Ok(controller) => {
+                log::info!(
+                    "Success: opened \"{}\" (instance_id: {}, mapping: {})",
+                    controller.name(),
+                    controller.instance_id(),
+                    controller.mapping()
+                );
+                Some(controller)
+            }
+            Err(e) => {
+                log::info!("failed to open controller {}: {:?}", device_index, e);
+                None
+            }
+        }
+    }
+
+    fn open_all_available_controllers(
+        subsystem: &GameControllerSubsystem,
+    ) -> (HashMap<u32, GameController>, Option<u32>) {
+        let available_joystick_count = match subsystem.num_joysticks() {
+            Ok(count) => count,
+            Err(e) => {
+                log::warn!("can't enumerate joysticks: {}", e);
+                return (HashMap::new(), None);
+            }
+        };
+        log::info!("{} joysticks available", available_joystick_count);
+        let mut controllers = HashMap::new();
+        let mut active_id = None;
+        for id in 0..available_joystick_count {
+            if let Some(controller) = Self::open_controller_by_index(subsystem, id) {
+                let instance_id = controller.instance_id();
+                if active_id.is_none() {
+                    active_id = Some(instance_id);
+                }
+                controllers.insert(instance_id, controller);
+            }
+        }
+        (controllers, active_id)
+    }
+
+    pub fn create_joystick_input_data(sdl: &Sdl) -> Box<JoystickInputData> {
+        let game_controller_subsystem = match sdl.game_controller() {
+            Ok(subsystem) => Some(subsystem),
+            Err(e) => {
+                log::warn!("failed to initialize SDL game_controller subsystem: {}", e);
+                None
+            }
+        };
+        let (controllers, active_id) =
+            game_controller_subsystem.as_ref().map(Self::open_all_available_controllers).unwrap_or_default();
 
         Box::new(JoystickInputData {
             _stick_left_direction: Vector2::zeros(),
@@ -395,8 +423,84 @@ impl JoystickInputData {
             _btn_guide: ButtonState::None,
             _is_any_button_pressed: false,
             _is_any_button_hold: false,
-            _game_controller: joystick,
+            _game_controller_subsystem: game_controller_subsystem,
+            _game_controllers: controllers,
+            _active_controller_id: active_id,
         })
+    }
+
+    pub fn clear_all_input_states(&mut self) {
+        self._stick_left_direction = Vector2::zeros();
+        self._stick_right_direction = Vector2::zeros();
+        self._btn_left_stick = ButtonState::None;
+        self._btn_right_stick = ButtonState::None;
+        self._btn_left = ButtonState::None;
+        self._btn_right = ButtonState::None;
+        self._btn_up = ButtonState::None;
+        self._btn_down = ButtonState::None;
+        self._btn_a = ButtonState::None;
+        self._btn_b = ButtonState::None;
+        self._btn_x = ButtonState::None;
+        self._btn_y = ButtonState::None;
+        self._btn_left_shoulder = ButtonState::None;
+        self._btn_left_trigger = ButtonState::None;
+        self._btn_left_trigger_value = 0;
+        self._btn_right_shoulder = ButtonState::None;
+        self._btn_right_trigger = ButtonState::None;
+        self._btn_right_trigger_value = 0;
+        self._btn_back = ButtonState::None;
+        self._btn_start = ButtonState::None;
+        self._btn_guide = ButtonState::None;
+        self._is_any_button_pressed = false;
+        self._is_any_button_hold = false;
+    }
+
+    pub fn is_active_controller(&self, instance_id: u32) -> bool {
+        self._active_controller_id == Some(instance_id)
+    }
+
+    pub fn activate_controller_on_input(&mut self, instance_id: u32) -> bool {
+        if !self._game_controllers.contains_key(&instance_id) {
+            return false;
+        }
+        if self._active_controller_id != Some(instance_id) {
+            self.clear_all_input_states();
+            self._active_controller_id = Some(instance_id);
+        }
+        true
+    }
+
+    pub fn on_controller_device_added(&mut self, device_index: u32) -> bool {
+        let Some(subsystem) = self._game_controller_subsystem.as_ref() else {
+            return false;
+        };
+        let Some(controller) = Self::open_controller_by_index(subsystem, device_index) else {
+            return false;
+        };
+        let instance_id = controller.instance_id();
+        if self._game_controllers.contains_key(&instance_id) {
+            return false;
+        }
+        self.clear_all_input_states();
+        self._game_controllers.insert(instance_id, controller);
+        self._active_controller_id = Some(instance_id);
+        true
+    }
+
+    pub fn on_controller_device_removed(&mut self, instance_id: u32) -> bool {
+        let Some(controller) = self._game_controllers.remove(&instance_id) else {
+            return false;
+        };
+        log::info!(
+            "Game controller disconnected: \"{}\" (instance_id: {})",
+            controller.name(),
+            controller.instance_id()
+        );
+        if self._active_controller_id == Some(instance_id) {
+            self.clear_all_input_states();
+            self._active_controller_id = self._game_controllers.keys().next().copied();
+        }
+        true
     }
 
     pub fn reset_button_state(button: &mut ButtonState) {
@@ -455,15 +559,15 @@ impl JoystickInputData {
     }
 
     pub fn has_game_controller(&self) -> bool {
-        self._game_controller.is_some()
+        !self._game_controllers.is_empty()
     }
 
     pub fn set_rumble(&mut self, low_frequency_rumble: u16, high_frequency_rumble: u16, duration_ms: u32) {
-        self._game_controller
-            .as_mut()
-            .unwrap()
-            .set_rumble(low_frequency_rumble, high_frequency_rumble, duration_ms)
-            .expect("")
+        if let Some(active_id) = self._active_controller_id
+            && let Some(controller) = self._game_controllers.get_mut(&active_id)
+        {
+            let _ = controller.set_rumble(low_frequency_rumble, high_frequency_rumble, duration_ms);
+        }
     }
 
     pub fn update_controller_axis_motion(&mut self, axis: Axis, value: i16) {
@@ -583,5 +687,55 @@ mod tests {
         mouse.update_mouse_move_f64(&(0.4, -0.4), &window_size, true);
         assert_eq!(mouse._mouse_pos, Vector2::new(101, 99));
         assert_eq!(mouse._mouse_pos_delta, Vector2::new(1, -1));
+    }
+
+    #[test]
+    fn test_joystick_clear_and_disconnect_safety() {
+        let mut joystick = JoystickInputData {
+            _stick_left_direction: Vector2::new(12000, -15000),
+            _stick_right_direction: Vector2::new(8000, 9000),
+            _btn_left_stick: ButtonState::Hold,
+            _btn_right_stick: ButtonState::Pressed,
+            _btn_left: ButtonState::Hold,
+            _btn_right: ButtonState::None,
+            _btn_up: ButtonState::None,
+            _btn_down: ButtonState::None,
+            _btn_a: ButtonState::Hold,
+            _btn_b: ButtonState::Pressed,
+            _btn_x: ButtonState::Hold,
+            _btn_y: ButtonState::None,
+            _btn_left_shoulder: ButtonState::Hold,
+            _btn_left_trigger: ButtonState::Hold,
+            _btn_left_trigger_value: 20000,
+            _btn_right_shoulder: ButtonState::None,
+            _btn_right_trigger: ButtonState::Hold,
+            _btn_right_trigger_value: 30000,
+            _btn_back: ButtonState::None,
+            _btn_start: ButtonState::None,
+            _btn_guide: ButtonState::None,
+            _is_any_button_pressed: true,
+            _is_any_button_hold: true,
+            _game_controller_subsystem: None,
+            _game_controllers: HashMap::new(),
+            _active_controller_id: None,
+        };
+
+        // Must not panic when no controller is attached
+        joystick.set_rumble(1000, 1000, 100);
+        assert!(!joystick.is_active_controller(0));
+        assert!(!joystick.activate_controller_on_input(0));
+        assert!(!joystick.on_controller_device_added(0));
+        assert!(!joystick.on_controller_device_removed(0));
+
+        joystick.clear_all_input_states();
+        assert_eq!(joystick._stick_left_direction, Vector2::zeros());
+        assert_eq!(joystick._stick_right_direction, Vector2::zeros());
+        assert_eq!(joystick._btn_a, ButtonState::None);
+        assert_eq!(joystick._btn_b, ButtonState::None);
+        assert_eq!(joystick._btn_x, ButtonState::None);
+        assert_eq!(joystick._btn_left_trigger_value, 0);
+        assert_eq!(joystick._btn_right_trigger_value, 0);
+        assert!(!joystick._is_any_button_pressed);
+        assert!(!joystick._is_any_button_hold);
     }
 }
