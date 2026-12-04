@@ -127,13 +127,24 @@ void main()
     float center_depth = textureLod(texture_scene_depth, uv, 0.0).x;
     bool is_sky = (center_depth == 0.0);
 
-    // Analytical reprojection for sky & spherical cloud shell (eliminates zero-velocity ghosting and foreground dilation bleed)
-    vec3 eye_dir = normalize(vs_output.eye_ray);
+    // Camera position in Earth-centered km (consistent with render_atmosphere.frag)
     vec3 p_cam_raw = view_constants.CAMERA_POSITION.xyz * ATMOSPHERE_RATIO - atmosphere_constants.earth_center;
     float p_cam_raw_r = length(p_cam_raw);
     vec3 p_cam = (p_cam_raw_r < ATMOSPHERE.bottom_radius + 0.01)
         ? normalize(p_cam_raw_r > 0.001 ? p_cam_raw : vec3(0.0, 1.0, 0.0)) * (ATMOSPHERE.bottom_radius + 0.01)
         : p_cam_raw;
+    float cam_alt_km = max(0.0, length(p_cam) - ATMOSPHERE.bottom_radius);
+
+    // Ground-level foreground pixels only carry smooth precomputed sky LUT radiance (no jittered clouds),
+    // so skip temporal neighborhood/Catmull-Rom taps on the majority of the screen.
+    if (!is_sky && cam_alt_km < 0.5)
+    {
+        outColor = center_rgba;
+        return;
+    }
+
+    // Analytical reprojection for sky & spherical cloud shell (eliminates zero-velocity ghosting and foreground dilation bleed)
+    vec3 eye_dir = normalize(vs_output.eye_ray);
 
     float reproj_dist_m = 50000.0;
     if (!is_sky)
@@ -167,47 +178,53 @@ void main()
         return;
     }
 
-    // Class-matched 3x3 neighborhood statistics so foreground geometry does not pollute sky cloud AABB
-    vec3 m1 = vec3(0.0);
-    vec3 m2 = vec3(0.0);
-    float stat_count = 0.0;
+    // Class-matched 5-tap cross neighborhood statistics (reusing center tap) so foreground geometry does not pollute sky cloud AABB
+    vec3 center_ycocg = RGBToYCoCg(center_rgba.rgb);
+    vec3 m1 = center_ycocg;
+    vec3 m2 = center_ycocg * center_ycocg;
+    float stat_count = 1.0;
     float alpha_min = center_rgba.a;
     float alpha_max = center_rgba.a;
 
-    for (int y = -1; y <= 1; ++y)
+    const vec2 cross_offsets[4] = vec2[4](
+        vec2(-1.0,  0.0),
+        vec2( 1.0,  0.0),
+        vec2( 0.0, -1.0),
+        vec2( 0.0,  1.0)
+    );
+    for (int k = 0; k < 4; ++k)
     {
-        for (int x = -1; x <= 1; ++x)
+        vec2 tap_uv = clamp(uv + cross_offsets[k] * inv_tex_size, min_uv, max_uv);
+        float tap_depth = textureLod(texture_scene_depth, tap_uv, 0.0).x;
+        bool tap_is_sky = (tap_depth == 0.0);
+        if (tap_is_sky != is_sky)
         {
-            vec2 tap_uv = clamp(uv + vec2(x, y) * inv_tex_size, min_uv, max_uv);
-            float tap_depth = textureLod(texture_scene_depth, tap_uv, 0.0).x;
-            bool tap_is_sky = (tap_depth == 0.0);
-            if (tap_is_sky != is_sky && (x != 0 || y != 0))
-            {
-                continue;
-            }
-
-            vec4 tap_rgba = max(textureLod(texture_input, tap_uv, 0.0), vec4(0.0));
-            vec3 tap_rgb = min(tap_rgba.rgb, vec3(65000.0));
-            float tap_alpha = saturate(tap_rgba.a);
-
-            vec3 tap_ycocg = RGBToYCoCg(tap_rgb);
-            m1 += tap_ycocg;
-            m2 += tap_ycocg * tap_ycocg;
-            stat_count += 1.0;
-
-            alpha_min = min(alpha_min, tap_alpha);
-            alpha_max = max(alpha_max, tap_alpha);
+            continue;
         }
+
+        vec4 tap_rgba = max(textureLod(texture_input, tap_uv, 0.0), vec4(0.0));
+        vec3 tap_rgb = min(tap_rgba.rgb, vec3(65000.0));
+        float tap_alpha = saturate(tap_rgba.a);
+
+        vec3 tap_ycocg = RGBToYCoCg(tap_rgb);
+        m1 += tap_ycocg;
+        m2 += tap_ycocg * tap_ycocg;
+        stat_count += 1.0;
+
+        alpha_min = min(alpha_min, tap_alpha);
+        alpha_max = max(alpha_max, tap_alpha);
     }
 
     float inv_count = 1.0 / max(stat_count, 1.0);
     vec3 mu = m1 * inv_count;
     vec3 sigma = sqrt(max(m2 * inv_count - mu * mu, vec3(0.0)));
 
-    vec4 prev_rgba = SampleHistoryCatmullRom(prev_uv, tex_size, inv_tex_size);
+    float vel_px = length((uv - prev_uv) * tex_size);
+    vec4 prev_rgba = (vel_px < 0.05)
+        ? max(textureLod(texture_prev_resolve, prev_uv, 0.0), vec4(0.0))
+        : SampleHistoryCatmullRom(prev_uv, tex_size, inv_tex_size);
     prev_rgba.a = saturate(prev_rgba.a);
 
-    float vel_px = length((uv - prev_uv) * tex_size);
     float motion_factor = saturate(vel_px / 24.0);
     float gamma = mix(1.35, 0.90, motion_factor);
 
@@ -224,7 +241,7 @@ void main()
     float curr_blend = mix(0.09, 0.24, motion_factor);
     curr_blend = max(curr_blend, disocclusion * 0.42);
     // Reject history cleanly if current pixel is on a sky/foreground boundary with few same-class neighbors
-    if (stat_count < 4.0)
+    if (stat_count < 3.0)
     {
         curr_blend = max(curr_blend, 0.35);
     }

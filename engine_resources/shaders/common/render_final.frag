@@ -237,26 +237,27 @@ vec3 ComputeGodRays(vec2 texCoord)
     float aspect = scene_size.x / scene_size.y;
     float pixel_dist_to_light = length((texCoord - light_uv) * vec2(aspect, 1.0));
     float pixel_radial_falloff = exp(-pixel_dist_to_light * 0.85);
-    if (pixel_radial_falloff <= 0.01)
+
+    // Fade shafts smoothly to 0 before MAX_RAY_UV so the ray clamp never forms a circular dotted ring
+    vec2 delta_to_light = light_uv - texCoord;
+    float ray_len = length(delta_to_light);
+    const float MAX_RAY_UV = 0.78;
+    float ray_len_fade = 1.0 - smoothstep(MAX_RAY_UV * 0.45, MAX_RAY_UV, ray_len);
+    float radial_env = saturate((pixel_radial_falloff - 0.01) / 0.99) * ray_len_fade;
+    if (radial_env <= 0.002)
     {
         return vec3(0.0);
     }
 
-    // Clamp radial march length so off-screen light positions still cast soft edge shafts
-    vec2 delta_to_light = light_uv - texCoord;
-    float ray_len = length(delta_to_light);
-    const float MAX_RAY_UV = 0.78;
-    if (ray_len > MAX_RAY_UV)
-    {
-        delta_to_light *= (MAX_RAY_UV / ray_len);
-    }
-
-    const int SHAFT_SAMPLES = 20;
-    const float DENSITY = 0.94;
-    const float DECAY = 0.94;
+    const int SHAFT_SAMPLES = 24;
+    const float DENSITY = 0.92;
+    const float DECAY = 0.945;
     vec2 step_uv = (delta_to_light * DENSITY) / float(SHAFT_SAMPLES);
     float jitter = interleaved_gradient_noise(ivec2(gl_FragCoord.xy));
     vec2 sample_uv = texCoord + step_uv * jitter;
+
+    bool is_foreground = (textureLod(textureSceneDepth, texCoord, 0.0).x > 0.00001);
+    float shaft_mip = min(3.0, float(max(textureQueryLevels(textureSceneColor) - 1, 0)));
 
     float illumination_decay = 1.0;
     vec3 shaft_accum = vec3(0.0);
@@ -273,13 +274,16 @@ vec3 ComputeGodRays(vec2 texCoord)
         // Reverse-Z: sky has depth == 0.0
         if (d <= 0.00001)
         {
-            vec3 sky_sample = clamp(textureLod(textureSceneColor, sample_uv, 1.5).rgb, vec3(0.0), vec3(12.0));
+            // Sample coarser mip and cap HDR spikes so small Sun disc does not alias into speckled arcs
+            vec3 sky_sample = clamp(textureLod(textureSceneColor, sample_uv, shaft_mip).rgb, vec3(0.0), vec3(4.0));
             float sample_luma = get_luminance(sky_sample);
             float excess = max(sample_luma - sky_threshold, 0.0) / max(sample_luma, 1e-4);
             float sample_dist = length((sample_uv - light_uv) * vec2(aspect, 1.0));
             float sun_radial = exp(-sample_dist * 2.2) * 0.75 + exp(-sample_dist * 0.9) * 0.25;
             vec2 edge_fade = smoothstep(vec2(0.0), vec2(0.08), sample_uv) * smoothstep(vec2(1.0), vec2(0.92), sample_uv);
-            shaft_accum += (sky_sample * excess) * sun_radial * illumination_decay * edge_fade.x * edge_fade.y;
+            // Soft ramp on foreground pixels avoids dumping full-weight sky glow onto backlit object silhouettes
+            float fg_ramp = is_foreground ? smoothstep(0.0, 3.0, float(i)) : 1.0;
+            shaft_accum += (sky_sample * excess) * sun_radial * illumination_decay * edge_fade.x * edge_fade.y * fg_ramp;
         }
         illumination_decay *= DECAY;
         sample_uv += step_uv;
@@ -288,8 +292,8 @@ vec3 ComputeGodRays(vec2 texCoord)
     vec3 shaft_tint = is_moon_shaft
         ? mix(vec3(0.72, 0.84, 1.0), normalize(max(scene_constants.MOON_LIGHT_COLOR, vec3(0.1))) * 1.35, 0.45)
         : mix(vec3(1.0, 0.94, 0.82), normalize(max(light_data.LIGHT_COLOR, vec3(0.1))) * 1.4, 0.35);
-    float shaft_strength = is_moon_shaft ? 0.48 : 0.62;
-    return (shaft_accum / float(SHAFT_SAMPLES)) * shaft_tint * angle_weight * pixel_radial_falloff * shaft_strength;
+    float shaft_strength = is_moon_shaft ? 0.56 : 0.72;
+    return (shaft_accum / float(SHAFT_SAMPLES)) * shaft_tint * angle_weight * radial_env * shaft_strength;
 }
 
 // Center-weighted Auto-Exposure (Eye Adaptation) using pre-downsampled SceneColor mip chain

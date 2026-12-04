@@ -111,6 +111,13 @@ impl AsyncTextureData {
             ));
         }
 
+        let (image_format, image_data) = EngineResources::maybe_quantize_3d_noise_to_r8_unorm(
+            texture_name,
+            image_view_type,
+            image_format,
+            image_data,
+        );
+
         Ok(AsyncTextureData {
             _texture_name: texture_name.to_string(),
             _image_width: image_width as u32,

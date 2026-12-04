@@ -10,6 +10,7 @@
 #include "render_atmosphere_common.glsl"
 
 layout(constant_id = 0) const uint SPEC_RENDER_OPTION = 0xffffffffu;
+const uint ATM_QUALITY_TIER = (SPEC_RENDER_OPTION >> 28u) & 3u;
 
 layout(location = 0) in VERTEX_OUTPUT vs_output;
 
@@ -55,6 +56,20 @@ float cloud_height_profile(float height_ratio, float coverage)
     return bottom_round * top_taper;
 }
 
+// Low-frequency 2D macro weather modulation (~22 km cells) breaks periodic 3D tiling across the sky dome.
+// Evaluated once per primary raymarch step and reused across the entire light march.
+float compute_local_coverage(vec2 pos_xz_m, vec2 wind_offset_xz, float cov_param)
+{
+    vec2 weather_pos = (pos_xz_m + wind_offset_xz * 0.45) * 0.000045;
+    float macro_w = value_noise_2d(weather_pos);
+    if (ATM_QUALITY_TIER >= 2u)
+    {
+        macro_w = macro_w * 0.65 + value_noise_2d(weather_pos * 2.13 + vec2(17.4, 9.2)) * 0.35;
+    }
+    float cov_env = smoothstep(0.02, 0.20, cov_param) * (1.0 - smoothstep(0.82, 0.98, cov_param));
+    return saturate(cov_param + (macro_w - 0.5) * 0.28 * cov_env);
+}
+
 float get_cloud_density_ground(
     vec3 cloud_scale,
     vec3 noise_scale,
@@ -64,7 +79,9 @@ float get_cloud_density_ground(
     vec2 wind_dir,
     vec2 wind_offset_xz,
     float rain_intensity,
-    bool sample_detail
+    float local_coverage,
+    bool sample_detail,
+    bool dual_octave_detail
 )
 {
     float cov_param = atmosphere_constants.cloud_coverage;
@@ -72,13 +89,6 @@ float get_cloud_density_ground(
     {
         return 0.0;
     }
-
-    // Low-frequency 2D macro weather modulation (~22 km cells) breaks periodic 3D tiling across the sky dome
-    vec2 weather_pos = (pos_m.xz + wind_offset_xz * 0.45) * 0.000045;
-    float macro_w = value_noise_2d(weather_pos) * 0.65
-        + value_noise_2d(weather_pos * 2.13 + vec2(17.4, 9.2)) * 0.35;
-    float cov_env = smoothstep(0.02, 0.20, cov_param) * (1.0 - smoothstep(0.82, 0.98, cov_param));
-    float local_coverage = saturate(cov_param + (macro_w - 0.5) * 0.28 * cov_env);
 
     float height_grad = cloud_height_profile(height_ratio, local_coverage);
     if (height_grad <= 0.001)
@@ -89,7 +99,7 @@ float get_cloud_density_ground(
     // Altitude-dependent wind shear tilts cumulus towers naturally with the prevailing wind
     vec2 sheared_xz = pos_m.xz + wind_dir * (relative_alt_m * 0.22);
     vec3 macro_uvw = vec3(sheared_xz + wind_offset_xz, relative_alt_m) * cloud_scale;
-    float raw_cloud = texture(texture_cloud, macro_uvw).x;
+    float raw_cloud = textureLod(texture_cloud, macro_uvw, 0.0).x;
 
     // Smooth coverage response: 0.0 = clear sky, 0.25 = sparse fair-weather cumulus, 0.58 = scattered cumulus, 0.96+ = full overcast
     float eff_cov = mix(0.18, 1.08, local_coverage) * smoothstep(0.0, 0.06, cov_param);
@@ -107,15 +117,22 @@ float get_cloud_density_ground(
         return base_cloud * 0.78;
     }
 
-    // Dual-octave high-frequency detail erosion (wispy bases, billowy cauliflower tops)
+    // High-frequency detail erosion (wispy bases, billowy cauliflower tops)
     vec3 detail_uvw = vec3(sheared_xz + wind_offset_xz * 1.15, relative_alt_m - scene_constants.WIND_TIME * 10.0) * noise_scale;
-    float d0 = texture(texture_noise, detail_uvw).x;
-    float d1 = texture(texture_noise, detail_uvw * 2.17 + vec3(0.37, 0.71, 0.19)).x;
-    float detail_fbm = saturate(((d0 * 0.68 + d1 * 0.32) - 0.24) / 0.54);
+    float d0 = textureLod(texture_noise, detail_uvw, 0.0).x;
+    float detail_raw = d0;
+    if (dual_octave_detail)
+    {
+        float d1 = textureLod(texture_noise, detail_uvw * 2.17 + vec3(0.37, 0.71, 0.19), 0.0).x;
+        detail_raw = d0 * 0.68 + d1 * 0.32;
+    }
+    float detail_fbm = saturate((detail_raw - 0.24) / 0.54);
     float detail_mod = mix(detail_fbm, 1.0 - detail_fbm, saturate(height_ratio * 1.25));
 
     float erosion_strength = mix(0.46, 0.30, rain_intensity) * saturate(atmosphere_constants.noise_contrast);
-    float erosion = detail_mod * erosion_strength * pow(1.0 - base_cloud, 0.85);
+    float omb = 1.0 - base_cloud;
+    float omb_pow = mix(omb, sqrt(omb), 0.30);
+    float erosion = detail_mod * erosion_strength * omb_pow;
     return saturate((base_cloud - erosion) / max(1.0 - erosion, 0.1));
 }
 
@@ -139,7 +156,7 @@ float get_cloud_density_spherical(vec3 n_sphere, float height_ratio, float spin_
     vec3 n_rot = vec3(n_sphere.x * cs - n_sphere.z * sn, n_sphere.y, n_sphere.x * sn + n_sphere.z * cs);
 
     vec3 macro_uvw = n_rot * 2.3 + vec3(0.0, height_ratio * 0.14, 0.0);
-    float raw_cloud = texture(texture_cloud, macro_uvw).x;
+    float raw_cloud = textureLod(texture_cloud, macro_uvw, 0.0).x;
     float eff_cov = mix(0.18, 1.08, cov_param) * smoothstep(0.0, 0.06, cov_param);
     float base_cloud = saturate(Contrast(raw_cloud - 1.0 + eff_cov, atmosphere_constants.cloud_contrast));
     base_cloud *= height_grad;
@@ -155,9 +172,11 @@ float get_cloud_density_spherical(vec3 n_sphere, float height_ratio, float spin_
     }
 
     vec3 detail_uvw = n_rot * 9.5 + vec3(0.0, height_ratio * 0.36, 0.0);
-    float d0 = texture(texture_noise, detail_uvw).x;
+    float d0 = textureLod(texture_noise, detail_uvw, 0.0).x;
     float detail_fbm = saturate((d0 - 0.24) / 0.54);
-    float erosion = (1.0 - detail_fbm) * mix(0.42, 0.26, rain_intensity) * pow(1.0 - base_cloud, 0.85);
+    float omb = 1.0 - base_cloud;
+    float omb_pow = mix(omb, sqrt(omb), 0.30);
+    float erosion = (1.0 - detail_fbm) * mix(0.42, 0.26, rain_intensity) * omb_pow;
     return saturate((base_cloud - erosion) / max(1.0 - erosion, 0.1));
 }
 
@@ -172,7 +191,9 @@ float sample_cloud_density(
     vec2 wind_offset_xz,
     float spin_angle,
     float rain_intensity,
-    bool sample_detail
+    float local_coverage,
+    bool sample_detail,
+    bool dual_octave_detail
 )
 {
     float density = 0.0;
@@ -189,7 +210,9 @@ float sample_cloud_density(
             wind_dir,
             wind_offset_xz,
             rain_intensity,
-            sample_detail
+            local_coverage,
+            sample_detail,
+            dual_octave_detail
         );
     }
     if (space_factor > 0.001)
@@ -234,11 +257,17 @@ void main()
     vec3 moon_light_sky_color = scene_constants.MOON_LIGHT_COLOR * 0.25 * mix(0.35, 1.0, moon_elevation);
     vec3 moon_light_color = moon_light_sky_color * 0.65 * atm_presence;
 
-    float device_depth = texture(texture_depth, vs_output.uv).x;
+    float ign = interleaved_gradient_noise(ivec2(gl_FragCoord.xy));
+    float temporal_phase = float(scene_constants.ELAPSED_FRAME % 64u) * 0.61803398875;
+    float rand_unit = is_render_light_probe_mode ? 0.5 : fract(ign + temporal_phase);
+
+    float device_depth = textureLod(texture_depth, vs_output.uv, 0.0).x;
     float scene_linear_depth = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, device_depth);
-    bool enable_atm_shadow = ((scene_constants.RENDER_OPTION & RenderOption_RenderShadow) != 0u)
+    bool enable_atm_shadow = ((SPEC_RENDER_OPTION & RenderOption_RenderShadow) != 0u)
+        && (ATM_QUALITY_TIER > 0u)
         && (light_data.CSM_CASCADE_COUNT_ACTIVE > 0);
     int atm_cascade_idx = clamp(min(light_data.CSM_CASCADE_COUNT_ACTIVE - 1, 2), 0, CSM_CASCADE_COUNT - 1);
+    const int shadow_loop_count = (ATM_QUALITY_TIER >= 3u) ? 20 : ((ATM_QUALITY_TIER == 2u) ? 16 : 12);
     float scene_shadow_length = (is_render_light_probe_mode || cam_alt_km > 15.0 || !enable_atm_shadow) ? 0.0 : GetSceneShadowLengthAtlas(
         atmosphere_constants,
         scene_linear_depth,
@@ -248,7 +277,9 @@ void main()
         sun_direction,
         light_data.SHADOW_VIEW_PROJECTION,
         light_data.CSM_ATLAS_RECTS[atm_cascade_idx],
-        texture_shadow
+        texture_shadow,
+        shadow_loop_count,
+        rand_unit
     );
 
     // Sky & Atmospheric Limb Radiance
@@ -308,8 +339,8 @@ void main()
         vec3 n_ground = normalize(p_ground);
 
         vec3 sph_uv = n_ground * 0.5 + 0.5;
-        float c_macro = texture(texture_cloud, fract(sph_uv * 2.1 + vec3(0.13, 0.07, 0.29))).x;
-        float c_detail = texture(texture_noise, fract(sph_uv * 6.5 + vec3(0.41, 0.19, 0.05))).x;
+        float c_macro = textureLod(texture_cloud, fract(sph_uv * 2.1 + vec3(0.13, 0.07, 0.29)), 0.0).x;
+        float c_detail = textureLod(texture_noise, fract(sph_uv * 6.5 + vec3(0.41, 0.19, 0.05)), 0.0).x;
         float continent = c_macro * 0.72 + c_detail * 0.28;
         float lat = abs(n_ground.y);
         float polar_ice = smoothstep(0.76, 0.90, lat + (c_detail - 0.5) * 0.14);
@@ -379,22 +410,27 @@ void main()
     bool render_cloud = ((SPEC_RENDER_OPTION & RenderOption_RenderSky) != 0u);
     vec3 cloud_color = vec3(0.0);
     float cloud_opacity = 0.0;
-    float rain_intensity = saturate(scene_constants.RAIN_INTENSITY);
-
-    vec2 wind_dir = (length(scene_constants.WIND_DIRECTION) > 1e-4)
-        ? normalize(scene_constants.WIND_DIRECTION)
-        : vec2(0.85, 0.52);
-    float cloud_speed_mps = atmosphere_constants.cloud_speed / max(atmosphere_constants.cloud_tiling, 1e-6);
-    vec2 wind_offset_xz = wind_dir * (cloud_speed_mps * scene_constants.WIND_TIME * 1.5);
-    float spin_angle = scene_constants.WIND_TIME * 0.00035;
     float cloud_exposure_scale = max(atmosphere_constants.cloud_exposure * 10.0, 0.0);
 
-    if (render_cloud && cloud_exposure_scale > 0.001)
+    float cloud_alt_km = atmosphere_constants.cloud_altitude * ATMOSPHERE_RATIO;
+    float cloud_height_km = max(atmosphere_constants.cloud_height * ATMOSPHERE_RATIO, 0.1);
+    float R_cloud_bot = ATMOSPHERE.bottom_radius + cloud_alt_km;
+    bool occluded_before_clouds = (device_depth > 0.0) && (p_cam_r < R_cloud_bot)
+        && (scene_linear_depth * ATMOSPHERE_RATIO <= (R_cloud_bot - p_cam_r));
+
+    if (render_cloud && cloud_exposure_scale > 0.001 && !occluded_before_clouds)
     {
-        float cloud_alt_km = atmosphere_constants.cloud_altitude * ATMOSPHERE_RATIO;
-        float cloud_height_km = max(atmosphere_constants.cloud_height * ATMOSPHERE_RATIO, 0.1);
-        float R_cloud_bot = ATMOSPHERE.bottom_radius + cloud_alt_km;
+        float rain_intensity = saturate(scene_constants.RAIN_INTENSITY);
+        vec2 wind_dir = (length(scene_constants.WIND_DIRECTION) > 1e-4)
+            ? normalize(scene_constants.WIND_DIRECTION)
+            : vec2(0.85, 0.52);
+        float cloud_speed_mps = atmosphere_constants.cloud_speed / max(atmosphere_constants.cloud_tiling, 1e-6);
+        vec2 wind_offset_xz = wind_dir * (cloud_speed_mps * scene_constants.WIND_TIME * 1.5);
+        float spin_angle = scene_constants.WIND_TIME * 0.00035;
         float R_cloud_top = R_cloud_bot + cloud_height_km;
+        vec3 saved_cloud_sun_irradiance = vec3(0.0);
+        vec3 saved_cloud_sky_irradiance = vec3(0.0);
+        bool has_saved_cloud_irr = false;
 
         vec2 hit_bot = IntersectSphere(p_cam, eye_direction, R_cloud_bot);
         vec2 hit_top = IntersectSphere(p_cam, eye_direction, R_cloud_top);
@@ -470,6 +506,9 @@ void main()
 
                 cloud_sun_irradiance = max(vec3(0.0), cloud_sun_irradiance) / PI;
                 cloud_sky_irradiance = max(vec3(0.0), cloud_sky_irradiance) / PI;
+                saved_cloud_sun_irradiance = cloud_sun_irradiance;
+                saved_cloud_sky_irradiance = cloud_sky_irradiance;
+                has_saved_cloud_irr = true;
 
                 // Terminator & Sunset / Twilight / Night lighting transition
                 float sun_vis = smoothstep(-0.09, 0.14, local_sun_elev);
@@ -514,9 +553,16 @@ void main()
                 noise_scale = max(noise_scale.x, max(noise_scale.y, noise_scale.z)) / noise_scale;
                 noise_scale *= max(atmosphere_constants.noise_tiling, atmosphere_constants.cloud_tiling * 3.5);
 
-                const int max_steps = is_render_light_probe_mode ? 20 : 64;
-                const int light_march_count = is_render_light_probe_mode ? 4 : 6;
-                const float light_fracs[6] = float[6](0.05, 0.13, 0.26, 0.48, 0.82, 1.35);
+                const int max_steps = is_render_light_probe_mode
+                    ? 16
+                    : ((ATM_QUALITY_TIER == 0u) ? 24 : ((ATM_QUALITY_TIER == 1u) ? 32 : ((ATM_QUALITY_TIER == 2u) ? 44 : 56)));
+                const int light_march_count = is_render_light_probe_mode
+                    ? 3
+                    : ((ATM_QUALITY_TIER == 0u) ? 3 : ((ATM_QUALITY_TIER == 1u) ? 4 : ((ATM_QUALITY_TIER == 2u) ? 5 : 6)));
+                const float light_fracs_3[3] = float[3](0.10, 0.36, 1.00);
+                const float light_fracs_4[4] = float[4](0.07, 0.22, 0.54, 1.15);
+                const float light_fracs_5[5] = float[5](0.06, 0.16, 0.36, 0.72, 1.25);
+                const float light_fracs_6[6] = float[6](0.05, 0.13, 0.26, 0.48, 0.82, 1.35);
 
                 // Physical extinction coefficient (km^-1)
                 float sigma_t = atmosphere_constants.cloud_absorption * mix(46.0, 62.0, rain_intensity);
@@ -524,17 +570,16 @@ void main()
                 float fine_step_km = chord_km / float(max_steps);
                 float coarse_step_km = fine_step_km * 2.0;
                 float light_span_km = cloud_height_km * 0.78;
+                float cov_param = atmosphere_constants.cloud_coverage;
 
                 // Golden-ratio temporal jitter on main view (deterministic center offset on Light Probe IBL since probes skip TAA)
-                float ign = interleaved_gradient_noise(ivec2(gl_FragCoord.xy));
-                float temporal_phase = float(scene_constants.ELAPSED_FRAME % 64u) * 0.61803398875;
-                float rand_unit = is_render_light_probe_mode ? 0.5 : fract(ign + temporal_phase);
                 float light_jitter_bias = is_render_light_probe_mode ? 0.5 : mix(0.32, 0.68, fract(ign * 1.73 + temporal_phase * 0.5));
 
                 float visibility = 1.0;
                 float t_weighted_sum = 0.0;
                 float t_weight_total = 0.0;
-                float t_cur = t_enter + rand_unit * fine_step_km;
+                float t_start = t_enter + rand_unit * fine_step_km;
+                float t_cur = t_start;
                 bool in_detail = is_render_light_probe_mode;
                 int empty_fine_steps = 0;
 
@@ -556,6 +601,14 @@ void main()
                     float height_ratio = saturate(rel_alt_km / cloud_height_km);
                     float rel_alt_m = rel_alt_km / ATMOSPHERE_RATIO;
 
+                    // Hoist 2D macro weather evaluation once per primary step (22 km cells are invariant over light march)
+                    float local_coverage = cov_param;
+                    if (space_factor < 0.999 && cov_param > 0.001)
+                    {
+                        vec2 pos_xz_m = (ray_pos_km.xz + atmosphere_constants.earth_center.xz) / ATMOSPHERE_RATIO;
+                        local_coverage = compute_local_coverage(pos_xz_m, wind_offset_xz, cov_param);
+                    }
+
                     // Coarse empty-space skipping: advance 2x faster with base-only tap until hitting cloud volume
                     if (!in_detail)
                     {
@@ -570,6 +623,8 @@ void main()
                             wind_offset_xz,
                             spin_angle,
                             rain_intensity,
+                            local_coverage,
+                            false,
                             false
                         );
                         if (coarse_density <= 0.002)
@@ -578,21 +633,26 @@ void main()
                             continue;
                         }
 
-                        // Step back into cloud entry and switch to fine detail stepping
-                        t_cur = max(t_enter + rand_unit * fine_step_km, t_cur - fine_step_km);
+                        // Step back into cloud entry (only if we advanced past t_start) and switch to fine detail stepping
                         in_detail = true;
                         empty_fine_steps = 0;
-                        ray_pos_km = p_cam + eye_direction * t_cur;
-                        rel_alt_km = length(ray_pos_km) - R_cloud_bot;
-                        if (rel_alt_km < 0.0 || rel_alt_km > cloud_height_km)
+                        if (t_cur > t_start + 1e-4)
                         {
-                            t_cur += fine_step_km;
-                            continue;
+                            t_cur = max(t_start, t_cur - fine_step_km);
+                            ray_pos_km = p_cam + eye_direction * t_cur;
+                            rel_alt_km = length(ray_pos_km) - R_cloud_bot;
+                            if (rel_alt_km < 0.0 || rel_alt_km > cloud_height_km)
+                            {
+                                t_cur += fine_step_km;
+                                continue;
+                            }
+                            height_ratio = saturate(rel_alt_km / cloud_height_km);
+                            rel_alt_m = rel_alt_km / ATMOSPHERE_RATIO;
                         }
-                        height_ratio = saturate(rel_alt_km / cloud_height_km);
-                        rel_alt_m = rel_alt_km / ATMOSPHERE_RATIO;
                     }
 
+                    bool use_dual_detail = !is_render_light_probe_mode
+                        && ((ATM_QUALITY_TIER >= 3u && t_cur < 38.0) || (ATM_QUALITY_TIER == 2u && t_cur < 24.0));
                     float cloud_density = sample_cloud_density(
                         ray_pos_km,
                         rel_alt_m,
@@ -604,7 +664,9 @@ void main()
                         wind_offset_xz,
                         spin_angle,
                         rain_intensity,
-                        true
+                        local_coverage,
+                        true,
+                        use_dual_detail
                     );
 
                     if (cloud_density <= 0.004)
@@ -619,12 +681,17 @@ void main()
                     }
                     empty_fine_steps = 0;
 
-                    // Exponential light march toward Sun/Moon (physically integrated optical depth)
+                    // Exponential light march toward Sun/Moon (base-only density on Low..High avoids 3D detail cache thrashing)
                     float light_optical_depth = 0.0;
                     float prev_d = 0.0;
                     for (int j = 0; j < light_march_count; ++j)
                     {
-                        float d_end = light_fracs[j] * light_span_km;
+                        float frac_end = (light_march_count == 3)
+                            ? light_fracs_3[j]
+                            : ((light_march_count == 4)
+                                ? light_fracs_4[j]
+                                : ((light_march_count == 5) ? light_fracs_5[j] : light_fracs_6[j]));
+                        float d_end = frac_end * light_span_km;
                         float ds_light = d_end - prev_d;
                         float d_sample = prev_d + ds_light * light_jitter_bias;
                         prev_d = d_end;
@@ -637,6 +704,7 @@ void main()
                         }
 
                         float light_hr = saturate(light_alt_km / cloud_height_km);
+                        bool light_detail = (ATM_QUALITY_TIER >= 3u) && (j == 0) && !is_render_light_probe_mode;
                         float light_density = sample_cloud_density(
                             light_pos_km,
                             light_alt_km / ATMOSPHERE_RATIO,
@@ -648,21 +716,23 @@ void main()
                             wind_offset_xz,
                             spin_angle,
                             rain_intensity,
-                            (j < 3) && !is_render_light_probe_mode
+                            local_coverage,
+                            light_detail,
+                            false
                         );
                         light_optical_depth += light_density * ds_light * sigma_t;
-                        if (light_optical_depth > 9.0)
+                        if (light_optical_depth > 8.0)
                         {
                             break;
                         }
                     }
 
-                    // 3-octave multi-scattering approximation + powder-sugar crease depth
-                    float ms_scatter =
-                        exp(-light_optical_depth) * phase_oct0
-                        + 0.48 * exp(-light_optical_depth * 0.42) * phase_oct1
-                        + 0.23 * exp(-light_optical_depth * 0.18) * phase_oct2;
-                    float powder = 1.0 - exp(-light_optical_depth * 2.2);
+                    // 3-octave multi-scattering approximation + powder-sugar crease depth (1 exp + 2 sqrt instead of 4 exp)
+                    float t0 = exp(-light_optical_depth);
+                    float t1 = sqrt(t0);
+                    float t2 = sqrt(t1);
+                    float ms_scatter = t0 * phase_oct0 + 0.44 * t1 * phase_oct1 + 0.19 * t2 * phase_oct2;
+                    float powder = 1.0 - t0 * t0;
                     float powder_mod = mix(1.0, mix(0.45, 1.0, powder), powder_view_weight);
                     float direct_scatter = ms_scatter * powder_mod * 0.68;
 
@@ -677,13 +747,13 @@ void main()
                     t_weighted_sum += step_opacity * t_cur;
                     t_weight_total += step_opacity;
 
-                    float ambient_height = pow(height_ratio, 0.72);
+                    float ambient_height = mix(height_ratio, sqrt(height_ratio), 0.56);
                     float vertical_ao = mix(1.0, 0.68, saturate(cloud_density * 1.15) * (1.0 - height_ratio));
                     vec3 local_ambient = mix(cloud_ground_bounce, cloud_sky_top, mix(0.28, 1.0, ambient_height)) * vertical_ao;
                     vec3 sample_light = (cloud_direct_light * direct_scatter + local_ambient) * cloud_albedo * cloud_exposure_scale;
                     cloud_color += step_opacity * sample_light;
 
-                    if (visibility <= 0.008)
+                    if (visibility <= 0.015)
                     {
                         cloud_opacity = 1.0;
                         visibility = 0.0;
@@ -741,7 +811,7 @@ void main()
 
         // High-altitude wispy Cirrus layer (~9.2 km) composited behind cumulus deck for sky depth & golden-hour color
         float cirrus_vis_env = (1.0 - space_factor) * (1.0 - rain_intensity * 0.85) * smoothstep(0.02, 0.18, atmosphere_constants.cloud_coverage);
-        if (!hits_earth && device_depth == 0.0 && cloud_opacity < 0.98 && cirrus_vis_env > 0.005 && eye_direction.y > 0.01)
+        if (ATM_QUALITY_TIER > 0u && !is_render_light_probe_mode && !hits_earth && device_depth == 0.0 && cloud_opacity < 0.98 && cirrus_vis_env > 0.005 && eye_direction.y > 0.01)
         {
             float R_cirrus = ATMOSPHERE.bottom_radius + 9.2;
             vec2 hit_cirrus = IntersectSphere(p_cam, eye_direction, R_cirrus);
@@ -755,9 +825,10 @@ void main()
                 // Stretch along jetstream wind direction for wispy cirrus filaments
                 vec2 cirrus_uv = vec2(dot(drift_xz, wind_dir) * 0.000022, dot(drift_xz, wind_perp) * 0.000062);
                 float warp = value_noise_2d(cirrus_uv * 2.2 + vec2(4.7, 11.3));
-                float streak_a = texture(texture_noise, vec3(cirrus_uv * 1.45 + vec2(warp * 0.25, -warp * 0.18), 0.35)).x;
-                float streak_b = value_noise_2d(cirrus_uv * 5.2 + vec2(warp * 1.1, 2.3));
-                float cirrus_field = streak_a * 0.72 + streak_b * 0.28;
+                float streak_a = textureLod(texture_noise, vec3(cirrus_uv * 1.45 + vec2(warp * 0.25, -warp * 0.18), 0.35), 0.0).x;
+                float cirrus_field = (ATM_QUALITY_TIER >= 2u)
+                    ? (streak_a * 0.72 + value_noise_2d(cirrus_uv * 5.2 + vec2(warp * 1.1, 2.3)) * 0.28)
+                    : streak_a;
                 float cirrus_density = smoothstep(0.56, 0.84, cirrus_field) * 0.28 * cirrus_vis_env;
                 cirrus_density *= (1.0 - smoothstep(95.0, 165.0, t_cirrus)) * smoothstep(0.01, 0.09, eye_direction.y);
 
@@ -770,39 +841,56 @@ void main()
                     float c_sunset = smoothstep(-0.11, 0.02, c_sun_elev) * (1.0 - smoothstep(0.05, 0.26, c_sun_elev));
                     float c_moon_vis = smoothstep(0.04, -0.08, c_sun_elev) * smoothstep(-0.06, 0.18, c_moon_elev);
 
-                    vec3 c_sky_irr = vec3(0.0);
-                    vec3 c_sun_irr = GetSunAndSkyIrradiance(
-                        ATMOSPHERE,
-                        atmosphere_constants,
-                        transmittance_texture,
-                        irradiance_texture,
-                        p_cirrus,
-                        n_cirrus,
-                        sun_direction,
-                        false,
-                        c_sky_irr
-                    );
-                    vec3 c_trans = vec3(1.0);
-                    vec3 c_inscatter = GetSkyRadianceToPoint(
-                        ATMOSPHERE,
-                        atmosphere_constants,
-                        transmittance_texture,
-                        scattering_texture,
-                        single_mie_scattering_texture,
-                        p_cam,
-                        p_cirrus,
-                        0.0,
-                        sun_direction,
-                        c_trans
-                    ) * weather_scale;
-
                     vec3 c_sunset_tint = mix(vec3(1.0), vec3(1.55, 0.68, 0.42), c_sunset * 0.90);
                     float c_phase = eval_cloud_phase(VdotL, mix(0.45, 0.72, c_sunset), -0.20) * 0.65;
-                    vec3 c_direct = (max(vec3(0.0), c_sun_irr) / PI) * light_data.LIGHT_COLOR.xyz * c_sunset_tint * c_sun_vis * c_phase * 0.52
-                        + scene_constants.MOON_LIGHT_COLOR * 0.28 * c_moon_vis;
-                    vec3 c_ambient = max(max(vec3(0.0), c_sky_irr) / PI * weather_scale, moon_light_sky_color) * 0.72;
-                    vec3 cirrus_radiance = (c_direct + c_ambient) * cloud_exposure_scale * max(vec3(0.0), c_trans)
-                        + max(vec3(0.0), c_inscatter) * 0.45;
+
+                    vec3 cirrus_radiance;
+                    if (ATM_QUALITY_TIER >= 2u)
+                    {
+                        vec3 c_sky_irr = vec3(0.0);
+                        vec3 c_sun_irr = GetSunAndSkyIrradiance(
+                            ATMOSPHERE,
+                            atmosphere_constants,
+                            transmittance_texture,
+                            irradiance_texture,
+                            p_cirrus,
+                            n_cirrus,
+                            sun_direction,
+                            false,
+                            c_sky_irr
+                        );
+                        vec3 c_trans = vec3(1.0);
+                        vec3 c_inscatter = GetSkyRadianceToPoint(
+                            ATMOSPHERE,
+                            atmosphere_constants,
+                            transmittance_texture,
+                            scattering_texture,
+                            single_mie_scattering_texture,
+                            p_cam,
+                            p_cirrus,
+                            0.0,
+                            sun_direction,
+                            c_trans
+                        ) * weather_scale;
+
+                        vec3 c_direct = (max(vec3(0.0), c_sun_irr) / PI) * light_data.LIGHT_COLOR.xyz * c_sunset_tint * c_sun_vis * c_phase * 0.52
+                            + scene_constants.MOON_LIGHT_COLOR * 0.28 * c_moon_vis;
+                        vec3 c_ambient = max(max(vec3(0.0), c_sky_irr) / PI * weather_scale, moon_light_sky_color) * 0.72;
+                        cirrus_radiance = (c_direct + c_ambient) * cloud_exposure_scale * max(vec3(0.0), c_trans)
+                            + max(vec3(0.0), c_inscatter) * 0.45;
+                    }
+                    else
+                    {
+                        // Medium tier: reuse cumulus irradiance without extra 4D scattering LUT lookups
+                        vec3 approx_sun = has_saved_cloud_irr ? saved_cloud_sun_irradiance : vec3(0.5);
+                        vec3 approx_sky = has_saved_cloud_irr ? saved_cloud_sky_irradiance : radiance;
+                        vec3 c_direct = approx_sun * light_data.LIGHT_COLOR.xyz * c_sunset_tint * c_sun_vis * c_phase * 0.52
+                            + scene_constants.MOON_LIGHT_COLOR * 0.28 * c_moon_vis;
+                        vec3 c_ambient = max(approx_sky * weather_scale, moon_light_sky_color) * 0.72;
+                        float dist_att = exp(-t_cirrus * 0.0045);
+                        cirrus_radiance = (c_direct + c_ambient) * cloud_exposure_scale * dist_att
+                            + radiance * (1.0 - dist_att) * 0.45;
+                    }
 
                     float behind_cumulus = 1.0 - cloud_opacity;
                     float cirrus_contrib = cirrus_density * behind_cumulus;

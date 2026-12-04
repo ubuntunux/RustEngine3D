@@ -1220,17 +1220,28 @@ float GetSceneShadowLengthAtlas(
     const in vec3 light_direction,
     const in mat4 shadow_view_projection,
     const in vec4 atlas_rect,
-    sampler2D texture_shadow
+    sampler2D texture_shadow,
+    int loop_count,
+    float dither
 )
 {
-    const float earth_radius = abs(atmosphere_constants.earth_center.y);
-    float shadow_length = 0.0;
-    const int LOOP = 64;
+    if (loop_count <= 0)
+    {
+        return 0.0;
+    }
+
+    vec3 relative_camera_pos = camera_position.xyz * ATMOSPHERE_RATIO;
+    float lightshaft_fadein_hack = smoothstep(0.02, 0.04, dot(normalize(relative_camera_pos - atmosphere_constants.earth_center), light_direction.xyz));
+    if (lightshaft_fadein_hack <= 0.001)
+    {
+        return 0.0;
+    }
+
     // Limit shadow tracing distance to avoid huge steps and flickering.
     // 200.0 units is a reasonable max distance for directional shadow map coverage.
     const float SHADOW_MAX_DISTANCE = 200.0;
     float max_dist = min(min(far, scene_dist), SHADOW_MAX_DISTANCE);
-    float d = max_dist / float(LOOP);
+    float d = max_dist / float(loop_count);
     if (d <= 0.0)
     {
         return 0.0;
@@ -1238,66 +1249,66 @@ float GetSceneShadowLengthAtlas(
 
     vec2 shadow_texel_size = 1.0 / vec2(textureSize(texture_shadow, 0));
     const float shadow_bias = 0.001;
+    const vec2 tile_min = atlas_rect.xy + shadow_texel_size * 1.5;
+    const vec2 tile_max = atlas_rect.xy + atlas_rect.zw - shadow_texel_size * 1.5;
 
-    // Add simple dither to reduce banding
-    // Using a pseudo-random value based on view_direction
-    float dither = fract(sin(dot(view_direction.xyz, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+    // Directional CSM shadow projection is orthographic, so shadow UV is linear along the ray
+    vec4 p0 = shadow_view_projection * vec4(camera_position, 1.0);
+    vec4 p1 = shadow_view_projection * vec4(camera_position + view_direction * max_dist, 1.0);
+    vec3 uv0 = p0.xyz / p0.w;
+    vec3 uv1 = p1.xyz / p1.w;
+    uv0.xy = uv0.xy * 0.5 + 0.5;
+    uv1.xy = uv1.xy * 0.5 + 0.5;
 
-    for(int i = 0; i < LOOP; ++i)
+    vec3 uv_step = (uv1 - uv0) / float(loop_count);
+    vec3 shadow_uv = uv0 + uv_step * dither;
+    float shadow_length = 0.0;
+
+    for (int i = 0; i < loop_count; ++i)
     {
-        float ray_dist = (float(i) + dither) * d;
-        if (scene_dist <= ray_dist)
+        if (shadow_uv.x >= 0.0 && shadow_uv.x <= 1.0 &&
+            shadow_uv.y >= 0.0 && shadow_uv.y <= 1.0 &&
+            shadow_uv.z >= 0.0 && shadow_uv.z <= 1.0)
         {
-            break;
-        }
-
-        vec3 relative_pos = view_direction * ray_dist;
-        vec3 world_pos = camera_position.xyz + relative_pos;
-
-        if(length(world_pos - atmosphere_constants.earth_center) < earth_radius)
-        {
-            // Clip shadow by ground. Ray enters the earth.
-            break;
-        }
-
-        vec4 shadow_uv = shadow_view_projection * vec4(world_pos, 1.0);
-        shadow_uv.xyz /= shadow_uv.w;
-        shadow_uv.xy = shadow_uv.xy * 0.5 + 0.5;
-
-        if(shadow_uv.x < 0.0 || 1.0 < shadow_uv.x ||
-           shadow_uv.y < 0.0 || 1.0 < shadow_uv.y ||
-           shadow_uv.z < 0.0 || 1.0 < shadow_uv.z)
-        {
-            continue;
-        }
-
-        const vec2 tile_min = atlas_rect.xy + shadow_texel_size * 1.5;
-        const vec2 tile_max = atlas_rect.xy + atlas_rect.zw - shadow_texel_size * 1.5;
-        const vec2 base_atlas_uv = atlas_rect.xy + shadow_uv.xy * atlas_rect.zw;
-
-        // 3x3 PCF filter for smooth shadow factor calculation
-        float shadow_factor = 0.0;
-        for(int x = -1; x <= 1; ++x)
-        {
-            for(int y = -1; y <= 1; ++y)
+            vec2 atlas_uv = clamp(atlas_rect.xy + shadow_uv.xy * atlas_rect.zw, tile_min, tile_max);
+            float shadow_depth = textureLod(texture_shadow, atlas_uv, 0.0).x;
+            if (shadow_uv.z - shadow_bias > shadow_depth)
             {
-                vec2 tap_uv = clamp(base_atlas_uv + vec2(x, y) * shadow_texel_size, tile_min, tile_max);
-                float shadow_depth = texture(texture_shadow, tap_uv).x;
-                if (shadow_uv.z - shadow_bias > shadow_depth)
-                {
-                    shadow_factor += 1.0;
-                }
+                shadow_length += d;
             }
         }
-        shadow_factor /= 9.0;
-
-        shadow_length += shadow_factor * d;
+        shadow_uv += uv_step;
     }
 
-    vec3 sun_direction = light_direction.xyz;
-    vec3 relative_camera_pos = camera_position.xyz * ATMOSPHERE_RATIO;
-    float lightshaft_fadein_hack = smoothstep(0.02, 0.04, dot(normalize(relative_camera_pos - atmosphere_constants.earth_center), sun_direction));
     return max(0.0, shadow_length * ATMOSPHERE_RATIO) * lightshaft_fadein_hack;
+}
+
+float GetSceneShadowLengthAtlas(
+    const in ATMOSPHERE_CONSTANTS atmosphere_constants,
+    float scene_dist,
+    float far,
+    const in vec3 camera_position,
+    const in vec3 view_direction,
+    const in vec3 light_direction,
+    const in mat4 shadow_view_projection,
+    const in vec4 atlas_rect,
+    sampler2D texture_shadow
+)
+{
+    float dither = fract(sin(dot(view_direction.xyz, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+    return GetSceneShadowLengthAtlas(
+        atmosphere_constants,
+        scene_dist,
+        far,
+        camera_position,
+        view_direction,
+        light_direction,
+        shadow_view_projection,
+        atlas_rect,
+        texture_shadow,
+        16,
+        dither
+    );
 }
 
 float GetSceneShadowLength(

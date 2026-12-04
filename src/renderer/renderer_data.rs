@@ -1383,6 +1383,11 @@ impl<'a> RendererData<'a> {
             );
 
             // render atmosphere
+            let atm_quality_tier = Atmosphere::get_effective_atmosphere_quality_tier(
+                constants::get_render_quality_level(),
+                self._fft_ocean.get_ocean_quality(),
+            );
+            let atm_spec_key = Atmosphere::compute_atmosphere_specialization_key(self._render_option, atm_quality_tier);
             renderer_context.render_render_pass_pipeline_specialized(
                 command_buffer,
                 swapchain_index,
@@ -1391,7 +1396,7 @@ impl<'a> RendererData<'a> {
                 Some(&self._render_context_light_probe._render_atmosphere_framebuffer_data_list[layer_index]),
                 Some(&self._render_context_light_probe._render_atmosphere_descriptor_sets[layer_index]),
                 Some(&render_atmosphere_push_constants),
-                self._render_option,
+                atm_spec_key,
             );
 
             // composite atmosphere for only sky
@@ -2356,6 +2361,7 @@ impl<'a> RendererData<'a> {
         let engine_resources = get_engine_resources();
 
         // Copy Scene Depth
+        let push_constants = PushConstant_RenderCopy::default();
         renderer_context.render_material_instance(
             command_buffer,
             swapchain_index,
@@ -2364,7 +2370,7 @@ impl<'a> RendererData<'a> {
             &quad_geometry_data,
             None,
             None,
-            None,
+            Some(&push_constants),
         );
 
         // Generate Hierarchical Min Z
@@ -3282,6 +3288,10 @@ impl<'a> RendererData<'a> {
                     "render_atmosphere",
                 );
                 let render_light_probe_mode: bool = false;
+                let atm_quality_tier = Atmosphere::get_effective_atmosphere_quality_tier(
+                    constants::get_render_quality_level(),
+                    self._fft_ocean.get_ocean_quality(),
+                );
                 self._atmosphere.render_precomputed_atmosphere(
                     command_buffer,
                     swapchain_index,
@@ -3289,6 +3299,7 @@ impl<'a> RendererData<'a> {
                     &renderer_context,
                     render_light_probe_mode,
                     self._render_option,
+                    atm_quality_tier,
                 );
             }
 

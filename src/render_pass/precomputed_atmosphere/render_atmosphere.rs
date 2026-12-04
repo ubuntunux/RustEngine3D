@@ -14,7 +14,11 @@ use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_data::{RenderOption, RendererData};
 use crate::renderer::shader_buffer_data::ShaderBufferDataType;
 
-const RENDER_ATMOSPHERE_SPECIALIZATION_MASK: u32 = RenderOption::RenderSky as u32;
+pub const ATMOSPHERE_SPEC_QUALITY_SHIFT: u32 = 28;
+pub const ATMOSPHERE_SPEC_QUALITY_MASK: u32 = 0x3 << ATMOSPHERE_SPEC_QUALITY_SHIFT;
+
+pub const RENDER_ATMOSPHERE_SPECIALIZATION_MASK: u32 =
+    (RenderOption::RenderSky as u32) | (RenderOption::RenderShadow as u32) | ATMOSPHERE_SPEC_QUALITY_MASK;
 use crate::scene::precomputed_atmosphere::{
     DEFAULT_LUMINANCE_TYPE, DEFAULT_USE_COMBINED_TEXTURES, Luminance, PushConstant_PrecomputedAtmosphere,
     USE_BAKED_PRECOMPUTED_ATMOSPHERE_TEXTURES,
@@ -47,7 +51,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
     for format in framebuffer_data_create_info._framebuffer_color_attachment_formats.iter() {
         color_attachment_descriptions.push(ImageAttachmentDescription {
             _attachment_image_format: *format,
-            _attachment_load_operation: vk::AttachmentLoadOp::CLEAR,
+            _attachment_load_operation: vk::AttachmentLoadOp::DONT_CARE,
             _attachment_store_operation: vk::AttachmentStoreOp::STORE,
             _attachment_final_layout: vk::ImageLayout::GENERAL,
             _attachment_reference_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,

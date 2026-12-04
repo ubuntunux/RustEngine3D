@@ -85,9 +85,14 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
         ..Default::default()
     };
 
+    let atm_quality_tier = precomputed_atmosphere::Atmosphere::get_effective_atmosphere_quality_tier(
+        constants::get_render_quality_level(),
+        constants::get_ocean_quality(),
+    );
+    let atm_divisor = precomputed_atmosphere::Atmosphere::get_atmosphere_resolution_divisor(atm_quality_tier);
     let precomputed_atmosphere_texture_create_info = TextureCreateInfo {
-        _texture_width: (render_viewport_width / 2).max(1),
-        _texture_height: (render_viewport_height / 2).max(1),
+        _texture_width: (render_viewport_width / atm_divisor).max(1),
+        _texture_height: (render_viewport_height / atm_divisor).max(1),
         _texture_format: vk::Format::R16G16B16A16_SFLOAT,
         _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
         ..Default::default()

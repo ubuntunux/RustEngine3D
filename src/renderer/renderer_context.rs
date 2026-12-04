@@ -723,9 +723,7 @@ impl<'a> RendererContext<'a> {
             pipeline_binding_data,
             custom_descriptor_sets,
         );
-        if let Some(push_constant_data) = push_constant_data {
-            self.upload_push_constant_data(command_buffer, pipeline_data, push_constant_data);
-        }
+        self.upload_pipeline_push_constant_or_default(command_buffer, pipeline_data, push_constant_data);
         self.dispatch_compute_pipeline(command_buffer, group_count_x, group_count_y, group_count_z);
     }
 
@@ -825,9 +823,7 @@ impl<'a> RendererContext<'a> {
             pipeline_binding_data,
             custom_descriptor_sets,
         );
-        if let Some(push_constant_data) = push_constant_data {
-            self.upload_push_constant_data(command_buffer, pipeline_data, push_constant_data);
-        }
+        self.upload_pipeline_push_constant_or_default(command_buffer, pipeline_data, push_constant_data);
         self.draw_elements_instanced(command_buffer, geometry_data, &[], 1);
         self.end_render_pass(command_buffer);
     }
@@ -882,9 +878,7 @@ impl<'a> RendererContext<'a> {
             pipeline_binding_data,
             custom_descriptor_sets,
         );
-        if let Some(push_constant_data) = push_constant_data {
-            self.upload_push_constant_data(command_buffer, pipeline_data, push_constant_data);
-        }
+        self.upload_pipeline_push_constant_or_default(command_buffer, pipeline_data, push_constant_data);
         self.draw_elements_instanced(command_buffer, geometry_data, instance_buffers, instance_count);
         self.end_render_pass(command_buffer);
     }
@@ -1076,6 +1070,29 @@ impl<'a> RendererContext<'a> {
         let descriptor_copies: &[vk::CopyDescriptorSet] = &[];
         unsafe {
             self._device.update_descriptor_sets(&[write_descriptor_set_offset], descriptor_copies);
+        }
+    }
+
+    fn upload_pipeline_push_constant_or_default(
+        &self,
+        command_buffer: CommandBuffer,
+        pipeline_data: &PipelineData,
+        push_constant_data: Option<&dyn PushConstant>,
+    ) {
+        if let Some(push_constant_data) = push_constant_data {
+            self.upload_push_constant_data(command_buffer, pipeline_data, push_constant_data);
+        } else {
+            for default_push_constant in pipeline_data._push_constant_data_list.iter() {
+                unsafe {
+                    self._device.cmd_push_constants(
+                        command_buffer,
+                        pipeline_data._pipeline_layout,
+                        default_push_constant._stage_flags,
+                        default_push_constant._offset,
+                        default_push_constant._push_constant.convert_to_bytes(),
+                    );
+                }
+            }
         }
     }
 

@@ -180,6 +180,7 @@ pub enum ImageLayoutTransition {
     TransferUndefToDepthStencilAttachement,
     TransferUndefToColorAttachement,
     TransferUndefToColorAttachementWithTransferSrc,
+    TransferUndefToGeneral,
 }
 
 #[derive(Debug, Clone)]
@@ -340,7 +341,19 @@ pub fn get_transition_dependent(image_layout_transition: ImageLayoutTransition) 
             _src_stage_mask: vk::PipelineStageFlags::TOP_OF_PIPE,
             _dst_stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
         },
+        ImageLayoutTransition::TransferUndefToGeneral => TransitionDependent {
+            _old_layout: vk::ImageLayout::UNDEFINED,
+            _new_layout: vk::ImageLayout::GENERAL,
+            _src_access_mask: vk::AccessFlags::empty(),
+            _dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            _src_stage_mask: vk::PipelineStageFlags::TOP_OF_PIPE,
+            _dst_stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
+        },
     }
+}
+
+pub fn default_render_target_layout_transition() -> ImageLayoutTransition {
+    ImageLayoutTransition::TransferUndefToGeneral
 }
 
 pub fn image_view_type_to_image_type(image_view_type: vk::ImageViewType) -> vk::ImageType {
@@ -1261,11 +1274,14 @@ fn create_texture_data_inner<T: Copy>(
         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
     };
     let (image_usage, image_aspect, image_layout_transition, image_format, image_layout) = if is_render_target {
+        // Render targets declare GENERAL in their descriptor image infos and are consumed
+        // directly by compute/transfer/LOAD passes without guaranteed prior render-pass transitions.
+        let default_rt_transition = default_render_target_layout_transition();
         if constants::DEPTH_FORMATS.contains(&texture_create_info._texture_format) {
             (
                 common_usage | vk::ImageUsageFlags::INPUT_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                 vk::ImageAspectFlags::DEPTH,
-                ImageLayoutTransition::TransferUndefToDepthAttachement,
+                default_rt_transition,
                 find_supported_format(
                     instance,
                     physical_device,
@@ -1279,7 +1295,7 @@ fn create_texture_data_inner<T: Copy>(
             (
                 common_usage | vk::ImageUsageFlags::INPUT_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                 vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-                ImageLayoutTransition::TransferUndefToDepthStencilAttachement,
+                default_rt_transition,
                 find_supported_format(
                     instance,
                     physical_device,
@@ -1301,7 +1317,7 @@ fn create_texture_data_inner<T: Copy>(
             (
                 color_usage,
                 vk::ImageAspectFlags::COLOR,
-                ImageLayoutTransition::TransferUndefToColorAttachement,
+                default_rt_transition,
                 texture_create_info._texture_format,
                 vk::ImageLayout::GENERAL,
             )
@@ -1803,4 +1819,21 @@ pub fn read_texture_data(
     buffer::destroy_buffer_data(device, &staging_buffer_data);
 
     texture_raw_data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_render_target_layout_transition_matches_general_descriptor_layout() {
+        let transition = default_render_target_layout_transition();
+        let dependent = get_transition_dependent(transition);
+        assert_eq!(dependent._old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(dependent._new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(dependent._src_stage_mask, vk::PipelineStageFlags::TOP_OF_PIPE);
+        assert_eq!(dependent._dst_stage_mask, vk::PipelineStageFlags::ALL_COMMANDS);
+        assert!(dependent._dst_access_mask.contains(vk::AccessFlags::MEMORY_READ));
+        assert!(dependent._dst_access_mask.contains(vk::AccessFlags::MEMORY_WRITE));
+    }
 }

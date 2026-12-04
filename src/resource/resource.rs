@@ -2849,6 +2849,34 @@ impl<'a> EngineResources<'a> {
         self._texture_data_map.insert(texture_data_name, entry);
     }
 
+    /// Quantizes normalized 3D R32_SFLOAT cloud/noise volumes to R8_UNORM at load time
+    /// to cut 3D VRAM/L2 footprint by 4x and unlock full-rate hardware trilinear filtering on low-end GPUs.
+    pub fn maybe_quantize_3d_noise_to_r8_unorm(
+        texture_name: &str,
+        image_view_type: vk::ImageViewType,
+        image_format: vk::Format,
+        image_data: Vec<u8>,
+    ) -> (vk::Format, Vec<u8>) {
+        let is_cloud_noise_volume = matches!(
+            texture_name,
+            "precomputed_atmosphere/cloud_3d" | "precomputed_atmosphere/noise_3d"
+        );
+        if is_cloud_noise_volume
+            && image_view_type == vk::ImageViewType::TYPE_3D
+            && image_format == vk::Format::R32_SFLOAT
+            && image_data.len() % 4 == 0
+        {
+            let mut quantized = Vec::with_capacity(image_data.len() / 4);
+            for chunk in image_data.chunks_exact(4) {
+                let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let byte = (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                quantized.push(byte);
+            }
+            return (vk::Format::R8_UNORM, quantized);
+        }
+        (image_format, image_data)
+    }
+
     fn load_binary_texture(
         renderer_context: &RendererContext,
         texture_name: &str,
@@ -2871,6 +2899,9 @@ impl<'a> EngineResources<'a> {
             log::error!("Binary texture data length mismatch in {:?}", file_path);
             return None;
         }
+
+        let (image_format, image_data) =
+            Self::maybe_quantize_3d_noise_to_r8_unorm(texture_name, image_view_type, image_format, image_data);
 
         let texture_create_info = TextureCreateInfo {
             _texture_name: texture_name.to_string(),
@@ -3880,5 +3911,92 @@ mod tests {
         let (raw, fmt) = EngineResources::convert_dynamic_image_to_rgba_raw(&rgba32f);
         assert_eq!(fmt, vk::Format::R32G32B32A32_SFLOAT);
         assert_eq!(raw.len(), 16);
+    }
+
+    #[test]
+    fn test_maybe_quantize_3d_noise_to_r8_unorm() {
+        let mut f32_bytes = Vec::new();
+        for &v in &[-0.1f32, 0.0, 0.5, 1.0, 1.2] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let (fmt, quantized) = EngineResources::maybe_quantize_3d_noise_to_r8_unorm(
+            "precomputed_atmosphere/cloud_3d",
+            vk::ImageViewType::TYPE_3D,
+            vk::Format::R32_SFLOAT,
+            f32_bytes.clone(),
+        );
+        assert_eq!(fmt, vk::Format::R8_UNORM);
+        assert_eq!(quantized, vec![0, 0, 128, 255, 255]);
+
+        // Unrelated textures must remain untouched
+        let (fmt_other, raw_other) = EngineResources::maybe_quantize_3d_noise_to_r8_unorm(
+            "precomputed_atmosphere/scattering",
+            vk::ImageViewType::TYPE_3D,
+            vk::Format::R32_SFLOAT,
+            f32_bytes.clone(),
+        );
+        assert_eq!(fmt_other, vk::Format::R32_SFLOAT);
+        assert_eq!(raw_other, f32_bytes);
+    }
+
+    #[test]
+    fn test_cloud_and_noise_3d_textures_are_tileable_across_all_axes() {
+        for filename in ["cloud_3d.texture", "noise_3d.texture"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("engine_resources/textures/precomputed_atmosphere")
+                .join(filename);
+            let bytes = std::fs::read(&path).expect("3D cloud/noise texture must exist");
+            assert!(bytes.len() > 40);
+            let w = i32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let h = i32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let d = i32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let payload = &bytes[40..];
+            assert_eq!(payload.len(), w * h * d * 4);
+
+            let voxel = |z: usize, y: usize, x: usize| -> f32 {
+                let idx = ((z * h + y) * w + x) * 4;
+                f32::from_le_bytes(payload[idx..idx + 4].try_into().unwrap())
+            };
+
+            let mut x_seam = 0.0f64;
+            let mut x_int = 0.0f64;
+            for z in 0..d {
+                for y in 0..h {
+                    x_seam += (voxel(z, y, 0) - voxel(z, y, w - 1)).abs() as f64;
+                    x_int += (voxel(z, y, 1) - voxel(z, y, 0)).abs() as f64;
+                }
+            }
+            assert!(
+                x_seam <= x_int * 1.25,
+                "{filename} X seam discontinuity: seam={x_seam} vs interior={x_int}"
+            );
+
+            let mut y_seam = 0.0f64;
+            let mut y_int = 0.0f64;
+            for z in 0..d {
+                for x in 0..w {
+                    y_seam += (voxel(z, 0, x) - voxel(z, h - 1, x)).abs() as f64;
+                    y_int += (voxel(z, 1, x) - voxel(z, 0, x)).abs() as f64;
+                }
+            }
+            assert!(
+                y_seam <= y_int * 1.25,
+                "{filename} Y seam discontinuity: seam={y_seam} vs interior={y_int}"
+            );
+
+            let mut z_seam = 0.0f64;
+            let mut z_int = 0.0f64;
+            for y in 0..h {
+                for x in 0..w {
+                    z_seam += (voxel(0, y, x) - voxel(d - 1, y, x)).abs() as f64;
+                    z_int += (voxel(1, y, x) - voxel(0, y, x)).abs() as f64;
+                }
+            }
+            assert!(
+                z_seam <= z_int * 1.25,
+                "{filename} Z seam discontinuity: seam={z_seam} vs interior={z_int}"
+            );
+        }
     }
 }

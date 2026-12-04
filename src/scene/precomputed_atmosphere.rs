@@ -1,9 +1,10 @@
 use crate::core::engine_service_locator::get_engine_resources;
+use crate::render_pass::precomputed_atmosphere::render_atmosphere;
 use crate::renderer::push_constants::{PushConstant, PushConstantName};
 use crate::renderer::render_context::RenderContext_TAA_Simple;
 use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_context::RendererContext;
-use crate::renderer::renderer_data::RendererData;
+use crate::renderer::renderer_data::{OceanQuality, RenderQualityLevel, RendererData};
 use crate::renderer::shader_buffer_data::AtmosphereConstants;
 use crate::renderer::utility;
 use crate::vulkan_context::debug_utils::ScopedDebugLabel;
@@ -1416,6 +1417,39 @@ impl<'a> Atmosphere<'a> {
         }
     }
 
+    pub fn get_effective_atmosphere_quality_tier(
+        quality_level: RenderQualityLevel,
+        ocean_quality: OceanQuality,
+    ) -> u32 {
+        match quality_level {
+            RenderQualityLevel::Low => 0,
+            RenderQualityLevel::Medium => 1,
+            RenderQualityLevel::High => 2,
+            RenderQualityLevel::Ultra => 3,
+            RenderQualityLevel::Custom => match ocean_quality {
+                OceanQuality::Low => 0,
+                OceanQuality::Medium => 1,
+                OceanQuality::High => 2,
+                OceanQuality::Ultra => 3,
+            },
+        }
+    }
+
+    pub fn get_atmosphere_resolution_divisor(quality_tier: u32) -> u32 {
+        match quality_tier {
+            0 => 4,
+            1 => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn compute_atmosphere_specialization_key(render_option: u32, quality_tier: u32) -> u32 {
+        let base = render_option & !render_atmosphere::ATMOSPHERE_SPEC_QUALITY_MASK;
+        let quality_bits = ((quality_tier.min(3)) << render_atmosphere::ATMOSPHERE_SPEC_QUALITY_SHIFT)
+            & render_atmosphere::ATMOSPHERE_SPEC_QUALITY_MASK;
+        base | quality_bits
+    }
+
     pub fn render_precomputed_atmosphere(
         &self,
         command_buffer: vk::CommandBuffer,
@@ -1424,7 +1458,9 @@ impl<'a> Atmosphere<'a> {
         renderer_context: &RendererContext<'a>,
         render_light_probe_mode: bool,
         render_option: u32,
+        quality_tier: u32,
     ) {
+        let spec_key = Self::compute_atmosphere_specialization_key(render_option, quality_tier);
         // Render Atmosphere
         renderer_context.render_material_instance_specialized(
             command_buffer,
@@ -1438,7 +1474,7 @@ impl<'a> Atmosphere<'a> {
                 _render_light_probe_mode: if render_light_probe_mode { 1 } else { 0 },
                 ..Default::default()
             }),
-            render_option,
+            spec_key,
         );
 
         // Analytical temporal reprojection & resolve for sky/clouds (write & composite same ping-pong slot)
@@ -1526,5 +1562,48 @@ mod tests {
             Atmosphere::resolve_taa_ping_pong_index(RenderTargetType::PRECOMPUTED_ATMOSPHERE_COLOR_RESOLVED_PREV),
             1
         );
+    }
+
+    #[test]
+    fn test_atmosphere_quality_tier_divisor_and_specialization_key() {
+        assert_eq!(
+            Atmosphere::get_effective_atmosphere_quality_tier(RenderQualityLevel::Low, OceanQuality::Ultra),
+            0
+        );
+        assert_eq!(
+            Atmosphere::get_effective_atmosphere_quality_tier(RenderQualityLevel::Medium, OceanQuality::Low),
+            1
+        );
+        assert_eq!(
+            Atmosphere::get_effective_atmosphere_quality_tier(RenderQualityLevel::High, OceanQuality::Low),
+            2
+        );
+        assert_eq!(
+            Atmosphere::get_effective_atmosphere_quality_tier(RenderQualityLevel::Ultra, OceanQuality::Low),
+            3
+        );
+        assert_eq!(
+            Atmosphere::get_effective_atmosphere_quality_tier(RenderQualityLevel::Custom, OceanQuality::Low),
+            0
+        );
+        assert_eq!(
+            Atmosphere::get_effective_atmosphere_quality_tier(RenderQualityLevel::Custom, OceanQuality::High),
+            2
+        );
+
+        assert_eq!(Atmosphere::get_atmosphere_resolution_divisor(0), 4);
+        assert_eq!(Atmosphere::get_atmosphere_resolution_divisor(1), 3);
+        assert_eq!(Atmosphere::get_atmosphere_resolution_divisor(2), 2);
+        assert_eq!(Atmosphere::get_atmosphere_resolution_divisor(3), 2);
+
+        let key_low = Atmosphere::compute_atmosphere_specialization_key(0x0000_0018, 0);
+        let key_ultra = Atmosphere::compute_atmosphere_specialization_key(0x0000_0018, 3);
+        assert_eq!(key_low & render_atmosphere::ATMOSPHERE_SPEC_QUALITY_MASK, 0);
+        assert_eq!(
+            (key_ultra & render_atmosphere::ATMOSPHERE_SPEC_QUALITY_MASK)
+                >> render_atmosphere::ATMOSPHERE_SPEC_QUALITY_SHIFT,
+            3
+        );
+        assert_eq!(key_ultra & 0x0000_0018, 0x0000_0018);
     }
 }

@@ -836,6 +836,13 @@ void apply_image_based_lighting(
     vec3 ibl_diffuse_light = textureLod(texture_probe, bent_normal, diffuse_irradiance_mipmap).xyz;
     vec3 ibl_specular_light = textureLod(texture_probe, R, roughness * max_spec_mipmap).xyz;
 
+    // Prevent shadowed/backlit silhouettes (R ~= sun_direction at grazing NoV) from reflecting
+    // unoccluded sun-disc/corona radiance from the sky probe as a bright outline band
+    float sun_facing_vis = shadow_factor * smoothstep(-0.15, 0.25, raw_NoL);
+    float r_dot_sun = saturate(dot(R, sun_direction));
+    float backlit_spec_suppress = pow(r_dot_sun, 4.0) * (1.0 - sun_facing_vis);
+    ibl_specular_light *= mix(1.0, 0.18, backlit_spec_suppress);
+
     // Multi-bounce GI boost: single-scatter sky probe underestimates real-world multi-bounce ambient fill
     const float IBL_DIFFUSE_INTENSITY = 1.45;
     const float IBL_SPECULAR_INTENSITY = 1.20;
@@ -883,15 +890,18 @@ void apply_image_based_lighting(
     // Cube Map-based Stylized Rim Light: broad prefiltered env sample along grazing silhouette (ToD & roughness aware)
     if ((render_option & RenderOption_RenderRimLight) != 0u)
     {
-        vec3 rim_dir = safe_normalize(mix(R, N + vec3(0.0, 0.35, 0.0), 0.35));
-        vec3 rim_env = textureLod(texture_probe, rim_dir, max_spec_mipmap * 0.65).xyz;
+        vec3 rim_dir = safe_normalize(mix(R, N + vec3(0.0, 0.55, 0.0), 0.55));
+        vec3 rim_env = textureLod(texture_probe, rim_dir, max_spec_mipmap * 0.78).xyz;
         // Soft HDR clamp so direct sun-disk pixels in the cube map do not blow out silhouette edges
         rim_env = rim_env / (1.0 + get_luminance(rim_env) * 0.65);
         float rim_fresnel = pow(1.0 - NoV, 3.2);
-        float rim_facing = smoothstep(-0.35, 0.55, N.y) * (0.45 + 0.55 * saturate(raw_NoL * 0.5 + 0.5));
+        float rim_r_dot_sun = saturate(dot(rim_dir, sun_direction));
+        float rim_sun_suppress = pow(rim_r_dot_sun, 3.0) * (1.0 - sun_facing_vis);
+        float rim_shadow_mask = mix(0.22, 1.0, shadow_factor);
+        float rim_facing = smoothstep(-0.25, 0.60, N.y) * mix(0.15, 1.0, smoothstep(-0.25, 0.55, raw_NoL)) * rim_shadow_mask;
         float rim_roughness_mask = mix(0.25, 1.0, roughness);
         float rim_cave_mask = mix(0.28, 1.0, sky_visibility) * ao_factor;
-        specular_light.xyz += rim_env * rim_fresnel * rim_facing * rim_roughness_mask * rim_cave_mask * 0.55;
+        specular_light.xyz += rim_env * rim_fresnel * rim_facing * rim_roughness_mask * rim_cave_mask * (1.0 - rim_sun_suppress * 0.85) * 0.42;
     }
 }
 
