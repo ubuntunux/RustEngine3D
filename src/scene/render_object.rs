@@ -755,8 +755,30 @@ impl<'a> RenderObjectData<'a> {
     }
 
     pub fn set_animation_none(&mut self, layer: AnimationLayer) {
+        self.set_animation_none_with_blend(layer, 0.0);
+    }
+
+    pub fn set_animation_none_with_blend(&mut self, layer: AnimationLayer, blend_out_time: f32) {
         let index = layer as usize;
         if index < self._animation_play_infos.len() {
+            let was_valid = self._animation_play_infos[index].is_valid();
+            let effective_blend = if blend_out_time > 0.0 {
+                blend_out_time
+            } else {
+                self._animation_play_infos[index]._animation_fade_out_time
+            };
+            if layer == AnimationLayer::ActionLayer && was_valid && effective_blend > 0.0 && self._bone_count > 0 {
+                let base_index = AnimationLayer::BaseLayer as usize;
+                if base_index < self._animation_play_infos.len()
+                    && self._animation_play_infos[base_index]._animation_transforms.len() == self._bone_count
+                {
+                    let base_info = &mut self._animation_play_infos[base_index];
+                    base_info._last_animation_transforms.clone_from(&base_info._animation_transforms);
+                    base_info._animation_blend_time = effective_blend;
+                    base_info._animation_blend_ratio = 0.0;
+                    base_info._animation_elapsed_time = 0.0;
+                }
+            }
             self._animation_play_infos[index]._animation_mesh = None;
         } else {
             self._pending_animations[index] = Some(None);
@@ -781,6 +803,21 @@ impl<'a> RenderObjectData<'a> {
             return;
         }
 
+        let base_index = AnimationLayer::BaseLayer as usize;
+        let can_blend_from_base = layer == AnimationLayer::ActionLayer
+            && !self._animation_play_infos[index].is_valid()
+            && 0.0 < animation_args._animation_blend_time
+            && base_index < self._animation_play_infos.len()
+            && self._animation_play_infos[base_index].is_valid()
+            && self._animation_play_infos[base_index]._animation_elapsed_time > 0.0
+            && self._animation_play_infos[base_index]._animation_transforms.len() == self._bone_count;
+
+        let base_snapshot = if can_blend_from_base {
+            Some(self._animation_play_infos[base_index]._animation_transforms.clone())
+        } else {
+            None
+        };
+
         let animation_play_info = &mut self.get_animation_play_info_mut(layer);
         let was_valid_animation = animation_play_info.is_valid();
         let prev_animation_mesh_ptr: *mut MeshData = (if was_valid_animation {
@@ -789,9 +826,12 @@ impl<'a> RenderObjectData<'a> {
             std::ptr::null()
         }) as *mut MeshData;
         if animation_args._force_animation_setting || animation_mesh.as_ptr() != prev_animation_mesh_ptr {
-            animation_play_info.set_animation_play_info(animation_mesh, animation_args, was_valid_animation);
+            let enable_blend = was_valid_animation || base_snapshot.is_some();
+            animation_play_info.set_animation_play_info(animation_mesh, animation_args, enable_blend);
             if was_valid_animation && 0.0 < animation_play_info._animation_blend_time {
                 animation_play_info._last_animation_transforms.clone_from(&animation_play_info._animation_transforms);
+            } else if let Some(snapshot) = base_snapshot {
+                animation_play_info._last_animation_transforms = snapshot;
             }
         }
     }

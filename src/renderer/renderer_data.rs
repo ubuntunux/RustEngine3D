@@ -605,6 +605,7 @@ impl<'a> RendererData<'a> {
 
     pub fn toggle_render_option(&mut self, option: RenderOption) {
         self._render_option ^= option as u32;
+        constants::get_engine_config_mut()._current_render_option = self._render_option;
     }
 
     pub fn set_render_option(&mut self, option: RenderOption, enable: bool) {
@@ -613,6 +614,7 @@ impl<'a> RendererData<'a> {
         } else {
             self._render_option &= !(option as u32);
         }
+        constants::get_engine_config_mut()._current_render_option = self._render_option;
     }
 
     pub fn set_csm_cascade_count(&mut self, cascade_count: u32) {

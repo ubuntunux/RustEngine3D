@@ -868,6 +868,18 @@ impl<'a> SceneManager<'a> {
         }
         false
     }
+    pub fn overlaps_shadow_point_light(
+        shadow_point_lights: &[crate::scene::light::PointLightData],
+        geometry_bound_box: &BoundingBox,
+    ) -> bool {
+        for pl in shadow_point_lights.iter() {
+            if geometry_bound_box.intersects_sphere(&pl._light_position, pl._radius.max(0.001)) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn shadow_culling(
         light: &DirectionalLight,
         shadow_point_lights: &[crate::scene::light::PointLightData],
@@ -905,11 +917,8 @@ impl<'a> SceneManager<'a> {
             }
         }
         // Or if it overlaps any Dual-Paraboloid shadow-casting point light sphere
-        for pl in shadow_point_lights.iter() {
-            let max_dist = pl._radius + geometry_bound_box._radius;
-            if (c - pl._light_position).norm_squared() <= max_dist * max_dist {
-                return false;
-            }
+        if SceneManager::overlaps_shadow_point_light(shadow_point_lights, geometry_bound_box) {
+            return false;
         }
         true
     }
@@ -951,9 +960,12 @@ impl<'a> SceneManager<'a> {
                 && SceneManager::view_frustum_culling_geometry(camera, &render_object_data._bounding_box, &to_geometry)
                     == false;
 
+            let in_shadow_point_light =
+                SceneManager::overlaps_shadow_point_light(shadow_point_lights, &render_object_data._bounding_box);
             let is_render_shadow = render_object_data.is_visible()
                 && render_object_data._is_render_shadow
-                && SceneManager::shadow_culling(light, shadow_point_lights, &render_object_data._bounding_box) == false;
+                && (in_shadow_point_light
+                    || SceneManager::shadow_culling(light, &[], &render_object_data._bounding_box) == false);
 
             let is_render_height_map = enable_capture_height_map
                 && render_object_data.is_ready()
@@ -1013,7 +1025,8 @@ impl<'a> SceneManager<'a> {
                             _mesh_data: mesh_data_refcell.clone(),
                             _transform_offset: *render_element_transform_count,
                             _is_render_camera: is_render_camera && is_distance_culled == false,
-                            _is_render_shadow: is_render_shadow && is_distance_culled == false,
+                            _is_render_shadow: is_render_shadow
+                                && (in_shadow_point_light || is_distance_culled == false),
                             _is_render_height_map: is_render_height_map,
                             _geometry_index: geometry_index,
                             _geometry_data: mesh_data.get_geometry_data(geometry_index).clone(),
@@ -1600,8 +1613,14 @@ impl<'a> SceneManager<'a> {
                 Vec::with_capacity(self._point_light_object_map.len());
             for point_light_data in self._point_light_object_map.values() {
                 let pl = point_light_data.borrow();
+                let color = &pl._light_data._light_color;
+                if pl._light_data._radius <= 0.001 || (color.x <= 1e-4 && color.y <= 1e-4 && color.z <= 1e-4) {
+                    continue;
+                }
                 let to_light = pl._light_data._light_position - camera_position;
-                let dist = to_light.norm() - pl._light_data._radius;
+                let frustum_culled =
+                    main_camera._view_frustum_planes.iter().any(|plane| pl._light_data._radius < plane.dot(&to_light));
+                let dist = (to_light.norm() - pl._light_data._radius) + if frustum_culled { 10_000.0 } else { 0.0 };
                 point_light_candidates.push((dist, pl._cast_shadow, pl._light_data.clone()));
             }
             let (render_count, shadow_count) =
@@ -1750,17 +1769,21 @@ impl<'a> SceneManager<'a> {
             Vec::with_capacity(constants::MAX_SHADOW_POINT_LIGHTS);
         let mut non_shadow_lights: Vec<crate::scene::light::PointLightData> = Vec::with_capacity(MAX_POINT_LIGHTS);
 
-        for (_dist, cast_shadow, pl_data) in candidates.into_iter().take(MAX_POINT_LIGHTS) {
-            if cast_shadow && pl_data._radius > 0.001 && shadow_lights.len() < constants::MAX_SHADOW_POINT_LIGHTS {
+        for (_dist, cast_shadow, pl_data) in candidates.into_iter() {
+            let has_radius = pl_data._radius > 0.001;
+            let has_color =
+                pl_data._light_color.x > 1e-4 || pl_data._light_color.y > 1e-4 || pl_data._light_color.z > 1e-4;
+            if cast_shadow && has_radius && has_color && shadow_lights.len() < constants::MAX_SHADOW_POINT_LIGHTS {
                 shadow_lights.push(pl_data);
-            } else {
+            } else if non_shadow_lights.len() < MAX_POINT_LIGHTS {
                 non_shadow_lights.push(pl_data);
             }
         }
 
         let shadow_count = shadow_lights.len() as i32;
+        let remaining = MAX_POINT_LIGHTS.saturating_sub(shadow_lights.len());
         let mut total_count: i32 = 0;
-        for pl_data in shadow_lights.into_iter().chain(non_shadow_lights.into_iter()) {
+        for pl_data in shadow_lights.into_iter().chain(non_shadow_lights.into_iter().take(remaining)) {
             out_lights._point_light_data[total_count as usize] = pl_data;
             total_count += 1;
         }
@@ -1837,5 +1860,31 @@ mod tests {
         for i in 0..(constants::MAX_SHADOW_POINT_LIGHTS + 2) {
             assert_eq!(out_lights._point_light_data[i]._light_position.x, i as f32);
         }
+    }
+
+    #[test]
+    fn test_overlaps_shadow_point_light_preserves_small_caster_at_any_camera_distance() {
+        let light = make_pl(100.0, 20.0);
+        let caster_inside =
+            BoundingBox::create_bounding_box(&Vector3::new(112.0, 0.0, 0.0), &Vector3::new(112.3, 0.3, 0.3));
+        let caster_outside =
+            BoundingBox::create_bounding_box(&Vector3::new(125.0, 0.0, 0.0), &Vector3::new(125.3, 0.3, 0.3));
+        assert!(SceneManager::overlaps_shadow_point_light(
+            &[light.clone()],
+            &caster_inside
+        ));
+        assert!(!SceneManager::overlaps_shadow_point_light(&[light], &caster_outside));
+    }
+
+    #[test]
+    fn test_pack_render_point_lights_keeps_distant_shadow_light_past_many_non_shadow_lights() {
+        let mut out_lights = PointLights::default();
+        let mut candidates: Vec<_> =
+            (0..(MAX_POINT_LIGHTS + 4)).map(|i| (i as f32, false, make_pl(i as f32, 10.0))).collect();
+        candidates.push((500.0, true, make_pl(999.0, 25.0)));
+        let (total, shadow) = SceneManager::pack_render_point_lights(candidates, &mut out_lights);
+        assert_eq!(total, MAX_POINT_LIGHTS as i32);
+        assert_eq!(shadow, 1);
+        assert_eq!(out_lights._point_light_data[0]._light_position.x, 999.0);
     }
 }

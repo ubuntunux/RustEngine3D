@@ -520,8 +520,8 @@ float get_point_light_shadow_dpsm(
         return 1.0;
     }
 
-    // Normal-offset bias suppresses shadow acne on grazing slopes without light leaking
-    vec3 biased_pos = world_position + N * (0.025 + raw_dist * 0.012);
+    // Normal-offset bias suppresses shadow acne on grazing slopes without eroding distant low-profile shadows
+    vec3 biased_pos = world_position + N * min(0.025 + raw_dist * 0.006, 0.09);
     vec3 L = biased_pos - light_pos;
     float dist = length(L);
     if (dist >= light_radius)
