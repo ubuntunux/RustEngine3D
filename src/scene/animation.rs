@@ -101,11 +101,23 @@ pub struct SkeletonDataCreateInfo {
     pub _inv_bind_matrices: Vec<Matrix4<f32>>, // inverse matrix of bone
 }
 
+#[derive(Clone, Debug)]
+pub struct BoneAimOverride {
+    pub _bone_name: String,
+    pub _target_world_pos: Vector3<f32>,
+    pub _local_forward: Vector3<f32>,
+    pub _weight: f32,
+    pub _max_yaw_rad: f32,
+    pub _max_pitch_rad: f32,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
 pub struct AnimationBuffer {
     pub _prev_animation_buffer: Vec<Matrix4<f32>>,
     pub _animation_buffer: Vec<Matrix4<f32>>,
+    #[serde(skip)]
+    pub _bone_model_transforms: Vec<Matrix4<f32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -399,11 +411,43 @@ impl AnimationNodeData {
     }
 }
 
+pub fn compute_clamped_bone_aim_delta_quaternion(
+    desired_dir_local: &Vector3<f32>,
+    local_forward: &Vector3<f32>,
+    weight: f32,
+    max_yaw_rad: f32,
+    max_pitch_rad: f32,
+) -> Quaternion<f32> {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 1e-5 {
+        return Quaternion::new(1.0, 0.0, 0.0, 0.0);
+    }
+    let dir_norm = desired_dir_local.norm();
+    if dir_norm <= 1e-6 {
+        return Quaternion::new(1.0, 0.0, 0.0, 0.0);
+    }
+    let d = desired_dir_local / dir_norm;
+    let fwd_sign = if local_forward.z < 0.0 { -1.0_f32 } else { 1.0_f32 };
+    let fwd_comp = d.z * fwd_sign;
+    let horiz = (d.x * d.x + fwd_comp * fwd_comp).sqrt();
+
+    let raw_yaw = (fwd_sign * d.x).atan2(fwd_comp);
+    let raw_pitch = (-fwd_sign * d.y).atan2(horiz.max(1e-6));
+
+    let yaw = raw_yaw.clamp(-max_yaw_rad.abs(), max_yaw_rad.abs()) * w;
+    let pitch = raw_pitch.clamp(-max_pitch_rad.abs(), max_pitch_rad.abs()) * w;
+
+    let q_yaw = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
+    let q_pitch = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::x_axis(), pitch);
+    (q_yaw * q_pitch).into_inner()
+}
+
 impl AnimationBuffer {
     pub fn create_animation_buffer(bone_count: usize) -> AnimationBuffer {
         AnimationBuffer {
             _animation_buffer: vec![Matrix4::identity(); bone_count],
             _prev_animation_buffer: vec![Matrix4::identity(); bone_count],
+            _bone_model_transforms: vec![Matrix4::identity(); bone_count],
         }
     }
 
@@ -419,6 +463,9 @@ impl AnimationBuffer {
         if !animation_play_info.is_valid() {
             return;
         }
+        if self._bone_model_transforms.len() != self._animation_buffer.len() {
+            self._bone_model_transforms.resize(self._animation_buffer.len(), Matrix4::identity());
+        }
         let animation_transforms: &Vec<SimpleTransform> = &animation_play_info._animation_transforms;
         let animation_data_list: &Vec<AnimationData> =
             &animation_play_info._animation_mesh.as_ref().unwrap().borrow()._animation_data_list;
@@ -428,6 +475,7 @@ impl AnimationBuffer {
             let bone_node = &animation_data._nodes[bone_index];
             let transform =
                 ptr_as_ref(animation_data._skeleton)._transform * animation_transforms[bone_index].to_matrix();
+            self._bone_model_transforms[bone_index] = transform;
             self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
                 animation_transforms[bone_index].to_matrix()
             } else {
@@ -464,6 +512,7 @@ impl AnimationBuffer {
             let bone_index: usize = ptr_as_ref(*bone_data)._index;
             let bone_node = &animation_data._nodes[bone_index];
             let transform = ptr_as_ref(parent_matrix) * animation_transforms[bone_index].to_matrix();
+            self._bone_model_transforms[bone_index] = transform;
             self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
                 animation_transforms[bone_index].to_matrix()
             } else {
@@ -485,6 +534,117 @@ impl AnimationBuffer {
                     socket_borrowed._transform = transform.clone();
                 }
             }
+        }
+    }
+
+    pub fn apply_bone_aim_overrides(
+        &mut self,
+        animation_play_info: &mut AnimationPlayInfo,
+        object_world_transform: &Matrix4<f32>,
+        overrides: &[BoneAimOverride],
+        sockets: &mut HashMap<String, RcRefCell<Socket>>,
+    ) {
+        if overrides.is_empty() || !animation_play_info.is_valid() {
+            return;
+        }
+        let Some(anim_mesh_rc) = animation_play_info._animation_mesh.as_ref() else {
+            return;
+        };
+        let anim_mesh = anim_mesh_rc.borrow();
+        let Some(animation_data) = anim_mesh._animation_data_list.get(animation_play_info._animation_index) else {
+            return;
+        };
+        let skeleton = ptr_as_ref(animation_data._skeleton);
+        if self._bone_model_transforms.len() != self._animation_buffer.len() {
+            return;
+        }
+
+        // Resolve parent bones before child bones so child world transforms include parent aim bends.
+        let mut ordered: Vec<(u32, usize, usize)> = overrides
+            .iter()
+            .enumerate()
+            .filter_map(|(ov_idx, ov)| {
+                if ov._weight <= 1e-4 {
+                    return None;
+                }
+                let &bone_idx = skeleton._bone_index_map.get(&ov._bone_name)?;
+                let depth = skeleton._bones.get(bone_idx)?._depth;
+                Some((depth, bone_idx, ov_idx))
+            })
+            .collect();
+        ordered.sort_by_key(|&(depth, _, _)| depth);
+
+        for (_, bone_index, ov_idx) in ordered {
+            if bone_index >= self._bone_model_transforms.len()
+                || bone_index >= animation_play_info._animation_transforms.len()
+            {
+                continue;
+            }
+            let ov = &overrides[ov_idx];
+            let bone_world = object_world_transform * self._bone_model_transforms[bone_index];
+            let bone_pos = Vector3::new(bone_world[(0, 3)], bone_world[(1, 3)], bone_world[(2, 3)]);
+            let to_target = ov._target_world_pos - bone_pos;
+            if to_target.norm_squared() <= 1e-6 {
+                continue;
+            }
+            let x_col = bone_world.fixed_view::<3, 1>(0, 0).into_owned();
+            let y_col = bone_world.fixed_view::<3, 1>(0, 1).into_owned();
+            let z_col = bone_world.fixed_view::<3, 1>(0, 2).into_owned();
+            if x_col.norm_squared() <= 1e-8 || y_col.norm_squared() <= 1e-8 || z_col.norm_squared() <= 1e-8 {
+                continue;
+            }
+            let x_axis = x_col.normalize();
+            let y_axis = y_col.normalize();
+            let z_axis = z_col.normalize();
+            let d_world = to_target.normalize();
+            let d_local = Vector3::new(d_world.dot(&x_axis), d_world.dot(&y_axis), d_world.dot(&z_axis));
+
+            let q_delta = compute_clamped_bone_aim_delta_quaternion(
+                &d_local,
+                &ov._local_forward,
+                ov._weight,
+                ov._max_yaw_rad,
+                ov._max_pitch_rad,
+            );
+
+            let local_tf = &mut animation_play_info._animation_transforms[bone_index];
+            let updated_q = local_tf._rotation * q_delta;
+            if updated_q.norm_squared() > 1e-8 {
+                local_tf._rotation = updated_q.normalize();
+            }
+
+            let bone_data = &skeleton._bones[bone_index];
+            let parent_model = if bone_data._parent.is_null() {
+                skeleton._transform
+            } else {
+                let parent_idx = ptr_as_ref(bone_data._parent)._index;
+                self._bone_model_transforms[parent_idx]
+            };
+            let bone_node = &animation_data._nodes[bone_index];
+            let local_mat = animation_play_info._animation_transforms[bone_index].to_matrix();
+            let new_model = parent_model * local_mat;
+            self._bone_model_transforms[bone_index] = new_model;
+            self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
+                local_mat
+            } else {
+                new_model * ptr_as_ref(bone_node._bone)._inv_bind_matrix
+            };
+
+            for (_socket_name, socket) in sockets.iter_mut() {
+                let mut socket_borrowed = socket.borrow_mut();
+                let socket_bone_index = socket_borrowed._socket_data.borrow()._parent_bone_index;
+                if socket_bone_index == bone_index {
+                    socket_borrowed._transform = new_model;
+                }
+            }
+
+            self.update_hierarchical_animation_transform(
+                bone_data as *const BoneData,
+                &new_model,
+                animation_data,
+                &animation_play_info._animation_transforms,
+                sockets,
+            );
         }
     }
 }
@@ -755,5 +915,56 @@ impl Default for AnimationPlayArgs {
             _reset_animation_time: true,
             _animation_layers: std::ptr::null(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utilities::math;
+    use nalgebra::Vector4;
+
+    #[test]
+    fn test_compute_clamped_bone_aim_delta_quaternion_neg_z_forward() {
+        let fwd = Vector3::new(0.0, 0.0, -1.0);
+        let apply = |q: &Quaternion<f32>, v: &Vector3<f32>| -> Vector3<f32> {
+            let m = math::quaternion_to_matrix(q);
+            let r = m * Vector4::new(v.x, v.y, v.z, 0.0);
+            Vector3::new(r.x, r.y, r.z)
+        };
+
+        // Pitch down + yaw right in local space (e.g., tall Aru looking down and slightly right at Koa).
+        let target_dir = Vector3::new(0.32, -0.45, -0.83).normalize();
+        let q = compute_clamped_bone_aim_delta_quaternion(&target_dir, &fwd, 1.0, 1.2, 1.2);
+        let aimed = apply(&q, &fwd);
+        assert!(
+            (aimed - target_dir).norm() < 1e-4,
+            "expected aimed {aimed:?} to match {target_dir:?}"
+        );
+
+        // Pitch up + yaw left (e.g., Koa looking up at Aru).
+        let target_up = Vector3::new(-0.25, 0.50, -0.82).normalize();
+        let q_up = compute_clamped_bone_aim_delta_quaternion(&target_up, &fwd, 1.0, 1.2, 1.2);
+        let aimed_up = apply(&q_up, &fwd);
+        assert!(
+            (aimed_up - target_up).norm() < 1e-4,
+            "expected aimed {aimed_up:?} to match {target_up:?}"
+        );
+
+        // Clamping caps extreme angles.
+        let extreme = Vector3::new(0.95, -0.30, -0.05).normalize();
+        let max_yaw = 0.4_f32;
+        let q_clamped = compute_clamped_bone_aim_delta_quaternion(&extreme, &fwd, 1.0, max_yaw, 0.35);
+        let aimed_clamped = apply(&q_clamped, &fwd);
+        let yaw_actual = aimed_clamped.x.atan2(-aimed_clamped.z).abs();
+        assert!(
+            yaw_actual <= max_yaw + 1e-3,
+            "yaw {yaw_actual} exceeded limit {max_yaw}"
+        );
+
+        // Zero weight returns identity.
+        let q_zero = compute_clamped_bone_aim_delta_quaternion(&target_dir, &fwd, 0.0, 1.2, 1.2);
+        let aimed_zero = apply(&q_zero, &fwd);
+        assert!((aimed_zero - fwd).norm() < 1e-5);
     }
 }

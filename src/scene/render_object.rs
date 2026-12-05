@@ -3,7 +3,7 @@ use crate::ecs::entity::{EntityId, INVALID_ENTITY_ID};
 use crate::renderer::push_constants::PushConstantParameter;
 use crate::scene::animation::{
     AnimationBuffer, AnimationData, AnimationLayerData, AnimationPlayArgs, AnimationPlayInfo,
-    AnimationPlayInfoSaveData, INVALID_BONE_INDEX,
+    AnimationPlayInfoSaveData, BoneAimOverride, INVALID_BONE_INDEX,
 };
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::collision::{CollisionData, CollisionType};
@@ -114,6 +114,7 @@ pub struct RenderObjectData<'a> {
     pub _pending_push_constants: HashMap<String, PushConstantParameter>,
     pub _animation_buffer: Option<AnimationBuffer>,
     pub _bone_count: usize,
+    pub _bone_aim_overrides: Vec<BoneAimOverride>,
     pub _sockets: HashMap<String, RcRefCell<Socket>>,
     pub _material_instance_data_list: Vec<RcRefCell<MaterialInstanceData<'a>>>,
 }
@@ -190,6 +191,7 @@ impl<'a> RenderObjectData<'a> {
             _pending_push_constants: HashMap::new(),
             _animation_buffer: None,
             _bone_count: 0,
+            _bone_aim_overrides: Vec::new(),
             _sockets: sockets,
             _material_instance_data_list: material_instance_data_list,
         };
@@ -844,6 +846,26 @@ impl<'a> RenderObjectData<'a> {
         &self._animation_buffer.as_ref().unwrap()._animation_buffer
     }
 
+    pub fn set_bone_aim_overrides(&mut self, overrides: Vec<BoneAimOverride>) {
+        self._bone_aim_overrides = overrides;
+    }
+
+    pub fn clear_bone_aim_overrides(&mut self) {
+        self._bone_aim_overrides.clear();
+    }
+
+    pub fn get_bone_world_transform(&self, bone_name: &str) -> Option<Matrix4<f32>> {
+        let animation_buffer = self._animation_buffer.as_ref()?;
+        let base_animation = self._animation_play_infos.get(AnimationLayer::BaseLayer as usize)?;
+        let anim_mesh_rc = base_animation._animation_mesh.as_ref()?;
+        let anim_mesh = anim_mesh_rc.borrow();
+        let animation_data = anim_mesh._animation_data_list.get(base_animation._animation_index)?;
+        let skeleton = ptr_as_ref(animation_data._skeleton);
+        let &bone_index = skeleton._bone_index_map.get(bone_name)?;
+        let bone_model = animation_buffer._bone_model_transforms.get(bone_index)?;
+        Some(self._final_transform * bone_model)
+    }
+
     pub fn update_render_object_data(&mut self, delta_time: f32) {
         let became_ready = !self._is_ready && self.check_and_update_ready_state();
         let mut need_to_update_socket = false;
@@ -920,10 +942,18 @@ impl<'a> RenderObjectData<'a> {
                 }
 
                 // transform to matrix
-                let base_animation = ptr_as_ref(self.get_animation_play_info(AnimationLayer::BaseLayer));
+                let base_animation = ptr_as_mut(self.get_animation_play_info(AnimationLayer::BaseLayer));
                 let animation_buffer = self._animation_buffer.as_mut().unwrap();
                 animation_buffer.swap_animation_buffer();
                 animation_buffer.update_animation_buffer(base_animation, &mut self._sockets);
+                if !self._bone_aim_overrides.is_empty() {
+                    animation_buffer.apply_bone_aim_overrides(
+                        base_animation,
+                        &self._final_transform,
+                        &self._bone_aim_overrides,
+                        &mut self._sockets,
+                    );
+                }
                 if became_ready {
                     animation_buffer._prev_animation_buffer.clone_from(&animation_buffer._animation_buffer);
                 }
