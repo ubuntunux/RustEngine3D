@@ -127,6 +127,9 @@ pub struct EmitterDataCreateInfo {
     pub _friction: f32,
     pub _death_on_collide: bool,
     pub _allow_indoor_spawn: bool,
+    pub _sub_uv_columns: u32,
+    pub _sub_uv_rows: u32,
+    pub _fade_alpha: bool,
 }
 
 impl Default for EmitterDataCreateInfo {
@@ -167,6 +170,9 @@ impl Default for EmitterDataCreateInfo {
             _friction: 0.0,
             _death_on_collide: false,
             _allow_indoor_spawn: true,
+            _sub_uv_columns: 1,
+            _sub_uv_rows: 1,
+            _fade_alpha: false,
         }
     }
 }
@@ -208,6 +214,9 @@ pub struct EmitterData<'a> {
     pub _friction: f32,
     pub _death_on_collide: bool,
     pub _allow_indoor_spawn: bool,
+    pub _sub_uv_columns: u32,
+    pub _sub_uv_rows: u32,
+    pub _fade_alpha: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -322,8 +331,18 @@ impl<'a> EmitterData<'a> {
             _friction: emitter_data_create_info._friction.max(0.0),
             _death_on_collide: emitter_data_create_info._death_on_collide,
             _allow_indoor_spawn: emitter_data_create_info._allow_indoor_spawn,
+            _sub_uv_columns: emitter_data_create_info._sub_uv_columns.clamp(1, 255),
+            _sub_uv_rows: emitter_data_create_info._sub_uv_rows.clamp(1, 255),
+            _fade_alpha: emitter_data_create_info._fade_alpha,
         }
     }
+}
+
+pub fn pack_particle_sub_uv_flags(columns: u32, rows: u32, fade_alpha: bool) -> u32 {
+    let cols = columns.clamp(1, 255);
+    let rows = rows.clamp(1, 255);
+    let fade_bit = u32::from(fade_alpha) << 16;
+    (cols & 0xFF) | ((rows & 0xFF) << 8) | fade_bit
 }
 
 impl<'a> EffectInstance<'a> {

@@ -15,6 +15,7 @@ use crate::vulkan_context::texture::TextureRawData;
 use ash::vk;
 use nalgebra::{Matrix4, Vector4};
 
+const CAPTURE_HEIGHT_MAP_Y_MARGIN: f32 = 1.0;
 const SCENE_TOP_VIEW_HEIGHT_MARGIN: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -270,7 +271,12 @@ impl<'a> CaptureHeightMap<'a> {
 
     pub fn update_capture_height_map(&mut self, bounding_box: BoundingBox, dead_zone: f32) {
         self._dead_zone = dead_zone;
-        self._bounding_box = self.apply_capture_view_projection(bounding_box);
+        let mut expanded_min = bounding_box._min;
+        let mut expanded_max = bounding_box._max;
+        expanded_min.y -= CAPTURE_HEIGHT_MAP_Y_MARGIN;
+        expanded_max.y += CAPTURE_HEIGHT_MAP_Y_MARGIN;
+        let expanded_box = BoundingBox::create_bounding_box(&expanded_min, &expanded_max);
+        self._bounding_box = self.apply_capture_view_projection(expanded_box);
     }
 
     pub fn update_scene_top_view(&mut self, bounding_box: BoundingBox) {
@@ -307,8 +313,16 @@ mod tests {
         let terrain_bbox =
             BoundingBox::create_bounding_box(&Vector3::new(-50.0, 0.0, -50.0), &Vector3::new(50.0, 20.0, 50.0));
         capture.update_capture_height_map(terrain_bbox.clone(), -10.0);
-        assert_eq!(capture._bounding_box._min, terrain_bbox._min);
-        assert_eq!(capture._bounding_box._max, terrain_bbox._max);
+        assert_eq!(capture._bounding_box._min.x, terrain_bbox._min.x);
+        assert_eq!(capture._bounding_box._min.z, terrain_bbox._min.z);
+        assert_eq!(
+            capture._bounding_box._min.y,
+            terrain_bbox._min.y - CAPTURE_HEIGHT_MAP_Y_MARGIN
+        );
+        assert_eq!(
+            capture._bounding_box._max.y,
+            terrain_bbox._max.y + CAPTURE_HEIGHT_MAP_Y_MARGIN
+        );
         let terrain_vp = capture.get_shadow_view_projection().clone();
 
         // Waiting readback gates completion and readback frame cleanly
@@ -323,7 +337,7 @@ mod tests {
         let full_scene_bbox =
             BoundingBox::create_bounding_box(&Vector3::new(-50.0, 0.0, -50.0), &Vector3::new(50.0, 45.0, 50.0));
         capture.update_scene_top_view(full_scene_bbox);
-        assert_eq!(capture._bounding_box._max.y, 20.0);
+        assert_eq!(capture._bounding_box._max.y, 20.0 + CAPTURE_HEIGHT_MAP_Y_MARGIN);
         assert_ne!(*capture.get_shadow_view_projection(), terrain_vp);
 
         // Reset returns cleanly to Idle
@@ -340,6 +354,8 @@ mod tests {
         capture.update_capture_height_map(bbox.clone(), -10.0);
 
         let vp = capture.get_shadow_view_projection();
+        let expanded_min_y = capture._bounding_box._min.y;
+        let expanded_height = capture._bounding_box._max.y - expanded_min_y;
         let p_center = vp * Vector4::new(bbox._center.x, bbox._center.y, bbox._center.z, 1.0);
         let p_top = vp * Vector4::new(bbox._center.x, bbox._max.y, bbox._center.z, 1.0);
         let p_bottom = vp * Vector4::new(bbox._center.x, bbox._min.y, bbox._center.z, 1.0);
@@ -350,12 +366,41 @@ mod tests {
         assert!(p_center.x.abs() < 1e-4, "center x={}", p_center.x);
         assert!(p_center.y.abs() < 1e-4, "center y={}", p_center.y);
         assert!((p_center.z - 0.5).abs() < 1e-4, "center z={}", p_center.z);
-        // Reverse-Z top-down projection: max.y -> 1.0, min.y -> 0.0
-        assert!((p_top.z - 1.0).abs() < 1e-4, "top z={}", p_top.z);
-        assert!(p_bottom.z.abs() < 1e-4, "bottom z={}", p_bottom.z);
+        // Reverse-Z top-down projection stays strictly inside (0, 1) and reconstructs world Y accurately
+        assert!(p_top.z > 0.0 && p_top.z < 1.0, "top z={}", p_top.z);
+        assert!(p_bottom.z > 0.0 && p_bottom.z < 1.0, "bottom z={}", p_bottom.z);
+        assert!((expanded_min_y + p_top.z * expanded_height - bbox._max.y).abs() < 1e-4);
+        assert!((expanded_min_y + p_bottom.z * expanded_height - bbox._min.y).abs() < 1e-4);
         // X extents map tightly to [-1, 1]
         assert!((p_min_x.x.abs() - 1.0).abs() < 1e-4, "min_x={}", p_min_x.x);
         assert!((p_max_x.x.abs() - 1.0).abs() < 1e-4, "max_x={}", p_max_x.x);
+    }
+
+    #[test]
+    fn test_flat_tile_terrain_never_clips_at_z_bounds() {
+        let mut capture = CaptureHeightMap::create_capture_height_map(uuid::Uuid::new_v4());
+        // Matches test_assets 7x7 TileGround_01 grid (top surface entirely at Y = 1.0)
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-35.0, 0.0, -35.0), &Vector3::new(35.0, 1.0, 35.0));
+        capture.update_capture_height_map(bbox, -100.0);
+
+        let vp = capture.get_shadow_view_projection();
+        let min_y = capture._bounding_box._min.y;
+        let height_span = capture._bounding_box._max.y - min_y;
+        for &x in &[-35.0_f32, 0.0, 35.0] {
+            for &z in &[-35.0_f32, 0.0, 35.0] {
+                let top = vp * Vector4::new(x, 1.0, z, 1.0);
+                assert!(
+                    top.z > 0.01 && top.z < 0.99,
+                    "corner ({x}, 1.0, {z}) clipped: ndc_z={}",
+                    top.z
+                );
+                let reconstructed = min_y + top.z * height_span;
+                assert!(
+                    (reconstructed - 1.0).abs() < 1e-4,
+                    "corner ({x}, 1.0, {z}) height mismatch: {reconstructed}"
+                );
+            }
+        }
     }
 
     #[test]

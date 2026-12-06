@@ -35,9 +35,17 @@ void main() {
     vs_output.relative_position = relative_pos;
     gl_Position = vs_output.projection_pos;
 
-    const float play_time_ratio = saturate(particle_buffer._particle_elapsed_time / particle_buffer._particle_initial_life_time);
+    const float play_time_ratio = saturate(particle_buffer._particle_elapsed_time / max(particle_buffer._particle_initial_life_time, 0.0001));
+    const uint sub_uv_packed = gpu_particle_static_constants[pushConstant._allocated_emitter_index]._sub_uv_packed;
+    const uint sub_uv_cols = max(1u, sub_uv_packed & 0xFFu);
+    const uint sub_uv_rows = max(1u, (sub_uv_packed >> 8u) & 0xFFu);
+    const bool fade_alpha = ((sub_uv_packed >> 16u) & 1u) != 0u;
 
-    vs_output.color = inColor;// * vec4(1.0, 1.0, 1.0, 1.0 - abs(play_time_ratio * 2.0 - 1.0));
+    float alpha_fade = 1.0;
+    if (fade_alpha) {
+        alpha_fade = smoothstep(0.0, 0.15, play_time_ratio) * (1.0 - smoothstep(0.65, 1.0, play_time_ratio));
+    }
+    vs_output.color = inColor * vec4(1.0, 1.0, 1.0, alpha_fade);
     // Note : Normalization is very important because tangent_to_world may have been scaled..
     vec3 vertex_normal = normalize(inNormal);
     vec3 vertex_tangent = normalize(inTangent);
@@ -51,5 +59,13 @@ void main() {
         vs_output.tangent_to_world[2] = -world_vertex_normal;
     }
 
-    vs_output.texCoord = inTexCoord;
+    if (sub_uv_cols > 1u || sub_uv_rows > 1u) {
+        const uint total_frames = sub_uv_cols * sub_uv_rows;
+        const uint frame_index = min(total_frames - 1u, uint(play_time_ratio * float(total_frames)));
+        const uint col = frame_index % sub_uv_cols;
+        const uint row = frame_index / sub_uv_cols;
+        vs_output.texCoord = (inTexCoord + vec2(float(col), float(row))) / vec2(float(sub_uv_cols), float(sub_uv_rows));
+    } else {
+        vs_output.texCoord = inTexCoord;
+    }
 }

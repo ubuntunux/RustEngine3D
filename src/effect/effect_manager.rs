@@ -48,7 +48,7 @@ pub struct GpuParticleStaticConstants {
     pub _friction: f32,
     pub _death_on_collide: u32,
     pub _allow_indoor_spawn: u32,
-    pub _reserved1: u32,
+    pub _sub_uv_packed: u32,
 }
 
 #[repr(C)]
@@ -443,6 +443,11 @@ impl<'a> EffectManager<'a> {
                 gpu_particle_static_constant._friction = emitter_data._friction;
                 gpu_particle_static_constant._death_on_collide = u32::from(emitter_data._death_on_collide);
                 gpu_particle_static_constant._allow_indoor_spawn = u32::from(emitter_data._allow_indoor_spawn);
+                gpu_particle_static_constant._sub_uv_packed = pack_particle_sub_uv_flags(
+                    emitter_data._sub_uv_columns,
+                    emitter_data._sub_uv_rows,
+                    emitter_data._fade_alpha,
+                );
                 emitter._need_to_upload_static_constant_buffer = false;
             }
 

@@ -51,7 +51,7 @@ struct GpuParticleStaticConstants
     float _friction;
     uint _death_on_collide;
     uint _allow_indoor_spawn;
-    uint _reserved1;
+    uint _sub_uv_packed;
 };
 
 struct GpuParticleDynamicConstants
