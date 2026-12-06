@@ -517,9 +517,6 @@ impl<'a> RenderObjectData<'a> {
 
         for layer_idx in 0..AnimationLayer::COUNT {
             let layer: AnimationLayer = unsafe { std::mem::transmute(layer_idx as i32) };
-            if let Some(layer_ptr) = self._pending_animation_layers[layer_idx].take() {
-                self.set_animation_layers(layer_ptr, layer);
-            }
             if let Some(pending_anim) = self._pending_animations[layer_idx].take() {
                 match pending_anim {
                     Some((anim_mesh, anim_args)) => {
@@ -534,6 +531,11 @@ impl<'a> RenderObjectData<'a> {
                         self.set_animation_none(layer);
                     }
                 }
+            }
+            if self._pending_animations[layer_idx].is_none()
+                && let Some(layer_ptr) = self._pending_animation_layers[layer_idx].take()
+            {
+                self.set_animation_layers(layer_ptr, layer);
             }
         }
     }
@@ -740,6 +742,9 @@ impl<'a> RenderObjectData<'a> {
 
     pub fn set_animation_layers(&mut self, animation_layers: *const AnimationLayerData, layer: AnimationLayer) {
         let index = layer as usize;
+        if let Some(Some((_, ref mut anim_args))) = self._pending_animations[index] {
+            anim_args._animation_layers = animation_layers;
+        }
         if index < self._animation_play_infos.len() {
             self._animation_play_infos[index]._animation_layers = animation_layers;
         } else {
@@ -749,6 +754,9 @@ impl<'a> RenderObjectData<'a> {
 
     pub fn clear_animation_layers(&mut self, layer: AnimationLayer) {
         let index = layer as usize;
+        if let Some(Some((_, ref mut anim_args))) = self._pending_animations[index] {
+            anim_args._animation_layers = std::ptr::null();
+        }
         if index < self._animation_play_infos.len() {
             self._animation_play_infos[index]._animation_layers = std::ptr::null();
         } else {
