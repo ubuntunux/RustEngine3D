@@ -14,11 +14,151 @@ pub struct HeightMapData {
     _normal_map_data: Vec<Vector3<f32>>,
     _height_map_data: Vec<Vec<f32>>,
     _initialized: bool,
+    _top_view_bounding_box: BoundingBox,
+    _top_view_width: i32,
+    _top_view_height: i32,
+    _top_view_height_map_data: Vec<f32>,
+    _top_view_initialized: bool,
 }
 
 impl HeightMapData {
     pub fn is_initialized(&self) -> bool {
         self._initialized
+    }
+
+    pub fn is_top_view_initialized(&self) -> bool {
+        self._top_view_initialized
+    }
+
+    pub fn clear_top_view_height_map_data(&mut self) {
+        self._top_view_bounding_box = BoundingBox::default();
+        self._top_view_width = 0;
+        self._top_view_height = 0;
+        self._top_view_height_map_data.clear();
+        self._top_view_initialized = false;
+    }
+
+    pub fn initialize_top_view_height_map_data(
+        &mut self,
+        bounding_box: &BoundingBox,
+        width: i32,
+        height: i32,
+        height_map_data: &[f32],
+    ) {
+        let pixel_count = (width.max(0) as usize).saturating_mul(height.max(0) as usize);
+        if width <= 1 || height <= 1 || height_map_data.len() < pixel_count {
+            self.clear_top_view_height_map_data();
+            return;
+        }
+
+        self._top_view_bounding_box = bounding_box.clone();
+        self._top_view_width = width;
+        self._top_view_height = height;
+
+        let min_y = bounding_box._min.y;
+        let max_height = bounding_box._extents.y * 2.0;
+        self._top_view_height_map_data.clear();
+        self._top_view_height_map_data.reserve(pixel_count);
+        for &raw_depth in height_map_data.iter().take(pixel_count) {
+            if raw_depth > 0.0 {
+                self._top_view_height_map_data.push(min_y + raw_depth * max_height);
+            } else {
+                self._top_view_height_map_data.push(f32::NEG_INFINITY);
+            }
+        }
+        self._top_view_initialized = true;
+    }
+
+    pub fn get_top_view_texcoord(&self, pos: &Vector3<f32>) -> Vector2<f32> {
+        let span_x = self._top_view_bounding_box._extents.x * 2.0;
+        let span_z = self._top_view_bounding_box._extents.z * 2.0;
+        if span_x <= f32::EPSILON || span_z <= f32::EPSILON {
+            return Vector2::new(-1.0, -1.0);
+        }
+        Vector2::new(
+            (pos.x - self._top_view_bounding_box._min.x) / span_x,
+            if HEIGHT_MAP_INVERT_TEXCOORD_Y {
+                1.0 - ((pos.z - self._top_view_bounding_box._min.z) / span_z)
+            } else {
+                (pos.z - self._top_view_bounding_box._min.z) / span_z
+            },
+        )
+    }
+
+    pub fn get_top_view_height_point(&self, pos: &Vector3<f32>) -> Option<f32> {
+        if !self._top_view_initialized {
+            return None;
+        }
+        let texcoord = self.get_top_view_texcoord(pos);
+        if texcoord.x < 0.0 || texcoord.x > 1.0 || texcoord.y < 0.0 || texcoord.y > 1.0 {
+            return None;
+        }
+        let width = self._top_view_width;
+        let height = self._top_view_height;
+        let pixel_x = (texcoord.x.clamp(0.0, 1.0) * (width - 1) as f32).round() as i32;
+        let pixel_y = (texcoord.y.clamp(0.0, 1.0) * (height - 1) as f32).round() as i32;
+        let pixel_index = (pixel_y * width + pixel_x) as usize;
+        let world_y = *self._top_view_height_map_data.get(pixel_index)?;
+        world_y.is_finite().then_some(world_y)
+    }
+
+    pub fn get_top_view_height_bilinear(&self, pos: &Vector3<f32>) -> Option<f32> {
+        if !self._top_view_initialized {
+            return None;
+        }
+        let texcoord = self.get_top_view_texcoord(pos);
+        if texcoord.x < 0.0 || texcoord.x > 1.0 || texcoord.y < 0.0 || texcoord.y > 1.0 {
+            return None;
+        }
+        let width = self._top_view_width;
+        let height = self._top_view_height;
+        let pixel_pos_x = texcoord.x.clamp(0.0, 1.0) * (width - 1) as f32;
+        let pixel_pos_y = texcoord.y.clamp(0.0, 1.0) * (height - 1) as f32;
+        let frac_x = pixel_pos_x.fract();
+        let frac_y = pixel_pos_y.fract();
+        let x0 = pixel_pos_x.floor() as i32;
+        let y0 = pixel_pos_y.floor() as i32;
+        let x1 = pixel_pos_x.ceil() as i32;
+        let y1 = pixel_pos_y.ceil() as i32;
+
+        let samples = [
+            ((y0 * width + x0) as usize, (1.0 - frac_x) * (1.0 - frac_y)),
+            ((y0 * width + x1) as usize, frac_x * (1.0 - frac_y)),
+            ((y1 * width + x0) as usize, (1.0 - frac_x) * frac_y),
+            ((y1 * width + x1) as usize, frac_x * frac_y),
+        ];
+
+        let mut weighted_sum = 0.0_f32;
+        let mut valid_weight = 0.0_f32;
+        for (idx, weight) in samples {
+            if let Some(&world_y) = self._top_view_height_map_data.get(idx)
+                && world_y.is_finite()
+            {
+                weighted_sum += world_y * weight;
+                valid_weight += weight;
+            }
+        }
+
+        if valid_weight > f32::EPSILON {
+            Some(weighted_sum / valid_weight)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if an overhead surface (roof, cave ceiling, cliff overhang, or canopy)
+    /// exists strictly above `pos.y + min_overhead_clearance` in the CPU top-view heightmap.
+    /// Requires both nearest-texel and bilinear heights to exceed the threshold so tall
+    /// vertical walls do not bleed false shelter onto open ground beside them.
+    pub fn is_under_top_view_cover(&self, pos: &Vector3<f32>, min_overhead_clearance: f32) -> bool {
+        let threshold_y = pos.y + min_overhead_clearance.max(0.0);
+        match (
+            self.get_top_view_height_point(pos),
+            self.get_top_view_height_bilinear(pos),
+        ) {
+            (Some(point_y), Some(bilinear_y)) => point_y > threshold_y && bilinear_y > threshold_y,
+            _ => false,
+        }
     }
 
     pub fn initialize_height_map_data(
@@ -401,5 +541,83 @@ impl HeightMapData {
 
         //log::info!("\t[{:?}] Finish! collided: {:?}, lod: {:?}, start_pos: {:?}, collision_point: {:?}, move_dir: {:?}, dist: {:?}", debug_loop_count, collided, lod, start_pos, collision_point, move_dir, (start_pos - &*collision_point).norm());
         collided
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_top_view_height_map_cover_and_wall_bleed_prevention() {
+        let mut hm = HeightMapData::default();
+        assert!(!hm.is_top_view_initialized());
+        assert_eq!(hm.get_top_view_height_point(&Vector3::zeros()), None);
+        assert_eq!(hm.get_top_view_height_bilinear(&Vector3::zeros()), None);
+        assert!(!hm.is_under_top_view_cover(&Vector3::zeros(), 1.2));
+
+        // 8x8 top-view heightmap spanning X in [0, 7], Z in [0, 7], Y in [-1, 19] (span = 20m)
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(0.0, -1.0, 0.0), &Vector3::new(7.0, 19.0, 7.0));
+        let width = 8_i32;
+        let height = 8_i32;
+        let ground_depth = (0.0 - (-1.0)) / 20.0; // world Y = 0.0
+        let roof_depth = (4.0 - (-1.0)) / 20.0; // world Y = 4.0
+        let wall_depth = (12.0 - (-1.0)) / 20.0; // world Y = 12.0
+        let mut raw = vec![ground_depth; (width * height) as usize];
+
+        // Roof patch covering pixels x in 2..=4, y in 2..=4
+        for py in 2..=4 {
+            for px in 2..=4 {
+                raw[(py * width + px) as usize] = roof_depth;
+            }
+        }
+        // Tall vertical cliff/wall at px = 6, py in 0..=7
+        for py in 0..height {
+            raw[(py * width + 6) as usize] = wall_depth;
+        }
+        // Empty sky pixel at (0, 0)
+        raw[0] = 0.0;
+
+        hm.initialize_top_view_height_map_data(&bbox, width, height, &raw);
+        assert!(hm.is_top_view_initialized());
+
+        // Pixel (px=3, py=3) corresponds to world x=3.0, z=4.0 (since HEIGHT_MAP_INVERT_TEXCOORD_Y = true -> z = 7 - 3)
+        let under_roof = Vector3::new(3.0, 0.0, 4.0);
+        assert!((hm.get_top_view_height_point(&under_roof).unwrap() - 4.0).abs() < 1e-4);
+        assert!((hm.get_top_view_height_bilinear(&under_roof).unwrap() - 4.0).abs() < 1e-4);
+        assert!(hm.is_under_top_view_cover(&under_roof, 1.2));
+
+        // Standing ON TOP of the roof (Y = 4.0) is NOT sheltered
+        let on_roof = Vector3::new(3.0, 4.0, 4.0);
+        assert!(!hm.is_under_top_view_cover(&on_roof, 1.2));
+
+        // Open ground (px=1, py=5 -> x=1.0, z=2.0) is NOT sheltered
+        let open_ground = Vector3::new(1.0, 0.0, 2.0);
+        assert!((hm.get_top_view_height_point(&open_ground).unwrap() - 0.0).abs() < 1e-4);
+        assert!(!hm.is_under_top_view_cover(&open_ground, 1.2));
+
+        // Standing 0.25m outside a 12m vertical wall (x=5.25 -> nearest pixel is px=5 ground, bilinear blends toward 12m)
+        let beside_tall_wall = Vector3::new(5.25, 0.0, 2.0);
+        assert!(hm.get_top_view_height_bilinear(&beside_tall_wall).unwrap() > 2.0);
+        assert!((hm.get_top_view_height_point(&beside_tall_wall).unwrap() - 0.0).abs() < 1e-4);
+        assert!(
+            !hm.is_under_top_view_cover(&beside_tall_wall, 1.2),
+            "tall vertical wall must not bleed false shelter onto adjacent open ground"
+        );
+
+        // Empty sky pixel (px=0, py=0 -> x=0.0, z=7.0) returns None and false
+        let empty_sky = Vector3::new(0.0, 0.0, 7.0);
+        assert_eq!(hm.get_top_view_height_point(&empty_sky), None);
+        assert!(!hm.is_under_top_view_cover(&empty_sky, 1.2));
+
+        // Out of bounds returns None and false
+        let out_of_bounds = Vector3::new(100.0, 0.0, 100.0);
+        assert_eq!(hm.get_top_view_height_point(&out_of_bounds), None);
+        assert!(!hm.is_under_top_view_cover(&out_of_bounds, 1.2));
+
+        // Clear resets top-view state cleanly
+        hm.clear_top_view_height_map_data();
+        assert!(!hm.is_top_view_initialized());
+        assert!(!hm.is_under_top_view_cover(&under_roof, 1.2));
     }
 }

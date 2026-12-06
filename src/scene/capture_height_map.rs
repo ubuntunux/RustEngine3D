@@ -1,3 +1,4 @@
+use crate::constants::MAX_FRAME_COUNT;
 use crate::render_pass::render_object::capture_height_map;
 use crate::renderer::render_target::RenderTargetType;
 use crate::renderer::renderer_context::RendererContext;
@@ -8,6 +9,7 @@ use crate::scene::light::{DirectionalLight, DirectionalLightCreateInfo};
 use crate::scene::render_element::RenderElementData;
 use crate::scene::scene_manager::SceneObjectID;
 use crate::utilities::math;
+use crate::vulkan_context::buffer;
 use crate::vulkan_context::debug_utils::ScopedDebugLabel;
 use crate::vulkan_context::geometry_buffer::GeometryData;
 use crate::vulkan_context::texture;
@@ -29,6 +31,9 @@ pub enum CaptureHeightMapState {
     },
     PendingSceneTopView,
     RenderingSceneTopView,
+    WaitingSceneTopViewReadback {
+        _target_frame: u64,
+    },
 }
 
 #[derive(Default)]
@@ -41,6 +46,9 @@ pub struct CaptureHeightMap<'a> {
     pub _dead_zone: f32,
     pub _stretch_height_map_xz: bool,
     pub _bounding_box: BoundingBox,
+    pub _top_view_bounding_box: BoundingBox,
+    pub _readback_frame_index: usize,
+    pub _pending_scene_top_view_recapture: bool,
     pub _height_map_data: HeightMapData,
 }
 
@@ -64,6 +72,9 @@ impl<'a> CaptureHeightMap<'a> {
             _dead_zone: 0.0,
             _stretch_height_map_xz: false,
             _bounding_box: BoundingBox::default(),
+            _top_view_bounding_box: BoundingBox::default(),
+            _readback_frame_index: 0,
+            _pending_scene_top_view_recapture: false,
             _height_map_data: HeightMapData::default(),
         }
     }
@@ -76,17 +87,32 @@ impl<'a> CaptureHeightMap<'a> {
             CaptureHeightMapState::Idle
                 | CaptureHeightMapState::PendingSceneTopView
                 | CaptureHeightMapState::RenderingSceneTopView
+                | CaptureHeightMapState::WaitingSceneTopViewReadback { .. }
         )
     }
     pub fn request_terrain_capture(&mut self) {
         self._static_render_elements.clear();
+        self._pending_scene_top_view_recapture = false;
+        self._height_map_data.clear_top_view_height_map_data();
         self._state = CaptureHeightMapState::PendingTerrainCapture;
     }
     pub fn request_scene_top_view(&mut self) {
-        // Stage 1 automatically chains into PendingSceneTopView once terrain readback finishes
-        if self.is_capture_height_map_complete() {
-            self._static_render_elements.clear();
-            self._state = CaptureHeightMapState::PendingSceneTopView;
+        match self._state {
+            CaptureHeightMapState::Idle => {
+                self._static_render_elements.clear();
+                self._state = CaptureHeightMapState::PendingSceneTopView;
+            }
+            CaptureHeightMapState::RenderingSceneTopView
+            | CaptureHeightMapState::WaitingSceneTopViewReadback { .. } => {
+                // Coalesce requests arriving during an in-flight Stage 2 capture/readback into one follow-up pass
+                self._pending_scene_top_view_recapture = true;
+            }
+            // Stage 1 automatically chains into PendingSceneTopView once terrain readback finishes;
+            // PendingSceneTopView is already queued.
+            CaptureHeightMapState::PendingTerrainCapture
+            | CaptureHeightMapState::RenderingTerrain
+            | CaptureHeightMapState::WaitingTerrainReadback { .. }
+            | CaptureHeightMapState::PendingSceneTopView => {}
         }
     }
     pub fn finish_terrain_gather(&mut self, bounding_box: BoundingBox, dead_zone: f32) {
@@ -99,6 +125,7 @@ impl<'a> CaptureHeightMap<'a> {
     }
     pub fn finish_scene_top_view_gather(&mut self, bounding_box: BoundingBox) {
         if self._static_render_elements.is_empty() {
+            self._height_map_data.clear_top_view_height_map_data();
             self._state = CaptureHeightMapState::Idle;
         } else {
             self.update_scene_top_view(bounding_box);
@@ -114,7 +141,9 @@ impl<'a> CaptureHeightMap<'a> {
     pub fn need_to_read_back_height_map(&self, current_render_frame: u64) -> bool {
         matches!(
             self._state,
-            CaptureHeightMapState::WaitingTerrainReadback { _target_frame } if _target_frame <= current_render_frame
+            CaptureHeightMapState::WaitingTerrainReadback { _target_frame }
+                | CaptureHeightMapState::WaitingSceneTopViewReadback { _target_frame }
+                if _target_frame <= current_render_frame
         )
     }
     pub fn get_static_render_elements(&self) -> &Vec<RenderElementData<'a>> {
@@ -126,11 +155,14 @@ impl<'a> CaptureHeightMap<'a> {
     pub fn reset_capture_height_map(&mut self) {
         self._static_render_elements.clear();
         self._skeletal_render_elements.clear();
+        self._pending_scene_top_view_recapture = false;
+        self._height_map_data.clear_top_view_height_map_data();
         self._state = CaptureHeightMapState::Idle;
     }
     pub fn on_render_targets_recreated(&mut self) {
         self._static_render_elements.clear();
         self._skeletal_render_elements.clear();
+        self._pending_scene_top_view_recapture = false;
         self._state = match self._state {
             // Restart Stage 1 if terrain capture or readback was in flight when GPU render targets were destroyed
             CaptureHeightMapState::PendingTerrainCapture
@@ -139,7 +171,8 @@ impl<'a> CaptureHeightMap<'a> {
             // Re-render GPU top-view into the recreated CaptureHeightMap/CaptureNormalMap targets on the next frame
             CaptureHeightMapState::Idle
             | CaptureHeightMapState::PendingSceneTopView
-            | CaptureHeightMapState::RenderingSceneTopView => CaptureHeightMapState::PendingSceneTopView,
+            | CaptureHeightMapState::RenderingSceneTopView
+            | CaptureHeightMapState::WaitingSceneTopViewReadback { .. } => CaptureHeightMapState::PendingSceneTopView,
         };
     }
     pub fn add_static_render_elements(&mut self, render_element: RenderElementData<'a>) {
@@ -154,6 +187,7 @@ impl<'a> CaptureHeightMap<'a> {
     pub fn render_capture_height_map(
         &mut self,
         command_buffer: vk::CommandBuffer,
+        frame_index: usize,
         swapchain_index: u32,
         quad_geometry_data: &GeometryData,
         renderer_context: &RendererContext<'a>,
@@ -186,11 +220,93 @@ impl<'a> CaptureHeightMap<'a> {
         );
         self.clear_static_render_elements();
 
+        // Record non-stalling async copy into the persistent per-frame HOST_VISIBLE staging buffer
+        if let Some(staging_buffer) = renderer_data.get_height_map_readback_buffer(frame_index) {
+            let device = renderer_context.get_device();
+            let height_map_texture = renderer_data.get_render_target(RenderTargetType::CaptureHeightMap);
+            let image_barrier = vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                old_layout: vk::ImageLayout::GENERAL,
+                new_layout: vk::ImageLayout::GENERAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: height_map_texture._image,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            };
+            let copy_region = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: height_map_texture._image_width,
+                    height: height_map_texture._image_height,
+                    depth: 1,
+                },
+            };
+            let buffer_barrier = vk::BufferMemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::HOST_READ,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                buffer: staging_buffer._buffer,
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+                ..Default::default()
+            };
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[image_barrier],
+                );
+                device.cmd_copy_image_to_buffer(
+                    command_buffer,
+                    height_map_texture._image,
+                    vk::ImageLayout::GENERAL,
+                    staging_buffer._buffer,
+                    &[copy_region],
+                );
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[buffer_barrier],
+                    &[],
+                );
+            }
+            self._readback_frame_index = frame_index;
+        }
+
+        // Wait MAX_FRAME_COUNT frames so render_scene's per-frame vkWaitForFences guarantees GPU completion
+        let target_frame = renderer_context.get_render_frame() + MAX_FRAME_COUNT;
         self._state = match self._state {
             CaptureHeightMapState::RenderingTerrain => CaptureHeightMapState::WaitingTerrainReadback {
-                _target_frame: renderer_context.get_render_frame() + 1,
+                _target_frame: target_frame,
             },
-            CaptureHeightMapState::RenderingSceneTopView => CaptureHeightMapState::Idle,
+            CaptureHeightMapState::RenderingSceneTopView => CaptureHeightMapState::WaitingSceneTopViewReadback {
+                _target_frame: target_frame,
+            },
             other => other,
         };
     }
@@ -201,50 +317,79 @@ impl<'a> CaptureHeightMap<'a> {
         renderer_context: &RendererContext<'a>,
         renderer_data: &RendererData<'a>,
     ) {
-        let _label_render_debug = ScopedDebugLabel::create_scoped_cmd_label(
+        let _label_readback = ScopedDebugLabel::create_scoped_cmd_label(
             renderer_context.get_debug_utils(),
             command_buffer,
-            "render_debug",
+            "read_back_height_map",
         );
 
-        let mut normal_map_raw_data: Vec<Vector4<u8>> = Vec::new();
-        if self._enable_capture_normal_map {
-            let normal_map_texture = renderer_data.get_render_target(RenderTargetType::CaptureNormalMap);
-            if let TextureRawData::R8G8B8A8_UNORM(texture_raw_data) = texture::read_texture_data(
+        let height_map_texture = renderer_data.get_render_target(RenderTargetType::CaptureHeightMap);
+        let width = height_map_texture._image_width as i32;
+        let height = height_map_texture._image_height as i32;
+        let pixel_count = (height_map_texture._image_width as usize) * (height_map_texture._image_height as usize);
+
+        let height_map_raw_data: Vec<f32> =
+            if let Some(staging_buffer) = renderer_data.get_height_map_readback_buffer(self._readback_frame_index) {
+                let mut read_data = vec![0.0_f32; pixel_count];
+                buffer::read_buffer_data(renderer_context.get_device(), staging_buffer, 0, &mut read_data);
+                read_data
+            } else if let TextureRawData::R32(texture_raw_data) = texture::read_texture_data(
                 renderer_context.get_device(),
                 renderer_context.get_command_pool(),
                 renderer_context.get_graphics_queue(),
                 renderer_context.get_device_memory_properties(),
                 renderer_context.get_debug_utils(),
-                normal_map_texture,
+                height_map_texture,
             ) {
-                normal_map_raw_data = texture_raw_data;
+                texture_raw_data
+            } else {
+                Vec::new()
+            };
+
+        match self._state {
+            CaptureHeightMapState::WaitingTerrainReadback { .. } => {
+                let mut normal_map_raw_data: Vec<Vector4<u8>> = Vec::new();
+                if self._enable_capture_normal_map {
+                    let normal_map_texture = renderer_data.get_render_target(RenderTargetType::CaptureNormalMap);
+                    if let TextureRawData::R8G8B8A8_UNORM(texture_raw_data) = texture::read_texture_data(
+                        renderer_context.get_device(),
+                        renderer_context.get_command_pool(),
+                        renderer_context.get_graphics_queue(),
+                        renderer_context.get_device_memory_properties(),
+                        renderer_context.get_debug_utils(),
+                        normal_map_texture,
+                    ) {
+                        normal_map_raw_data = texture_raw_data;
+                    }
+                }
+
+                self._height_map_data.initialize_height_map_data(
+                    &self._bounding_box,
+                    width,
+                    height,
+                    &normal_map_raw_data,
+                    &height_map_raw_data,
+                    self._dead_zone,
+                );
+                // CPU terrain readback finished; transition to Stage 2 full-scene top-view pass
+                self._state = CaptureHeightMapState::PendingSceneTopView;
             }
+            CaptureHeightMapState::WaitingSceneTopViewReadback { .. } => {
+                self._height_map_data.initialize_top_view_height_map_data(
+                    &self._top_view_bounding_box,
+                    width,
+                    height,
+                    &height_map_raw_data,
+                );
+                if self._pending_scene_top_view_recapture {
+                    self._pending_scene_top_view_recapture = false;
+                    self._state = CaptureHeightMapState::PendingSceneTopView;
+                } else {
+                    self._state = CaptureHeightMapState::Idle;
+                }
+            }
+            _ => {}
         }
-
-        let mut height_map_raw_data: Vec<f32> = Vec::new();
-        let height_map_texture = renderer_data.get_render_target(RenderTargetType::CaptureHeightMap);
-        if let TextureRawData::R32(texture_raw_data) = texture::read_texture_data(
-            renderer_context.get_device(),
-            renderer_context.get_command_pool(),
-            renderer_context.get_graphics_queue(),
-            renderer_context.get_device_memory_properties(),
-            renderer_context.get_debug_utils(),
-            height_map_texture,
-        ) {
-            height_map_raw_data = texture_raw_data;
-        }
-
-        self._height_map_data.initialize_height_map_data(
-            &self._bounding_box,
-            height_map_texture._image_width as i32,
-            height_map_texture._image_height as i32,
-            &normal_map_raw_data,
-            &height_map_raw_data,
-            self._dead_zone,
-        );
-        // CPU terrain readback finished; transition to GPU-only full-scene top-view pass
-        self._state = CaptureHeightMapState::PendingSceneTopView;
     }
 
     fn apply_capture_view_projection(&mut self, mut bounding_box: BoundingBox) -> BoundingBox {
@@ -285,8 +430,8 @@ impl<'a> CaptureHeightMap<'a> {
         expanded_min.y -= SCENE_TOP_VIEW_HEIGHT_MARGIN;
         expanded_max.y += SCENE_TOP_VIEW_HEIGHT_MARGIN;
         let expanded_box = BoundingBox::create_bounding_box(&expanded_min, &expanded_max);
-        // Update GPU view projection only; keep self._bounding_box intact for CPU HeightMapData
-        let _ = self.apply_capture_view_projection(expanded_box);
+        // Keep self._bounding_box intact for CPU terrain HeightMapData; store Stage 2 bounds separately
+        self._top_view_bounding_box = self.apply_capture_view_projection(expanded_box);
     }
 }
 
@@ -331,18 +476,36 @@ mod tests {
         assert!(!capture.need_to_read_back_height_map(9));
         assert!(capture.need_to_read_back_height_map(10));
 
-        // Stage 2: Scene top-view updates GPU view projection without clobbering terrain _bounding_box
+        // Stage 2: Scene top-view updates GPU view projection and _top_view_bounding_box without clobbering terrain _bounding_box
         capture._state = CaptureHeightMapState::PendingSceneTopView;
         assert!(capture.is_capture_height_map_complete());
         let full_scene_bbox =
             BoundingBox::create_bounding_box(&Vector3::new(-50.0, 0.0, -50.0), &Vector3::new(50.0, 45.0, 50.0));
         capture.update_scene_top_view(full_scene_bbox);
         assert_eq!(capture._bounding_box._max.y, 20.0 + CAPTURE_HEIGHT_MAP_Y_MARGIN);
+        assert_eq!(
+            capture._top_view_bounding_box._max.y,
+            45.0 + SCENE_TOP_VIEW_HEIGHT_MARGIN
+        );
         assert_ne!(*capture.get_shadow_view_projection(), terrain_vp);
 
-        // Reset returns cleanly to Idle
+        // WaitingSceneTopViewReadback does not block scene load completion, gates readback frame,
+        // and coalesces concurrent recapture requests without clobbering the in-flight readback
+        capture._state = CaptureHeightMapState::WaitingSceneTopViewReadback { _target_frame: 20 };
+        assert!(capture.is_capture_height_map_complete());
+        assert!(!capture.need_to_read_back_height_map(19));
+        assert!(capture.need_to_read_back_height_map(20));
+        capture.request_scene_top_view();
+        assert_eq!(
+            capture.get_state(),
+            CaptureHeightMapState::WaitingSceneTopViewReadback { _target_frame: 20 }
+        );
+        assert!(capture._pending_scene_top_view_recapture);
+
+        // Reset returns cleanly to Idle and clears coalesced recapture flag
         capture.reset_capture_height_map();
         assert_eq!(capture.get_state(), CaptureHeightMapState::Idle);
+        assert!(!capture._pending_scene_top_view_recapture);
         assert!(capture.is_capture_height_map_complete());
         assert!(!capture.need_to_read_back_height_map(100));
     }
@@ -422,6 +585,14 @@ mod tests {
         capture._state = CaptureHeightMapState::RenderingSceneTopView;
         capture.on_render_targets_recreated();
         assert_eq!(capture.get_state(), CaptureHeightMapState::PendingSceneTopView);
+
+        capture._state = CaptureHeightMapState::WaitingSceneTopViewReadback { _target_frame: 25 };
+        capture._pending_scene_top_view_recapture = true;
+        capture.on_render_targets_recreated();
+        assert_eq!(capture.get_state(), CaptureHeightMapState::PendingSceneTopView);
+        assert!(!capture._pending_scene_top_view_recapture);
+        assert!(!capture.need_to_read_back_height_map(25));
+        assert!(capture.is_capture_height_map_complete());
 
         // Stage 1 states (including WaitingTerrainReadback) restart PendingTerrainCapture so readback never reads empty targets
         capture._state = CaptureHeightMapState::PendingTerrainCapture;

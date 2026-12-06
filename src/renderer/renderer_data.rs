@@ -35,13 +35,13 @@ use crate::scene::render_element::RenderElementData;
 use crate::scene::scene_manager::{BoundBoxInstanceData, SceneManager};
 use crate::scene::ui::UIManager;
 use crate::utilities::system::{ptr_as_mut, ptr_as_ref};
-use crate::vulkan_context::buffer::{self, ShaderBufferData};
+use crate::vulkan_context::buffer::{self, BufferData, ShaderBufferData};
 use crate::vulkan_context::debug_utils::ScopedDebugLabel;
 use crate::vulkan_context::descriptor::DescriptorResourceInfo;
 use crate::vulkan_context::geometry_buffer::GeometryData;
 use crate::vulkan_context::render_pass::{PipelineData, RenderPassDataCreateInfo};
 use crate::vulkan_context::texture::{self, TextureData};
-use crate::vulkan_context::vulkan_context::{self, MipLevels, SwapchainArray};
+use crate::vulkan_context::vulkan_context::{self, FrameArray, MipLevels, SwapchainArray};
 use ash::ext;
 use ash::{Device, vk};
 use nalgebra::{Matrix4, Vector2, Vector3, Vector4};
@@ -267,6 +267,7 @@ pub struct RendererData<'a> {
     pub _debug_render_target_layer: u32,
     pub _debug_render_target_miplevel: u32,
     pub _render_target_data_map: RenderTargetDataMap,
+    pub _height_map_readback_buffers: FrameArray<BufferData>,
     pub _shader_buffer_data_map: ShaderBufferDataMap<'a>,
     pub _render_context_bloom: RenderContext_Bloom<'a>,
     pub _render_context_shadow_ao: RenderContext_ShadowAO,
@@ -655,8 +656,38 @@ impl<'a> RendererData<'a> {
             let texture_data = renderer_context.create_render_target(render_target_create_info);
             self._render_target_data_map.insert(render_target_type, texture_data);
         }
+
+        // Create persistent per-frame HOST_VISIBLE staging buffers for non-stalling CaptureHeightMap readbacks
+        self._height_map_readback_buffers.clear();
+        if let Some(height_map_texture) = self._render_target_data_map.get(&RenderTargetType::CaptureHeightMap) {
+            let buffer_size = (height_map_texture._image_width as vk::DeviceSize)
+                * (height_map_texture._image_height as vk::DeviceSize)
+                * (std::mem::size_of::<f32>() as vk::DeviceSize);
+            if buffer_size > 0 {
+                for frame_idx in 0..MAX_FRAME_COUNT {
+                    let buffer_name = format!("capture_height_map_readback_{}", frame_idx);
+                    let staging_buffer = buffer::create_buffer_data(
+                        renderer_context.get_device(),
+                        renderer_context.get_device_memory_properties(),
+                        renderer_context.get_debug_utils(),
+                        buffer_name.as_str(),
+                        buffer_size,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    );
+                    self._height_map_readback_buffers.push(staging_buffer);
+                }
+            }
+        }
+    }
+    pub fn get_height_map_readback_buffer(&self, frame_index: usize) -> Option<&BufferData> {
+        self._height_map_readback_buffers.get(frame_index)
     }
     pub fn destroy_render_targets(&mut self, device: &Device) {
+        for staging_buffer in self._height_map_readback_buffers.iter() {
+            buffer::destroy_buffer_data(device, staging_buffer);
+        }
+        self._height_map_readback_buffers.clear();
         for render_target_data in self._render_target_data_map.values() {
             texture::destroy_texture_data(device, render_target_data);
         }
@@ -822,6 +853,7 @@ impl<'a> RendererData<'a> {
             _debug_render_target_layer: 0,
             _debug_render_target_miplevel: 0,
             _render_target_data_map: RenderTargetDataMap::new(),
+            _height_map_readback_buffers: Vec::new(),
             _shader_buffer_data_map: ShaderBufferDataMap::new(),
             _render_context_bloom: RenderContext_Bloom::default(),
             _render_context_shadow_ao: RenderContext_ShadowAO::default(),
@@ -2846,20 +2878,21 @@ impl<'a> RendererData<'a> {
             }
         }
 
-        // capture height map
+        // capture height map (complete ready async readbacks first, then record any pending capture + inline copy)
         {
+            if capture_height_map.need_to_read_back_height_map(renderer_context.get_render_frame()) {
+                capture_height_map.read_back_height_map(command_buffer, renderer_context, self);
+            }
+
             if capture_height_map.need_to_render_height_map() {
                 capture_height_map.render_capture_height_map(
                     command_buffer,
+                    frame_index,
                     swapchain_index,
                     &quad_geometry_data,
                     renderer_context,
                     self,
                 );
-            }
-
-            if capture_height_map.need_to_read_back_height_map(renderer_context.get_render_frame()) {
-                capture_height_map.read_back_height_map(command_buffer, renderer_context, self);
             }
         }
 
