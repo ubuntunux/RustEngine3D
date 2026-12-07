@@ -117,8 +117,6 @@ struct PushConstant_RenderObjectBase
     #elif (RenderMode_CaptureHeightMap == RenderMode)
         layout(location = 0) out vec4 outNormalWithDepth;
         layout(location = 1) out float outDepth;
-    #elif (RenderMode_DepthPrepass == RenderMode || RenderMode_Shadow == RenderMode)
-        layout(location = 0) out float outDepth;
     #endif
 
     #define FRAGMENT_SHADER_MAIN() void fragment_shader_main( \

@@ -1046,6 +1046,12 @@ impl<'a> EngineResources<'a> {
         self.process_async_loading_with_budget(renderer_context, max_items, time_slice_ms)
     }
 
+    pub fn should_auto_pin_texture(texture_data_name: &str) -> bool {
+        texture_data_name.starts_with("common/")
+            || texture_data_name.starts_with("lut/")
+            || texture_data_name.starts_with("sky/")
+    }
+
     pub fn pin_texture_data(&mut self, texture_name: &str) {
         if let Some(entry) = self._texture_data_map.get_mut(texture_name) {
             entry.pin();
@@ -3501,7 +3507,7 @@ impl<'a> EngineResources<'a> {
                 continue;
             }
             let meta_data = MetaData::new(dds_file, dds_file);
-            let entry = if texture_data_name.starts_with("lut/") || texture_data_name.starts_with("sky/") {
+            let entry = if Self::should_auto_pin_texture(&texture_data_name) {
                 ResourceEntry::new_pinned(texture_data_name.clone(), meta_data)
             } else {
                 ResourceEntry::new(texture_data_name.clone(), meta_data)
@@ -3529,7 +3535,7 @@ impl<'a> EngineResources<'a> {
                 continue;
             }
             let meta_data = MetaData::new(texture_src_file, texture_src_file);
-            let entry = if texture_data_name.starts_with("lut/") || texture_data_name.starts_with("sky/") {
+            let entry = if Self::should_auto_pin_texture(&texture_data_name) {
                 ResourceEntry::new_pinned(texture_data_name.clone(), meta_data)
             } else {
                 ResourceEntry::new(texture_data_name.clone(), meta_data)
@@ -4423,5 +4429,16 @@ mod tests {
         assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
             "resources/textures/empty"
         )));
+    }
+
+    #[test]
+    fn test_should_auto_pin_texture_protects_common_lut_and_sky() {
+        assert!(EngineResources::should_auto_pin_texture("common/flat_black"));
+        assert!(EngineResources::should_auto_pin_texture("common/default"));
+        assert!(EngineResources::should_auto_pin_texture("lut/lut_neutral"));
+        assert!(EngineResources::should_auto_pin_texture("sky/moon"));
+
+        assert!(!EngineResources::should_auto_pin_texture("characters/aru"));
+        assert!(!EngineResources::should_auto_pin_texture("ui/intro_image"));
     }
 }

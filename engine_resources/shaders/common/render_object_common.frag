@@ -99,8 +99,6 @@ void main() {
 #elif (RenderMode_CaptureHeightMap == RenderMode)
     outNormalWithDepth = vec4(normalize(in_vertex_output._tangent_to_world[2]) * 0.5 + 0.5, gl_FragCoord.z);
     outDepth = gl_FragCoord.z;
-#elif (RenderMode_DepthPrepass == RenderMode)
-    outDepth = gl_FragCoord.z;
 #elif (RenderMode_Shadow == RenderMode)
     #if defined(SHADOW_MODE_DPSM)
         uint dpsm_view = GET_PUSH_CONSTANT_BASE()._bone_count >> 16u;
@@ -125,9 +123,6 @@ void main() {
         }
         float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
         gl_FragDepth = rev_z;
-        outDepth = rev_z;
-    #else
-        outDepth = gl_FragCoord.z;
     #endif
 #endif
 }

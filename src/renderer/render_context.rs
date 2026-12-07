@@ -20,11 +20,14 @@ use crate::renderer::utility;
 use crate::renderer::utility::DescriptorResourceInfoBySemantic;
 use crate::resource::resource::EngineResources;
 use crate::utilities::math;
+use crate::utilities::system::RcRefCell;
 use crate::vulkan_context::buffer::ShaderBufferData;
 use crate::vulkan_context::descriptor::DescriptorResourceInfo;
 use crate::vulkan_context::framebuffer::{self, FramebufferData, RenderTargetInfo};
 use crate::vulkan_context::texture::TextureData;
 use crate::vulkan_context::vulkan_context::{self, CubeMapArray, Layers, MipLevels, SwapchainArray};
+
+const LIGHT_PROBE_DEPTH_TEXTURE_NAME: &str = "common/flat_black";
 
 #[derive(Clone)]
 #[allow(non_camel_case_types)]
@@ -35,6 +38,7 @@ pub struct RenderContext_LightProbe<'a> {
     pub _light_probe_blend_term: f64,
     pub _light_probe_capture_count: u64,
     pub _force_immediate_blend: bool,
+    pub _texture_depth_ref: Option<RcRefCell<TextureData>>,
     pub _render_atmosphere_framebuffer_data_list: CubeMapArray<FramebufferData<'a>>,
     pub _render_atmosphere_descriptor_sets: CubeMapArray<SwapchainArray<vk::DescriptorSet>>,
     pub _composite_atmosphere_framebuffer_data_list_only_sky: CubeMapArray<FramebufferData<'a>>,
@@ -61,6 +65,7 @@ impl<'a> Default for RenderContext_LightProbe<'a> {
             _light_probe_blend_term: 1.0,
             _light_probe_capture_count: 0,
             _force_immediate_blend: true,
+            _texture_depth_ref: None,
             _render_atmosphere_framebuffer_data_list: Vec::new(),
             _render_atmosphere_descriptor_sets: Vec::new(),
             _composite_atmosphere_framebuffer_data_list_only_sky: Vec::new(),
@@ -814,9 +819,10 @@ impl<'a> RenderContext_LightProbe<'a> {
     ) {
         let material_instance =
             engine_resources.get_material_instance_data("precomputed_atmosphere/precomputed_atmosphere").borrow();
-        let texture_depth = DescriptorResourceInfo::DescriptorImageInfo(
-            engine_resources.get_texture_data("common/flat_black").borrow().get_default_image_info().clone(),
-        );
+        let texture_depth_rc = engine_resources.get_texture_data(LIGHT_PROBE_DEPTH_TEXTURE_NAME).clone();
+        let texture_depth =
+            DescriptorResourceInfo::DescriptorImageInfo(texture_depth_rc.borrow().get_default_image_info().clone());
+        self._texture_depth_ref = Some(texture_depth_rc);
         let render_atmosphere_pipeline_binding_data =
             material_instance.get_pipeline_binding_data("render_atmosphere/default");
         let composite_atmosphere_pipeline_binding_data =
@@ -1218,6 +1224,7 @@ impl<'a> RenderContext_LightProbe<'a> {
             framebuffer::destroy_framebuffer_data(device, &framebuffer_data);
         }
 
+        self._texture_depth_ref = None;
         self._render_atmosphere_framebuffer_data_list.clear();
         self._composite_atmosphere_framebuffer_data_list_only_sky.clear();
         self._composite_atmosphere_framebuffer_data_list.clear();

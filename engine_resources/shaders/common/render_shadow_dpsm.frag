@@ -33,5 +33,4 @@ void main() {
     }
     float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
     gl_FragDepth = rev_z;
-    outDepth = rev_z;
 }
