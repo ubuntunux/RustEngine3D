@@ -522,7 +522,7 @@ impl AnimationBuffer {
         parent_bone: *const BoneData,
         parent_matrix: *const Matrix4<f32>,
         animation_data: &AnimationData,
-        animation_transforms: &Vec<SimpleTransform>,
+        animation_transforms: &[SimpleTransform],
         sockets: &mut HashMap<String, RcRefCell<Socket>>,
     ) {
         for bone_data in ptr_as_ref(parent_bone)._children.iter() {
@@ -554,6 +554,40 @@ impl AnimationBuffer {
         }
     }
 
+    pub fn apply_bone_overrides(
+        &mut self,
+        animation_play_info: &AnimationPlayInfo,
+        object_world_transform: &Matrix4<f32>,
+        aim_overrides: &[BoneAimOverride],
+        transform_overrides: &[BoneTransformOverride],
+        sockets: &mut HashMap<String, RcRefCell<Socket>>,
+    ) {
+        if (aim_overrides.is_empty() && transform_overrides.is_empty()) || !animation_play_info.is_valid() {
+            return;
+        }
+        // Share one scratch pose across aim + transform overrides so ancestor transform overrides
+        // preserve descendant aim rotations while `_animation_transforms` remains pure keyframe data.
+        let mut working_transforms = animation_play_info._animation_transforms.clone();
+        if !aim_overrides.is_empty() {
+            self.apply_bone_aim_overrides_with_working(
+                animation_play_info,
+                object_world_transform,
+                aim_overrides,
+                &mut working_transforms,
+                sockets,
+            );
+        }
+        if !transform_overrides.is_empty() {
+            self.apply_bone_transform_overrides_with_working(
+                animation_play_info,
+                object_world_transform,
+                transform_overrides,
+                &mut working_transforms,
+                sockets,
+            );
+        }
+    }
+
     pub fn apply_bone_aim_overrides(
         &mut self,
         animation_play_info: &mut AnimationPlayInfo,
@@ -564,6 +598,24 @@ impl AnimationBuffer {
         if overrides.is_empty() || !animation_play_info.is_valid() {
             return;
         }
+        let mut working_transforms = animation_play_info._animation_transforms.clone();
+        self.apply_bone_aim_overrides_with_working(
+            animation_play_info,
+            object_world_transform,
+            overrides,
+            &mut working_transforms,
+            sockets,
+        );
+    }
+
+    fn apply_bone_aim_overrides_with_working(
+        &mut self,
+        animation_play_info: &AnimationPlayInfo,
+        object_world_transform: &Matrix4<f32>,
+        overrides: &[BoneAimOverride],
+        working_transforms: &mut [SimpleTransform],
+        sockets: &mut HashMap<String, RcRefCell<Socket>>,
+    ) {
         let Some(anim_mesh_rc) = animation_play_info._animation_mesh.as_ref() else {
             return;
         };
@@ -590,10 +642,6 @@ impl AnimationBuffer {
             })
             .collect();
         ordered.sort_by_key(|&(depth, _, _)| depth);
-
-        // Apply aim overrides on a scratch copy so `_animation_transforms` stays pure keyframe/blended
-        // pose and animation transitions never bake procedural offsets into `_last_animation_transforms`.
-        let mut working_transforms = animation_play_info._animation_transforms.clone();
 
         for (_, bone_index, ov_idx) in ordered {
             if bone_index >= self._bone_model_transforms.len() || bone_index >= working_transforms.len() {
@@ -661,7 +709,7 @@ impl AnimationBuffer {
                 bone_data as *const BoneData,
                 &new_model,
                 animation_data,
-                &working_transforms,
+                working_transforms,
                 sockets,
             );
         }
@@ -677,6 +725,24 @@ impl AnimationBuffer {
         if overrides.is_empty() || !animation_play_info.is_valid() {
             return;
         }
+        let mut working_transforms = animation_play_info._animation_transforms.clone();
+        self.apply_bone_transform_overrides_with_working(
+            animation_play_info,
+            object_world_transform,
+            overrides,
+            &mut working_transforms,
+            sockets,
+        );
+    }
+
+    fn apply_bone_transform_overrides_with_working(
+        &mut self,
+        animation_play_info: &AnimationPlayInfo,
+        object_world_transform: &Matrix4<f32>,
+        overrides: &[BoneTransformOverride],
+        working_transforms: &mut [SimpleTransform],
+        sockets: &mut HashMap<String, RcRefCell<Socket>>,
+    ) {
         let Some(anim_mesh_rc) = animation_play_info._animation_mesh.as_ref() else {
             return;
         };
@@ -705,7 +771,6 @@ impl AnimationBuffer {
         ordered.sort_by_key(|&(depth, _, _)| depth);
 
         let inv_object_world = object_world_transform.try_inverse();
-        let mut working_transforms = animation_play_info._animation_transforms.clone();
 
         for (_, bone_index, ov_idx) in ordered {
             if bone_index >= self._bone_model_transforms.len() || bone_index >= working_transforms.len() {
@@ -750,6 +815,7 @@ impl AnimationBuffer {
                     let cur_model = self._bone_model_transforms[bone_index];
                     let nm = blend_matrix_override(&cur_model, ov._position, ov._rotation, ov._scale, weight);
                     let lm = parent_model.try_inverse().map(|inv| inv * nm).unwrap_or(nm);
+                    working_transforms[bone_index] = animation_transform_from_matrix(&lm);
                     (nm, lm)
                 }
                 BoneOverrideSpace::World => {
@@ -760,6 +826,7 @@ impl AnimationBuffer {
                     let target_world = blend_matrix_override(&cur_world, ov._position, ov._rotation, ov._scale, weight);
                     let nm = inv_world * target_world;
                     let lm = parent_model.try_inverse().map(|inv| inv * nm).unwrap_or(nm);
+                    working_transforms[bone_index] = animation_transform_from_matrix(&lm);
                     (nm, lm)
                 }
             };
@@ -784,10 +851,19 @@ impl AnimationBuffer {
                 bone_data as *const BoneData,
                 &new_model,
                 animation_data,
-                &working_transforms,
+                working_transforms,
                 sockets,
             );
         }
+    }
+}
+
+fn animation_transform_from_matrix(m: &Matrix4<f32>) -> SimpleTransform {
+    use crate::utilities::math;
+    SimpleTransform {
+        _position: math::extract_location(m),
+        _rotation: math::extract_quaternion(m),
+        _scale: math::extract_scale(m),
     }
 }
 
@@ -1165,5 +1241,149 @@ mod tests {
         let half = blend_matrix_override(&current, Some(target_pos), None, Some(Vector3::new(1.0, 1.0, 1.0)), 0.5);
         assert!((math::extract_location(&half) - Vector3::new(3.0, 1.0, 5.0)).norm() < 1e-4);
         assert!((math::extract_scale(&half) - Vector3::new(0.8, 0.8, 0.8)).norm() < 1e-4);
+    }
+
+    #[test]
+    fn test_apply_bone_overrides_preserves_child_aim_when_ancestor_transform_overridden() {
+        use crate::scene::bounding_box::BoundingBox;
+        use crate::scene::mesh::MeshData;
+        use crate::utilities::system::newRcRefCell;
+
+        // Build a 2-bone hierarchy: Spine (0, depth 0) -> Head (1, depth 1) at +1Y
+        let spine_bone = BoneData::create_bone(&String::from("Spine"), 0, 0, &Matrix4::identity());
+        let head_bone = BoneData::create_bone(&String::from("Head"), 1, 1, &Matrix4::identity());
+        let skeleton = SkeletonData {
+            _name: String::from("test_skel"),
+            _index: 0,
+            _transform: Matrix4::identity(),
+            _bone_names: vec![String::from("Spine"), String::from("Head")],
+            _bone_index_map: HashMap::from([(String::from("Spine"), 0), (String::from("Head"), 1)]),
+            _bones: vec![spine_bone, head_bone],
+            _hierarchy: Vec::new(),
+        };
+        let mesh_rc = newRcRefCell(MeshData {
+            _name: String::from("test_skel_mesh"),
+            _bound_box: BoundingBox::default(),
+            _skeleton_data_list: vec![skeleton],
+            _animation_data_list: Vec::new(),
+            _geometry_data_list: Vec::new(),
+        });
+
+        // Wire stable bone pointers inside the heap-allocated MeshData
+        {
+            let mut mesh_mut = mesh_rc.borrow_mut();
+            let skel = &mut mesh_mut._skeleton_data_list[0];
+            let spine_ptr = &mut skel._bones[0] as *mut BoneData;
+            let head_ptr = &mut skel._bones[1] as *mut BoneData;
+            unsafe {
+                (*spine_ptr).add_child(head_ptr);
+            }
+            skel._hierarchy.push(spine_ptr);
+
+            let skel_const = skel as *const SkeletonData;
+            let nodes = vec![
+                AnimationNodeData {
+                    _name: String::from("Spine"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Spine"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::zeros()],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: spine_ptr as *const BoneData,
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("Head"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Head"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 1.0, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: head_ptr as *const BoneData,
+                    _frame_count: 1,
+                },
+            ];
+            let mut anim = AnimationData {
+                _name: String::from("idle"),
+                _index: 0,
+                _skeleton: skel_const,
+                _frame_count: 1,
+                _frame_times: vec![0.0],
+                _animation_length: 1.0,
+                _nodes: nodes,
+                _root_node: std::ptr::null(),
+            };
+            anim._root_node = &anim._nodes[0] as *const AnimationNodeData;
+            mesh_mut._animation_data_list.push(anim);
+        }
+
+        let mut play_info = AnimationPlayInfo::default();
+        play_info._animation_mesh = Some(mesh_rc.clone());
+        play_info._animation_index = 0;
+        play_info._animation_transforms = vec![
+            SimpleTransform {
+                _position: Vector3::zeros(),
+                _rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                _scale: Vector3::new(1.0, 1.0, 1.0),
+            },
+            SimpleTransform {
+                _position: Vector3::new(0.0, 1.0, 0.0),
+                _rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                _scale: Vector3::new(1.0, 1.0, 1.0),
+            },
+        ];
+
+        let mut anim_buf = AnimationBuffer::create_animation_buffer(2);
+        let mut sockets: HashMap<String, RcRefCell<Socket>> = HashMap::new();
+        anim_buf.update_animation_buffer(&play_info, &mut sockets);
+
+        // Aim Head toward +X (right) while lifting ancestor Spine by +0.5Y
+        let aim_overrides = vec![BoneAimOverride {
+            _bone_name: String::from("Head"),
+            _target_world_pos: Vector3::new(5.0, 1.0, 0.0),
+            _local_forward: Vector3::new(0.0, 0.0, -1.0),
+            _weight: 1.0,
+            _max_yaw_rad: 1.4,
+            _max_pitch_rad: 0.8,
+        }];
+        let transform_overrides = vec![BoneTransformOverride {
+            _bone_name: String::from("Spine"),
+            _space: BoneOverrideSpace::LocalAdditive,
+            _position: Some(Vector3::new(0.0, 0.5, 0.0)),
+            _rotation: None,
+            _scale: None,
+            _weight: 1.0,
+        }];
+
+        anim_buf.apply_bone_overrides(
+            &play_info,
+            &Matrix4::identity(),
+            &aim_overrides,
+            &transform_overrides,
+            &mut sockets,
+        );
+
+        let head_model = anim_buf._bone_model_transforms[1];
+        // Ancestor Spine +0.5Y translation must propagate to Head (1.0 + 0.5 = 1.5)
+        assert!(
+            (head_model[(1, 3)] - 1.5).abs() < 1e-4,
+            "expected Head Y=1.5, got {}",
+            head_model[(1, 3)]
+        );
+        // Child Head aim rotation toward +X must NOT be wiped out by Spine transform override
+        let head_fwd = (head_model.fixed_view::<3, 3>(0, 0) * Vector3::new(0.0, 0.0, -1.0)).normalize();
+        assert!(
+            head_fwd.x > 0.85,
+            "Head aim toward +X was wiped out by ancestor transform override: head_fwd={:?}",
+            head_fwd
+        );
     }
 }

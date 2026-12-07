@@ -180,6 +180,24 @@ impl<'a> SceneManager<'a> {
         true
     }
 
+    pub fn get_render_objects_ready_counts(&self) -> (usize, usize) {
+        let mut ready = 0;
+        let mut total = 0;
+        for render_object in self._static_render_object_map.values() {
+            total += 1;
+            if render_object.borrow().is_ready() {
+                ready += 1;
+            }
+        }
+        for render_object in self._skeletal_render_object_map.values() {
+            total += 1;
+            if render_object.borrow().is_ready() {
+                ready += 1;
+            }
+        }
+        (ready, total)
+    }
+
     pub fn are_essential_render_objects_ready(&self) -> bool {
         for render_object in self._static_render_object_map.values() {
             let obj = render_object.borrow();

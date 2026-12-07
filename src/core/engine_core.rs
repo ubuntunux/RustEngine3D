@@ -25,7 +25,7 @@ use crate::core::input::{self, ButtonState};
 use crate::effect::effect_manager::EffectManager;
 use crate::renderer::renderer_context::RendererContext;
 use crate::renderer::renderer_data::RenderOption;
-use crate::resource::resource::{CallbackLoadRenderPassCreateInfo, EngineResources};
+use crate::resource::resource::{CallbackLoadRenderPassCreateInfo, EngineResources, MinimalStartupConfig};
 use crate::scene::debug_line::DebugLineManager;
 use crate::scene::font::FontManager;
 use crate::scene::scene_manager::SceneManager;
@@ -431,6 +431,9 @@ pub trait ApplicationBase<'a> {
     fn will_terminate_application(&self) -> bool;
     fn terminate_application(&mut self);
     fn get_render_pass_create_info_callback(&self) -> *const CallbackLoadRenderPassCreateInfo;
+    fn get_minimal_startup_config(&self) -> Option<MinimalStartupConfig> {
+        None
+    }
     fn is_visible_cursor(&self) -> bool;
     fn focused(&mut self, focused: bool);
     fn update_event(&mut self);
@@ -792,11 +795,20 @@ impl<'a> EngineCore<'a> {
         );
 
         let step_timer = std::time::Instant::now();
-        engine_core._engine_resources.load_engine_resources();
-        log::info!(
-            "[StartupTimer] EngineResources::load_engine_resources (total): {:.2}ms",
-            step_timer.elapsed().as_secs_f64() * 1000.0
-        );
+        let minimal_startup_config = ptr_as_ref(application).get_minimal_startup_config();
+        if let Some(ref config) = minimal_startup_config {
+            engine_core._engine_resources.load_minimal_engine_resources(config);
+            log::info!(
+                "[StartupTimer] EngineResources::load_minimal_engine_resources (total): {:.2}ms",
+                step_timer.elapsed().as_secs_f64() * 1000.0
+            );
+        } else {
+            engine_core._engine_resources.load_engine_resources();
+            log::info!(
+                "[StartupTimer] EngineResources::load_engine_resources (total): {:.2}ms",
+                step_timer.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         engine_core._renderer_context.save_pipeline_cache();
 
         let step_timer = std::time::Instant::now();

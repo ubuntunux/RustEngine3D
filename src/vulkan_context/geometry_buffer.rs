@@ -619,11 +619,11 @@ pub fn sphere_mesh_create_info(rings: u32, sectors: u32) -> MeshDataCreateInfo {
             let i2 = (r + 1) * stride + s;
             let i3 = i2 + 1;
             indices.push(i0);
-            indices.push(i2);
-            indices.push(i1);
             indices.push(i1);
             indices.push(i2);
+            indices.push(i1);
             indices.push(i3);
+            indices.push(i2);
         }
     }
 
@@ -729,5 +729,49 @@ pub fn shard_mesh_create_info() -> MeshDataCreateInfo {
         _bound_box: bounding_box,
         _geometry_create_infos: geometry_create_infos,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_cw_outward_winding(name: &str, mesh: &MeshDataCreateInfo) {
+        let geom = &mesh._geometry_create_infos[0];
+        let verts = &geom._vertex_data_list;
+        assert!(!verts.is_empty(), "{name}: empty vertices");
+        assert!(!geom._indices.is_empty(), "{name}: empty indices");
+        assert_eq!(geom._indices.len() % 3, 0, "{name}: indices not a multiple of 3");
+
+        let mut non_degenerate = 0usize;
+        for tri in geom._indices.chunks_exact(3) {
+            let va = &verts[tri[0] as usize];
+            let vb = &verts[tri[1] as usize];
+            let vc = &verts[tri[2] as usize];
+            let face_cross = (vb._position - va._position).cross(&(vc._position - va._position));
+            if face_cross.norm_squared() <= 1e-10 {
+                continue;
+            }
+            non_degenerate += 1;
+            let avg_normal = va._normal + vb._normal + vc._normal;
+            assert!(
+                face_cross.dot(&avg_normal) > 0.0,
+                "{name}: inverted triangle winding ({:?}, {:?}, {:?}): cross={:?}, avg_normal={:?}",
+                tri[0],
+                tri[1],
+                tri[2],
+                face_cross,
+                avg_normal
+            );
+        }
+        assert!(non_degenerate > 0, "{name}: no non-degenerate triangles");
+    }
+
+    #[test]
+    fn test_procedural_meshes_have_cw_outward_winding() {
+        assert_cw_outward_winding("cube", &cube_mesh_create_info());
+        assert_cw_outward_winding("plane_xz", &plane_mesh_create_info(2, 2, true));
+        assert_cw_outward_winding("sphere", &sphere_mesh_create_info(6, 10));
+        assert_cw_outward_winding("shard", &shard_mesh_create_info());
     }
 }

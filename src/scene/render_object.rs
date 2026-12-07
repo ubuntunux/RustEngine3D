@@ -905,11 +905,20 @@ impl<'a> RenderObjectData<'a> {
     }
 
     pub fn set_world_bound_expand_points(&mut self, points: Vec<(Vector3<f32>, f32)>) {
+        let was_non_empty = !self._world_bound_expand_points.is_empty();
         self._world_bound_expand_points = points;
+        if was_non_empty && self._world_bound_expand_points.is_empty() {
+            self._bounding_box
+                .update_axis_aligned_bounding_box(&self._mesh_data.borrow()._bound_box, &self._final_transform);
+        }
     }
 
     pub fn clear_world_bound_expand_points(&mut self) {
-        self._world_bound_expand_points.clear();
+        if !self._world_bound_expand_points.is_empty() {
+            self._world_bound_expand_points.clear();
+            self._bounding_box
+                .update_axis_aligned_bounding_box(&self._mesh_data.borrow()._bound_box, &self._final_transform);
+        }
     }
 
     pub fn request_reset_prev_animation_buffer(&mut self) {
@@ -1020,18 +1029,11 @@ impl<'a> RenderObjectData<'a> {
                 let animation_buffer = self._animation_buffer.as_mut().unwrap();
                 animation_buffer.swap_animation_buffer();
                 animation_buffer.update_animation_buffer(base_animation, &mut self._sockets);
-                if !self._bone_aim_overrides.is_empty() {
-                    animation_buffer.apply_bone_aim_overrides(
+                if !self._bone_aim_overrides.is_empty() || !self._bone_transform_overrides.is_empty() {
+                    animation_buffer.apply_bone_overrides(
                         base_animation,
                         &self._final_transform,
                         &self._bone_aim_overrides,
-                        &mut self._sockets,
-                    );
-                }
-                if !self._bone_transform_overrides.is_empty() {
-                    animation_buffer.apply_bone_transform_overrides(
-                        base_animation,
-                        &self._final_transform,
                         &self._bone_transform_overrides,
                         &mut self._sockets,
                     );
@@ -1165,5 +1167,50 @@ mod tests {
         assert!(!sphere._geometry_create_infos[0]._indices.is_empty());
         let shard = crate::vulkan_context::geometry_buffer::shard_mesh_create_info();
         assert_eq!(shard._geometry_create_infos[0]._indices.len(), 24);
+    }
+
+    #[test]
+    fn test_clear_world_bound_expand_points_shrinks_stationary_aabb() {
+        let dummy_mesh = newRcRefCell(MeshData {
+            _name: String::from("stationary_mesh"),
+            _bound_box: BoundingBox::create_bounding_box(&Vector3::new(-1.0, 0.0, -1.0), &Vector3::new(1.0, 2.0, 1.0)),
+            _skeleton_data_list: Vec::new(),
+            _animation_data_list: Vec::new(),
+            _geometry_data_list: Vec::new(),
+        });
+        let dummy_model = newRcRefCell(ModelData {
+            _model_data_name: String::from("stationary_model"),
+            _mesh_name: String::from("stationary_mesh"),
+            _local_transform: Matrix4::identity(),
+            _mesh_data: dummy_mesh,
+            _is_render_camera: true,
+            _is_render_shadow: true,
+            _material_instance_data_list: Vec::new(),
+            _collision: CollisionData::default(),
+            _socket_data_map: HashMap::new(),
+        });
+        let (mut obj, _) = RenderObjectData::create_render_object_data(
+            uuid::Uuid::new_v4(),
+            &String::from("stationary_obj"),
+            &dummy_model,
+            &RenderObjectCreateInfo::default(),
+            None,
+        );
+        obj.update_render_object_data(0.016);
+        let base_max_x = obj._bounding_box._max.x;
+        assert!((base_max_x - 1.0).abs() < 1e-4);
+
+        obj.set_world_bound_expand_points(vec![(Vector3::new(25.0, 0.0, 0.0), 1.0)]);
+        obj.update_render_object_data(0.016);
+        assert!(obj._bounding_box._max.x >= 25.0);
+
+        // Clearing expand points on a stationary object must immediately restore tight AABB
+        obj.clear_world_bound_expand_points();
+        obj.update_render_object_data(0.016);
+        assert!(
+            (obj._bounding_box._max.x - base_max_x).abs() < 1e-4,
+            "stale expanded AABB remained: {}",
+            obj._bounding_box._max.x
+        );
     }
 }

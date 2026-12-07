@@ -1729,6 +1729,9 @@ impl<'a> RendererContext<'a> {
     pub fn set_is_first_rendering(&mut self, is_first_rendering: bool) {
         log::info!("set_is_first_rendering: {}", is_first_rendering);
         self._is_first_rendering = is_first_rendering;
+        if is_first_rendering {
+            self.get_renderer_data_mut()._need_precompute_environment = true;
+        }
     }
 
     pub fn get_render_frame(&self) -> u64 {

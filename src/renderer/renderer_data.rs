@@ -304,6 +304,7 @@ pub struct RendererData<'a> {
     pub _rain_intensity: f32,
     pub _moon_light_color: Vector3<f32>,
     pub _is_render_scene: bool,
+    pub _need_precompute_environment: bool,
 }
 
 impl<'a> RendererData<'a> {
@@ -890,6 +891,7 @@ impl<'a> RendererData<'a> {
             _rain_intensity: 0.0,
             _moon_light_color: Vector3::new(0.6, 0.5, 0.85) * 0.2,
             _is_render_scene: true,
+            _need_precompute_environment: true,
         }
     }
 
@@ -2889,20 +2891,6 @@ impl<'a> RendererData<'a> {
             );
         }
 
-        if renderer_context.is_first_rendering() {
-            let _label_precompute_environment = ScopedDebugLabel::create_scoped_cmd_label(
-                renderer_context.get_debug_utils(),
-                command_buffer,
-                "precompute_environment",
-            );
-
-            self.clear_render_targets(command_buffer, swapchain_index, renderer_context, &quad_geometry_data);
-
-            if self.has_render_option(RenderOption::RenderAtmosphere) {
-                self._atmosphere.precompute(command_buffer, swapchain_index, &quad_geometry_data, renderer_context);
-            }
-        }
-
         // capture height map (complete ready async readbacks first, then record any pending capture + inline copy)
         {
             if capture_height_map.need_to_read_back_height_map(renderer_context.get_render_frame()) {
@@ -2918,6 +2906,63 @@ impl<'a> RendererData<'a> {
                     renderer_context,
                     self,
                 );
+            }
+        }
+
+        if !self._is_render_scene {
+            {
+                let _label_clear_swapchain = ScopedDebugLabel::create_scoped_cmd_label(
+                    renderer_context.get_debug_utils(),
+                    command_buffer,
+                    "clear_swapchain",
+                );
+                let clear_framebuffer = engine_resources.get_framebuffer_data("clear_swapchain").borrow();
+                let render_pass_begin_info = clear_framebuffer._render_pass_begin_infos[swapchain_index as usize];
+                unsafe {
+                    let device = renderer_context.get_device();
+                    device.cmd_begin_render_pass(command_buffer, &render_pass_begin_info, vk::SubpassContents::INLINE);
+                    device.cmd_end_render_pass(command_buffer);
+                }
+            }
+
+            {
+                let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "RenderUI");
+                let _label_render_ui = ScopedDebugLabel::create_scoped_cmd_label(
+                    renderer_context.get_debug_utils(),
+                    command_buffer,
+                    "render_ui",
+                );
+                ui_manager.render_ui(command_buffer, swapchain_index, &renderer_context);
+            }
+            {
+                let _label_render_text = ScopedDebugLabel::create_scoped_cmd_label(
+                    renderer_context.get_debug_utils(),
+                    command_buffer,
+                    "render_text",
+                );
+                let render_text_info = RenderTextInfo {
+                    _render_font_size: 24,
+                    _initial_column: 0,
+                    _initial_row: 0,
+                    _render_text_offset: Vector2::new(10.0, 10.0),
+                };
+                font_manager.render_text(command_buffer, swapchain_index, &renderer_context, &render_text_info);
+            }
+            return;
+        }
+
+        if self._need_precompute_environment {
+            self._need_precompute_environment = false;
+            let _label_precompute_environment = ScopedDebugLabel::create_scoped_cmd_label(
+                renderer_context.get_debug_utils(),
+                command_buffer,
+                "precompute_environment",
+            );
+
+            self.clear_render_targets(command_buffer, swapchain_index, renderer_context, &quad_geometry_data);
+
+            if self.has_render_option(RenderOption::RenderAtmosphere) {
+                self._atmosphere.precompute(command_buffer, swapchain_index, &quad_geometry_data, renderer_context);
             }
         }
 
@@ -2939,10 +2984,6 @@ impl<'a> RendererData<'a> {
                 None,
                 None,
             );
-        }
-
-        if !self._is_render_scene {
-            return;
         }
 
         // depth prepass solid object

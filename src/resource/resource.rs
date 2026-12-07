@@ -470,8 +470,24 @@ pub type DescriptorDataMap<'a> = ResourceDataContainer<DescriptorData<'a>>;
 pub type MetaDataMap = ResourceDataContainer<MetaData>;
 type LoadImageInfoType = (u32, u32, u32, Vec<u8>, vk::Format);
 
+#[derive(Clone, Debug, Default)]
+pub struct MinimalStartupConfig {
+    pub _material_instance_names: Vec<String>,
+    pub _preload_texture_names: Vec<String>,
+    pub _audio_bank_names: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredEngineLoadStep {
+    TexturesCatalog,
+    MaterialInstances,
+    MeshesModelsAnimations,
+    AudioEffectsScenes,
+}
+
 pub struct EngineResources<'a> {
     pub _relative_resource_file_path_map: HashMap<PathBuf, PathBuf>,
+    pub _engine_relative_resource_paths: HashSet<PathBuf>,
     pub _animation_layer_data_map: AnimationLayerDataMap,
     pub _audio_data_map: ResourceEntryMap<AudioData>,
     pub _audio_bank_data_map: ResourceEntryMap<AudioBankData>,
@@ -499,6 +515,7 @@ pub struct EngineResources<'a> {
     pub _total_gc_evicted_count: u64,
     pub _last_async_processed_count: u32,
     pub _last_async_process_duration_ms: f32,
+    pub _is_deferred_resources_loaded: bool,
 }
 
 fn walk_directory_recursive(
@@ -676,51 +693,44 @@ impl MetaData {
         let mut meta_file_path: PathBuf = resource_file_path.clone();
         meta_file_path.set_extension(EXT_META_FILE);
 
-        let meta_data = if meta_file_path.is_file() {
-            let loaded_contents = system::load(&meta_file_path);
-            serde_json::from_reader(loaded_contents).unwrap_or_else(|_| MetaData {
+        if !constants::is_development() || meta_file_path.is_file() {
+            return MetaData {
                 _is_engine_resource: resource_file_path.starts_with(ENGINE_RESOURCE_PATH),
-                _meta_file_path: meta_file_path.clone(),
+                _meta_file_path: meta_file_path,
                 _resource_version: 0,
                 _resource_file_path: resource_file_path.clone(),
-                _resource_modify_time: fs::metadata(&resource_file_path)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
+                _resource_modify_time: SystemTime::UNIX_EPOCH,
                 _source_file_path: source_file_path.clone(),
-                _source_modify_time: fs::metadata(&source_file_path)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
-                _source_changed: false,
-            })
-        } else {
-            let resource_modify_time =
-                fs::metadata(&resource_file_path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            let source_modify_time =
-                fs::metadata(&source_file_path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-
-            let meta_data = MetaData {
-                _is_engine_resource: resource_file_path.starts_with(ENGINE_RESOURCE_PATH),
-                _meta_file_path: meta_file_path.clone(),
-                _resource_version: 0,
-                _resource_file_path: resource_file_path.clone(),
-                _resource_modify_time: resource_modify_time,
-                _source_file_path: source_file_path.clone(),
-                _source_modify_time: source_modify_time,
+                _source_modify_time: SystemTime::UNIX_EPOCH,
                 _source_changed: false,
             };
+        }
 
-            if let Some(parent) = meta_file_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(mut write_meta_file) = File::create(&meta_file_path) {
-                if let Ok(mut write_meta_contents) = serde_json::to_string(&meta_data) {
-                    write_meta_contents = write_meta_contents.replace(",\"", ",\n\"");
-                    let _ = write_meta_file.write_all(write_meta_contents.as_bytes());
-                }
-            }
-            meta_data
+        let resource_modify_time =
+            fs::metadata(&resource_file_path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        let source_modify_time =
+            fs::metadata(&source_file_path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+
+        let meta_data = MetaData {
+            _is_engine_resource: resource_file_path.starts_with(ENGINE_RESOURCE_PATH),
+            _meta_file_path: meta_file_path.clone(),
+            _resource_version: 0,
+            _resource_file_path: resource_file_path.clone(),
+            _resource_modify_time: resource_modify_time,
+            _source_file_path: source_file_path.clone(),
+            _source_modify_time: source_modify_time,
+            _source_changed: false,
         };
 
+        if let Some(parent) = meta_file_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut write_meta_file) = File::create(&meta_file_path) {
+            if let Ok(mut write_meta_contents) = serde_json::to_string(&meta_data) {
+                write_meta_contents = write_meta_contents.replace(",\"", ",\n\"");
+                let _ = write_meta_file.write_all(write_meta_contents.as_bytes());
+            }
+        }
         meta_data
     }
 }
@@ -731,6 +741,7 @@ impl<'a> EngineResources<'a> {
     ) -> Box<EngineResources<'a>> {
         let mut engine_resource = Box::new(EngineResources {
             _relative_resource_file_path_map: HashMap::new(),
+            _engine_relative_resource_paths: HashSet::new(),
             _animation_layer_data_map: AnimationLayerDataMap::default(),
             _audio_data_map: ResourceEntryMap::new(),
             _audio_bank_data_map: ResourceEntryMap::new(),
@@ -758,10 +769,15 @@ impl<'a> EngineResources<'a> {
             _total_gc_evicted_count: 0,
             _last_async_processed_count: 0,
             _last_async_process_duration_ms: 0.0,
+            _is_deferred_resources_loaded: true,
         });
 
         engine_resource.preinitialize_engine_resources();
         engine_resource
+    }
+
+    pub fn is_deferred_resources_loaded(&self) -> bool {
+        self._is_deferred_resources_loaded
     }
 
     pub fn request_texture_data(&self, texture_name: &str) -> bool {
@@ -1082,6 +1098,7 @@ impl<'a> EngineResources<'a> {
 
     pub fn load_resource_list(&mut self) {
         self._relative_resource_file_path_map.clear();
+        self._engine_relative_resource_paths.clear();
         let resource_list_file_path: PathBuf = PathBuf::from(APPLICATION_RESOURCE_PATH).join("resources.txt");
         let loaded_resources = system::load(&resource_list_file_path);
         let contents: String = String::from_utf8(loaded_resources.into_inner()).unwrap();
@@ -1097,6 +1114,7 @@ impl<'a> EngineResources<'a> {
             if is_engine_resource {
                 relative_resource_file_path =
                     relative_resource_file_path.strip_prefix(ENGINE_RESOURCE_PATH).unwrap().to_path_buf();
+                self._engine_relative_resource_paths.insert(relative_resource_file_path.clone());
             } else {
                 relative_resource_file_path =
                     relative_resource_file_path.strip_prefix(APPLICATION_RESOURCE_PATH).unwrap().to_path_buf();
@@ -1108,6 +1126,20 @@ impl<'a> EngineResources<'a> {
                 self._relative_resource_file_path_map.insert(relative_resource_file_path.clone(), resource_file_path);
             }
         }
+    }
+
+    pub fn is_engine_resource_path_in_set(file_path: &Path, engine_relative_paths: &HashSet<PathBuf>) -> bool {
+        if file_path.starts_with(ENGINE_RESOURCE_PATH) {
+            return true;
+        }
+        if let Ok(rel) = file_path.strip_prefix(APPLICATION_RESOURCE_PATH) {
+            return engine_relative_paths.contains(rel);
+        }
+        false
+    }
+
+    pub fn is_engine_resource_file(&self, file_path: &Path) -> bool {
+        Self::is_engine_resource_path_in_set(file_path, &self._engine_relative_resource_paths)
     }
 
     pub fn preinitialize_engine_resources(&mut self) {
@@ -1326,6 +1358,142 @@ impl<'a> EngineResources<'a> {
             "[StartupTimer]   load_scene_data_list: {:.2}ms",
             step_timer.elapsed().as_secs_f64() * 1000.0
         );
+        self._is_deferred_resources_loaded = true;
+    }
+
+    pub fn load_minimal_engine_resources(&mut self, config: &MinimalStartupConfig) {
+        log::info!("load_minimal_engine_resources");
+        let renderer_context = get_renderer_context();
+        let allowed_matinst: HashSet<String> = config._material_instance_names.iter().cloned().collect();
+        let allowed_banks: HashSet<String> = config._audio_bank_names.iter().cloned().collect();
+
+        let step_timer = std::time::Instant::now();
+        self.load_texture_catalog_internal(renderer_context, Some(&config._preload_texture_names));
+        log::info!(
+            "[StartupTimer]   load_minimal_texture_data_list: {:.2}ms (loaded: {}/{})",
+            step_timer.elapsed().as_secs_f64() * 1000.0,
+            self._texture_data_map.values().filter(|e| e.is_loaded()).count(),
+            self._texture_data_map.len()
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_font_data_list(renderer_context);
+        log::info!(
+            "[StartupTimer]   load_font_data_list: {:.2}ms",
+            step_timer.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_render_pass_data_create_infos(renderer_context);
+        log::info!(
+            "[StartupTimer]   load_render_pass_data_create_infos: {:.2}ms",
+            step_timer.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_render_pass_data_list(renderer_context);
+        log::info!(
+            "[StartupTimer]   load_render_pass_data_list (shaders & pipelines): {:.2}ms",
+            step_timer.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_framebuffer_data_list(renderer_context);
+        log::info!(
+            "[StartupTimer]   load_framebuffer_data_list: {:.2}ms",
+            step_timer.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_material_data_list();
+        log::info!(
+            "[StartupTimer]   load_material_data_list: {:.2}ms",
+            step_timer.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_material_instance_data_list_filtered(renderer_context, false, Some(&allowed_matinst));
+        log::info!(
+            "[StartupTimer]   load_minimal_material_instance_data_list: {:.2}ms (instances: {})",
+            step_timer.elapsed().as_secs_f64() * 1000.0,
+            self._material_instance_data_map.len()
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.register_primitive_meshes(renderer_context);
+        self.catalog_model_entries(true);
+        log::info!(
+            "[StartupTimer]   load_minimal_meshes_and_default_model: {:.2}ms",
+            step_timer.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let step_timer = std::time::Instant::now();
+        self.load_audio_catalog_internal(Some(&allowed_banks));
+        log::info!(
+            "[StartupTimer]   load_minimal_audio_data_list: {:.2}ms (banks: {}, clips: {})",
+            step_timer.elapsed().as_secs_f64() * 1000.0,
+            self._audio_bank_data_map.len(),
+            self._audio_data_map.len()
+        );
+
+        self._is_deferred_resources_loaded = false;
+    }
+
+    pub fn load_deferred_engine_resources_step(&mut self, step: DeferredEngineLoadStep) {
+        if self._is_deferred_resources_loaded {
+            return;
+        }
+        let renderer_context = get_renderer_context();
+        let step_timer = std::time::Instant::now();
+        match step {
+            DeferredEngineLoadStep::TexturesCatalog => {
+                self.load_texture_catalog_internal(renderer_context, None);
+                log::info!(
+                    "[DeferredLoad] Engine TexturesCatalog: {:.2}ms (total cataloged: {})",
+                    step_timer.elapsed().as_secs_f64() * 1000.0,
+                    self._texture_data_map.len()
+                );
+            }
+            DeferredEngineLoadStep::MaterialInstances => {
+                self.load_material_instance_data_list_filtered(renderer_context, false, None);
+                log::info!(
+                    "[DeferredLoad] Engine MaterialInstances: {:.2}ms (total instances: {})",
+                    step_timer.elapsed().as_secs_f64() * 1000.0,
+                    self._material_instance_data_map.len()
+                );
+            }
+            DeferredEngineLoadStep::MeshesModelsAnimations => {
+                self.catalog_mesh_entries();
+                self.catalog_model_entries(false);
+                if self._animation_layer_data_map.is_empty() {
+                    self.load_animation_layer_data_list();
+                }
+                log::info!(
+                    "[DeferredLoad] Engine MeshesModelsAnimations: {:.2}ms (meshes: {}, models: {}, layers: {})",
+                    step_timer.elapsed().as_secs_f64() * 1000.0,
+                    self._mesh_data_map.len(),
+                    self._model_data_map.len(),
+                    self._animation_layer_data_map.len()
+                );
+            }
+            DeferredEngineLoadStep::AudioEffectsScenes => {
+                self.load_audio_catalog_internal(None);
+                if self._effect_data_map.is_empty() {
+                    self.load_effect_data_list();
+                }
+                if self._scene_data_create_infos_map.is_empty() {
+                    self.load_scene_data_list(renderer_context);
+                }
+                self._is_deferred_resources_loaded = true;
+                log::info!(
+                    "[DeferredLoad] Engine AudioEffectsScenes: {:.2}ms (banks: {}, effects: {}, scenes: {})",
+                    step_timer.elapsed().as_secs_f64() * 1000.0,
+                    self._audio_bank_data_map.len(),
+                    self._effect_data_map.len(),
+                    self._scene_data_create_infos_map.len()
+                );
+            }
+        }
     }
 
     pub fn destroy_engine_resources(&mut self, renderer_context: &RendererContext) {
@@ -1763,17 +1931,12 @@ impl<'a> EngineResources<'a> {
     // Audio Data
     pub fn load_audio_data_list(&mut self) {
         log::info!("    load_audio_data_list");
+        self.load_audio_catalog_internal(None);
+    }
+
+    fn load_audio_catalog_internal(&mut self, allowed_banks: Option<&HashSet<String>>) {
         let audio_directory = PathBuf::from(AUDIO_DIRECTORY);
         let audio_bank_directory = PathBuf::from(AUDIO_BANK_DIRECTORY);
-
-        // load audio data_list
-        let audio_data_files: Vec<PathBuf> = self.collect_resources(&audio_directory, &EXT_AUDIO_SOURCE);
-        for audio_data_file in audio_data_files.iter() {
-            let audio_data_name = get_unique_resource_name(&self._audio_data_map, &audio_directory, &audio_data_file);
-            let meta_data = MetaData::new(&audio_data_file, &audio_data_file);
-            let audio_resource_entry = ResourceEntry::new(audio_data_name.clone(), meta_data);
-            self._audio_data_map.insert(audio_data_name, audio_resource_entry);
-        }
 
         // create default audio bank data
         {
@@ -1781,28 +1944,72 @@ impl<'a> EngineResources<'a> {
             default_audio_bank_file_path.push(&audio_bank_directory);
             default_audio_bank_file_path.push(&DEFAULT_AUDIO_BANK_NAME);
             default_audio_bank_file_path.set_extension(EXT_AUDIO_BANK);
-            if constants::is_development() {
-                if false == default_audio_bank_file_path.is_file() {
-                    let mut default_audio_bank_data_create_info = AudioBankCreateInfo::default();
-                    default_audio_bank_data_create_info._audio_names.push(DEFAULT_AUDIO_NAME.to_string());
-                    log::info!("default_audio_bank_file_path: {:?}", default_audio_bank_file_path);
-                    let mut write_file = File::create(&default_audio_bank_file_path).expect("Failed to create file");
-                    let mut write_contents: String =
-                        serde_json::to_string(&default_audio_bank_data_create_info).expect("Failed to serialize.");
-                    write_contents = write_contents.replace(",\"", ",\n\"");
-                    write_file.write_all(write_contents.as_bytes()).expect("Failed to write");
-                }
+            if constants::is_development() && !default_audio_bank_file_path.is_file() {
+                let mut default_audio_bank_data_create_info = AudioBankCreateInfo::default();
+                default_audio_bank_data_create_info._audio_names.push(DEFAULT_AUDIO_NAME.to_string());
+                log::info!("default_audio_bank_file_path: {:?}", default_audio_bank_file_path);
+                let mut write_file = File::create(&default_audio_bank_file_path).expect("Failed to create file");
+                let mut write_contents: String =
+                    serde_json::to_string(&default_audio_bank_data_create_info).expect("Failed to serialize.");
+                write_contents = write_contents.replace(",\"", ",\n\"");
+                write_file.write_all(write_contents.as_bytes()).expect("Failed to write");
             }
         }
 
-        // load audio bank data_list
+        let mut required_audio_clips: Option<HashSet<String>> = allowed_banks.map(|_| {
+            let mut set = HashSet::new();
+            set.insert(DEFAULT_AUDIO_NAME.to_string());
+            set
+        });
+
         let audio_bank_data_files: Vec<PathBuf> = self.collect_resources(&audio_bank_directory, &[EXT_AUDIO_BANK]);
+        let mut banks_to_preload: Vec<String> = Vec::new();
         for audio_bank_data_file in audio_bank_data_files {
-            let audio_bank_data_name =
-                get_unique_resource_name(&self._audio_bank_data_map, &audio_bank_directory, &audio_bank_data_file);
+            let base_bank_name = get_resource_name_from_file_path(&audio_bank_directory, &audio_bank_data_file);
+            if let Some(allowed) = allowed_banks {
+                if base_bank_name != DEFAULT_AUDIO_BANK_NAME && !allowed.contains(&base_bank_name) {
+                    continue;
+                }
+            }
+            if self._audio_bank_data_map.contains_key(&base_bank_name) {
+                continue;
+            }
+            if let Some(ref mut clip_set) = required_audio_clips {
+                if audio_bank_data_file.is_file() {
+                    let loaded_contents = system::load(&audio_bank_data_file);
+                    if let Ok(create_info) = serde_json::from_reader::<_, AudioBankCreateInfo>(loaded_contents) {
+                        for audio_name in create_info._audio_names {
+                            clip_set.insert(audio_name);
+                        }
+                    }
+                }
+                if allowed_banks.is_some_and(|set| set.contains(&base_bank_name)) {
+                    banks_to_preload.push(base_bank_name.clone());
+                }
+            }
             let meta_data = MetaData::new(&audio_bank_data_file, &audio_bank_data_file);
-            let audio_bank_resource_entry = ResourceEntry::new(audio_bank_data_name.clone(), meta_data);
-            self._audio_bank_data_map.insert(audio_bank_data_name.clone(), audio_bank_resource_entry);
+            let audio_bank_resource_entry = ResourceEntry::new(base_bank_name.clone(), meta_data);
+            self._audio_bank_data_map.insert(base_bank_name, audio_bank_resource_entry);
+        }
+
+        let audio_data_files: Vec<PathBuf> = self.collect_resources(&audio_directory, &EXT_AUDIO_SOURCE);
+        for audio_data_file in audio_data_files.iter() {
+            let base_audio_name = get_resource_name_from_file_path(&audio_directory, audio_data_file);
+            if let Some(ref clip_set) = required_audio_clips {
+                if !clip_set.contains(&base_audio_name) {
+                    continue;
+                }
+            }
+            if self._audio_data_map.contains_key(&base_audio_name) {
+                continue;
+            }
+            let meta_data = MetaData::new(audio_data_file, audio_data_file);
+            let audio_resource_entry = ResourceEntry::new(base_audio_name.clone(), meta_data);
+            self._audio_data_map.insert(base_audio_name, audio_resource_entry);
+        }
+
+        for bank_name in banks_to_preload {
+            let _ = self.get_audio_bank_data(&bank_name);
         }
     }
 
@@ -2531,22 +2738,34 @@ impl<'a> EngineResources<'a> {
 
     pub fn load_model_data_list(&mut self) {
         log::info!("    load_model_data_list");
+        self.catalog_model_entries(false);
+    }
+
+    fn catalog_model_entries(&mut self, filter_only_default: bool) {
         let model_directory = PathBuf::from(MODEL_DIRECTORY);
         let model_files: Vec<PathBuf> = self.collect_resources(&model_directory, &[EXT_MODEL]);
         for model_file in model_files {
-            let model_name = get_unique_resource_name(&self._model_data_map, &model_directory, &model_file);
+            let base_model_name = get_resource_name_from_file_path(&model_directory, &model_file);
+            if filter_only_default && base_model_name != DEFAULT_MODEL_NAME {
+                continue;
+            }
+            if self._model_data_map.contains_key(&base_model_name) {
+                continue;
+            }
             let meta_data = MetaData::new(&model_file, &model_file);
-            let entry = if model_name == DEFAULT_MODEL_NAME {
-                ResourceEntry::new_pinned(model_name.clone(), meta_data)
+            let entry = if base_model_name == DEFAULT_MODEL_NAME {
+                ResourceEntry::new_pinned(base_model_name.clone(), meta_data)
             } else {
-                ResourceEntry::new(model_name.clone(), meta_data)
+                ResourceEntry::new(base_model_name.clone(), meta_data)
             };
-            self._model_data_map.insert(model_name, entry);
+            self._model_data_map.insert(base_model_name, entry);
         }
 
         // Preload & Pin default model
-        let _ = self.get_model_data(DEFAULT_MODEL_NAME);
-        self.pin_model_data(DEFAULT_MODEL_NAME);
+        if self._model_data_map.contains_key(DEFAULT_MODEL_NAME) {
+            let _ = self.get_model_data(DEFAULT_MODEL_NAME);
+            self.pin_model_data(DEFAULT_MODEL_NAME);
+        }
     }
 
     pub fn unload_model_data_list(&mut self) {
@@ -2598,26 +2817,42 @@ impl<'a> EngineResources<'a> {
 
     pub fn load_mesh_data_list(&mut self, renderer_context: &RendererContext<'a>) {
         log::info!("    load_mesh_data_list");
-        self.register_mesh_data(
-            renderer_context,
-            &String::from("quad"),
-            geometry_buffer::quad_mesh_create_info(),
-        );
-        self.register_mesh_data(
-            renderer_context,
-            &String::from("cube"),
-            geometry_buffer::cube_mesh_create_info(),
-        );
-        self.register_mesh_data(
-            renderer_context,
-            &String::from("sphere"),
-            geometry_buffer::sphere_mesh_create_info(6, 10),
-        );
-        self.register_mesh_data(
-            renderer_context,
-            &String::from("shard"),
-            geometry_buffer::shard_mesh_create_info(),
-        );
+        self.register_primitive_meshes(renderer_context);
+        self.catalog_mesh_entries();
+    }
+
+    fn register_primitive_meshes(&mut self, renderer_context: &RendererContext<'a>) {
+        if !self._mesh_data_map.contains_key("quad") {
+            self.register_mesh_data(
+                renderer_context,
+                &String::from("quad"),
+                geometry_buffer::quad_mesh_create_info(),
+            );
+        }
+        if !self._mesh_data_map.contains_key("cube") {
+            self.register_mesh_data(
+                renderer_context,
+                &String::from("cube"),
+                geometry_buffer::cube_mesh_create_info(),
+            );
+        }
+        if !self._mesh_data_map.contains_key("sphere") {
+            self.register_mesh_data(
+                renderer_context,
+                &String::from("sphere"),
+                geometry_buffer::sphere_mesh_create_info(6, 10),
+            );
+        }
+        if !self._mesh_data_map.contains_key("shard") {
+            self.register_mesh_data(
+                renderer_context,
+                &String::from("shard"),
+                geometry_buffer::shard_mesh_create_info(),
+            );
+        }
+    }
+
+    fn catalog_mesh_entries(&mut self) {
         let mesh_directory = PathBuf::from(MESH_DIRECTORY);
         let mesh_source_directory = PathBuf::from(MESH_SOURCE_DIRECTORY);
         let resource_ext = if USE_JSON_FOR_MESH { EXT_JSON } else { EXT_MESH };
@@ -2629,8 +2864,11 @@ impl<'a> EngineResources<'a> {
         }
         let mesh_source_files = self.collect_resources(mesh_source_directory.as_path(), &EXT_MESH_SOURCE);
         for mesh_source_file in mesh_source_files {
-            let mesh_name = get_unique_resource_name(&self._mesh_data_map, &mesh_source_directory, &mesh_source_file);
-            let mesh_file_path = match mesh_file_map.get(&mesh_name) {
+            let base_mesh_name = get_resource_name_from_file_path(&mesh_source_directory, &mesh_source_file);
+            if self._mesh_data_map.contains_key(&base_mesh_name) {
+                continue;
+            }
+            let mesh_file_path = match mesh_file_map.get(&base_mesh_name) {
                 Some(p) => p.clone(),
                 None => {
                     let mut path = if mesh_source_file.starts_with(ENGINE_RESOURCE_PATH) {
@@ -2639,14 +2877,14 @@ impl<'a> EngineResources<'a> {
                         PathBuf::from(APPLICATION_RESOURCE_PATH)
                     };
                     path.push(&mesh_directory);
-                    path.push(&mesh_name);
+                    path.push(&base_mesh_name);
                     path.set_extension(resource_ext);
                     path
                 }
             };
             let meta_data = MetaData::new(&mesh_file_path, &mesh_source_file);
-            let entry = ResourceEntry::new(mesh_name.clone(), meta_data);
-            self._mesh_data_map.insert(mesh_name, entry);
+            let entry = ResourceEntry::new(base_mesh_name.clone(), meta_data);
+            self._mesh_data_map.insert(base_mesh_name, entry);
         }
 
         for (mesh_name, mesh_file_path) in mesh_file_map {
@@ -3079,17 +3317,36 @@ impl<'a> EngineResources<'a> {
 
     pub fn load_texture_data_list(&mut self, renderer_context: &RendererContext) {
         log::info!("    load_texture_data_list");
-        let default_texture_data_list: Vec<TextureData> = texture_generator::generate_textures(renderer_context);
-        for texture_data in default_texture_data_list {
-            self.register_texture_data(texture_data._texture_data_name.clone(), newRcRefCell(texture_data));
+        self.load_texture_catalog_internal(renderer_context, None);
+    }
+
+    fn load_texture_catalog_internal(
+        &mut self,
+        renderer_context: &RendererContext,
+        minimal_preload_textures: Option<&[String]>,
+    ) {
+        if !self._texture_data_map.contains_key(DEFAULT_TEXTURE_NAME) {
+            let default_texture_data_list: Vec<TextureData> = texture_generator::generate_textures(renderer_context);
+            for texture_data in default_texture_data_list {
+                if !self._texture_data_map.contains_key(&texture_data._texture_data_name) {
+                    self.register_texture_data(texture_data._texture_data_name.clone(), newRcRefCell(texture_data));
+                }
+            }
         }
+
+        let allowed_game_textures: Option<HashSet<&str>> =
+            minimal_preload_textures.map(|names| names.iter().map(|s| s.as_str()).collect());
 
         let texture_directory = PathBuf::from(TEXTURE_DIRECTORY);
         let texture_source_directory = PathBuf::from(TEXTURE_SOURCE_DIRECTORY);
         let mut combined_textures_name_map: HashMap<PathBuf, String> = HashMap::new();
 
         // generate necessary texture data_list
-        if constants::is_development() {
+        if constants::is_development() && minimal_preload_textures.is_some() {
+            let mut engine_texture_source_path = PathBuf::from(ENGINE_RESOURCE_SOURCE_PATH);
+            engine_texture_source_path.push(TEXTURE_SOURCE_DIRECTORY);
+            texture_generator::generate_images(&engine_texture_source_path);
+        } else if constants::is_development() && self._is_deferred_resources_loaded {
             let mut engine_texture_source_path = PathBuf::from(ENGINE_RESOURCE_SOURCE_PATH);
             engine_texture_source_path.push(TEXTURE_SOURCE_DIRECTORY);
             texture_generator::generate_images(&engine_texture_source_path);
@@ -3101,11 +3358,20 @@ impl<'a> EngineResources<'a> {
             &[EXT_TEXTURE_2D_ARRAY, EXT_TEXTURE_3D, EXT_TEXTURE_CUBE],
         );
         for texture_src_file in combined_texture_files.iter() {
+            let is_engine_tex = self.is_engine_resource_file(texture_src_file);
+            let texture_data_name = get_resource_name_from_file_path(&texture_source_directory, texture_src_file);
+            if let Some(ref allowed) = allowed_game_textures {
+                if !is_engine_tex
+                    && texture_data_name != DEFAULT_TEXTURE_NAME
+                    && !allowed.contains(texture_data_name.as_str())
+                {
+                    continue;
+                }
+            }
             let directory = match texture_src_file.parent() {
                 Some(parent) => parent,
                 None => continue,
             };
-            let texture_data_name = get_resource_name_from_file_path(&texture_source_directory, texture_src_file);
             let loaded_contents = system::load(texture_src_file);
             if let Ok(contents) = serde_json::from_reader::<_, Value>(loaded_contents) {
                 let ext = texture_src_file.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -3137,9 +3403,11 @@ impl<'a> EngineResources<'a> {
                 }
             }
 
-            let meta_data = MetaData::new(texture_src_file, texture_src_file);
-            let entry = ResourceEntry::new_pinned(texture_data_name.clone(), meta_data);
-            self._texture_data_map.insert(texture_data_name, entry);
+            if !self._texture_data_map.contains_key(&texture_data_name) {
+                let meta_data = MetaData::new(texture_src_file, texture_src_file);
+                let entry = ResourceEntry::new_pinned(texture_data_name.clone(), meta_data);
+                self._texture_data_map.insert(texture_data_name, entry);
+            }
         }
 
         // Cook changed source images (.png/.jpg/...) -> .dds with mipmaps in DEVELOPMENT / DEPLOY mode
@@ -3150,19 +3418,26 @@ impl<'a> EngineResources<'a> {
             let game_src_dir = PathBuf::from(APPLICATION_RESOURCE_PATH).join(TEXTURE_SOURCE_DIRECTORY);
             let game_out_dir = PathBuf::from(APPLICATION_RESOURCE_PATH).join(TEXTURE_DIRECTORY);
 
-            let engine_summary = texture_cooker::cook_textures_in_directory(
-                &engine_src_dir,
-                &engine_out_dir,
-                &EXT_IMAGE_SOURCE,
-                &excluded_sources,
-            );
-            let game_summary = texture_cooker::cook_textures_in_directory(
-                &game_src_dir,
-                &game_out_dir,
-                &EXT_IMAGE_SOURCE,
-                &excluded_sources,
-            );
-            if engine_summary.has_changes() || game_summary.has_changes() {
+            let mut changed = false;
+            if minimal_preload_textures.is_some() || self._is_deferred_resources_loaded {
+                let engine_summary = texture_cooker::cook_textures_in_directory(
+                    &engine_src_dir,
+                    &engine_out_dir,
+                    &EXT_IMAGE_SOURCE,
+                    &excluded_sources,
+                );
+                changed |= engine_summary.has_changes();
+            }
+            if minimal_preload_textures.is_none() {
+                let game_summary = texture_cooker::cook_textures_in_directory(
+                    &game_src_dir,
+                    &game_out_dir,
+                    &EXT_IMAGE_SOURCE,
+                    &excluded_sources,
+                );
+                changed |= game_summary.has_changes();
+            }
+            if changed {
                 self.update_resource_list_file();
             }
         }
@@ -3170,7 +3445,19 @@ impl<'a> EngineResources<'a> {
         // read binary texture data (.texture)
         let texture_files = self.collect_resources(texture_directory.as_path(), &EXT_TEXTURE);
         for texture_file in texture_files.iter() {
+            let is_engine_tex = self.is_engine_resource_file(texture_file);
             let texture_data_name = get_resource_name_from_file_path(&texture_directory, texture_file);
+            if let Some(ref allowed) = allowed_game_textures {
+                if !is_engine_tex
+                    && texture_data_name != DEFAULT_TEXTURE_NAME
+                    && !allowed.contains(texture_data_name.as_str())
+                {
+                    continue;
+                }
+            }
+            if self._texture_data_map.contains_key(&texture_data_name) {
+                continue;
+            }
             let meta_data = MetaData::new(texture_file, texture_file);
             let entry = ResourceEntry::new_pinned(texture_data_name.clone(), meta_data);
             self._texture_data_map.insert(texture_data_name, entry);
@@ -3179,7 +3466,16 @@ impl<'a> EngineResources<'a> {
         // read pre-cooked DDS texture data (.dds)
         let dds_texture_files = self.collect_resources(texture_directory.as_path(), &[EXT_TEXTURE_DDS]);
         for dds_file in dds_texture_files.iter() {
+            let is_engine_tex = self.is_engine_resource_file(dds_file);
             let texture_data_name = get_resource_name_from_file_path(&texture_directory, dds_file);
+            if let Some(ref allowed) = allowed_game_textures {
+                if !is_engine_tex
+                    && texture_data_name != DEFAULT_TEXTURE_NAME
+                    && !allowed.contains(texture_data_name.as_str())
+                {
+                    continue;
+                }
+            }
             if self._texture_data_map.contains_key(&texture_data_name) {
                 continue;
             }
@@ -3198,7 +3494,16 @@ impl<'a> EngineResources<'a> {
             if combined_textures_name_map.contains_key(texture_src_file) {
                 continue;
             }
+            let is_engine_tex = self.is_engine_resource_file(texture_src_file);
             let texture_data_name = get_resource_name_from_file_path(&texture_source_directory, texture_src_file);
+            if let Some(ref allowed) = allowed_game_textures {
+                if !is_engine_tex
+                    && texture_data_name != DEFAULT_TEXTURE_NAME
+                    && !allowed.contains(texture_data_name.as_str())
+                {
+                    continue;
+                }
+            }
             if self._texture_data_map.contains_key(&texture_data_name) {
                 continue;
             }
@@ -3214,6 +3519,16 @@ impl<'a> EngineResources<'a> {
         // Preload & Pin default texture
         let _ = self.get_texture_data(DEFAULT_TEXTURE_NAME);
         self.pin_texture_data(DEFAULT_TEXTURE_NAME);
+
+        // Preload & Pin requested minimal startup textures synchronously so intro/start-menu UI renders without pop-in
+        if let Some(preload_names) = minimal_preload_textures {
+            for tex_name in preload_names {
+                if self._texture_data_map.contains_key(tex_name) {
+                    let _ = self.get_texture_data(tex_name);
+                    self.pin_texture_data(tex_name);
+                }
+            }
+        }
     }
 
     pub fn unload_texture_data_list(&mut self, renderer_context: &RendererContext) {
@@ -3493,6 +3808,15 @@ impl<'a> EngineResources<'a> {
     // MaterialInstance_data_list
     pub fn load_material_instance_data_list(&mut self, renderer_context: &'a RendererContext<'a>, is_reload: bool) {
         log::info!("    load_material_instance_data_list");
+        self.load_material_instance_data_list_filtered(renderer_context, is_reload, None);
+    }
+
+    fn load_material_instance_data_list_filtered(
+        &mut self,
+        renderer_context: &'a RendererContext<'a>,
+        is_reload: bool,
+        allowed_game_names: Option<&HashSet<String>>,
+    ) {
         let material_instance_entries: Vec<(String, String, serde_json::Map<String, Value>, bool)> = if is_reload
             && !self._material_instance_data_map.is_empty()
         {
@@ -3504,7 +3828,7 @@ impl<'a> EngineResources<'a> {
                     let is_engine_resource = self
                         ._relative_resource_file_path_map
                         .get(&PathBuf::from(format!("material_instances/{}.matinst", name)))
-                        .map(|path| path.starts_with(ENGINE_RESOURCE_PATH))
+                        .map(|path| self.is_engine_resource_file(path))
                         .unwrap_or(false);
                     (
                         name.clone(),
@@ -3521,7 +3845,18 @@ impl<'a> EngineResources<'a> {
             let mut entries = Vec::with_capacity(material_instance_files.len());
             let mut seen_names = std::collections::HashSet::new();
             for material_instance_file in material_instance_files.iter() {
+                let is_engine_resource = self.is_engine_resource_file(material_instance_file);
                 let base_name = get_resource_name_from_file_path(&material_instance_directory, &material_instance_file);
+                if !is_reload {
+                    if let Some(allowed) = allowed_game_names {
+                        if !is_engine_resource && !allowed.contains(&base_name) {
+                            continue;
+                        }
+                    }
+                    if self._material_instance_data_map.contains_key(&base_name) {
+                        continue;
+                    }
+                }
                 let mut material_instance_name = base_name.clone();
                 if !is_reload {
                     let mut index = 0;
@@ -3533,8 +3868,6 @@ impl<'a> EngineResources<'a> {
                     }
                     seen_names.insert(material_instance_name.clone());
                 }
-
-                let is_engine_resource = material_instance_file.starts_with(ENGINE_RESOURCE_PATH);
 
                 let loaded_contents = system::load(material_instance_file);
                 let contents: Value = serde_json::from_reader(loaded_contents).expect("Failed to deserialize.");
@@ -3589,7 +3922,7 @@ impl<'a> EngineResources<'a> {
                 );
             }
 
-            let force_sync_load = is_engine_resource;
+            let force_sync_load = is_engine_resource || (!is_reload && allowed_game_names.is_some());
 
             // Pin all textures referenced by material instances so they are never evicted by GC while bound
             for (_key, value) in material_parameters.iter() {
@@ -4008,5 +4341,25 @@ mod tests {
                 "{filename} Z seam discontinuity: seam={z_seam} vs interior={z_int}"
             );
         }
+    }
+
+    #[test]
+    fn test_overridden_engine_resource_still_detected_as_engine_resource() {
+        let mut engine_rel_paths: HashSet<PathBuf> = HashSet::new();
+        engine_rel_paths.insert(PathBuf::from("textures/common/default.dds"));
+
+        assert!(EngineResources::is_engine_resource_path_in_set(
+            Path::new("resources/engine_resources/textures/common/default.dds"),
+            &engine_rel_paths
+        ));
+        // Application override under resources/ must still count as an engine resource during minimal startup
+        assert!(EngineResources::is_engine_resource_path_in_set(
+            Path::new("resources/textures/common/default.dds"),
+            &engine_rel_paths
+        ));
+        assert!(!EngineResources::is_engine_resource_path_in_set(
+            Path::new("resources/textures/characters/aru.dds"),
+            &engine_rel_paths
+        ));
     }
 }
