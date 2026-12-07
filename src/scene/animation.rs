@@ -111,6 +111,23 @@ pub struct BoneAimOverride {
     pub _max_pitch_rad: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoneOverrideSpace {
+    World,
+    Model,
+    LocalAdditive,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoneTransformOverride {
+    pub _bone_name: String,
+    pub _space: BoneOverrideSpace,
+    pub _position: Option<Vector3<f32>>,
+    pub _rotation: Option<Quaternion<f32>>,
+    pub _scale: Option<Vector3<f32>>,
+    pub _weight: f32,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
 pub struct AnimationBuffer {
@@ -574,10 +591,12 @@ impl AnimationBuffer {
             .collect();
         ordered.sort_by_key(|&(depth, _, _)| depth);
 
+        // Apply aim overrides on a scratch copy so `_animation_transforms` stays pure keyframe/blended
+        // pose and animation transitions never bake procedural offsets into `_last_animation_transforms`.
+        let mut working_transforms = animation_play_info._animation_transforms.clone();
+
         for (_, bone_index, ov_idx) in ordered {
-            if bone_index >= self._bone_model_transforms.len()
-                || bone_index >= animation_play_info._animation_transforms.len()
-            {
+            if bone_index >= self._bone_model_transforms.len() || bone_index >= working_transforms.len() {
                 continue;
             }
             let ov = &overrides[ov_idx];
@@ -607,7 +626,7 @@ impl AnimationBuffer {
                 ov._max_pitch_rad,
             );
 
-            let local_tf = &mut animation_play_info._animation_transforms[bone_index];
+            let local_tf = &mut working_transforms[bone_index];
             let updated_q = local_tf._rotation * q_delta;
             if updated_q.norm_squared() > 1e-8 {
                 local_tf._rotation = updated_q.normalize();
@@ -621,7 +640,7 @@ impl AnimationBuffer {
                 self._bone_model_transforms[parent_idx]
             };
             let bone_node = &animation_data._nodes[bone_index];
-            let local_mat = animation_play_info._animation_transforms[bone_index].to_matrix();
+            let local_mat = working_transforms[bone_index].to_matrix();
             let new_model = parent_model * local_mat;
             self._bone_model_transforms[bone_index] = new_model;
             self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
@@ -642,11 +661,174 @@ impl AnimationBuffer {
                 bone_data as *const BoneData,
                 &new_model,
                 animation_data,
-                &animation_play_info._animation_transforms,
+                &working_transforms,
                 sockets,
             );
         }
     }
+
+    pub fn apply_bone_transform_overrides(
+        &mut self,
+        animation_play_info: &AnimationPlayInfo,
+        object_world_transform: &Matrix4<f32>,
+        overrides: &[BoneTransformOverride],
+        sockets: &mut HashMap<String, RcRefCell<Socket>>,
+    ) {
+        if overrides.is_empty() || !animation_play_info.is_valid() {
+            return;
+        }
+        let Some(anim_mesh_rc) = animation_play_info._animation_mesh.as_ref() else {
+            return;
+        };
+        let anim_mesh = anim_mesh_rc.borrow();
+        let Some(animation_data) = anim_mesh._animation_data_list.get(animation_play_info._animation_index) else {
+            return;
+        };
+        let skeleton = ptr_as_ref(animation_data._skeleton);
+        if self._bone_model_transforms.len() != self._animation_buffer.len() {
+            return;
+        }
+
+        // Resolve parent bones before child bones so child transforms observe updated parents.
+        let mut ordered: Vec<(u32, usize, usize)> = overrides
+            .iter()
+            .enumerate()
+            .filter_map(|(ov_idx, ov)| {
+                if ov._weight <= 1e-4 {
+                    return None;
+                }
+                let &bone_idx = skeleton._bone_index_map.get(&ov._bone_name)?;
+                let depth = skeleton._bones.get(bone_idx)?._depth;
+                Some((depth, bone_idx, ov_idx))
+            })
+            .collect();
+        ordered.sort_by_key(|&(depth, _, _)| depth);
+
+        let inv_object_world = object_world_transform.try_inverse();
+        let mut working_transforms = animation_play_info._animation_transforms.clone();
+
+        for (_, bone_index, ov_idx) in ordered {
+            if bone_index >= self._bone_model_transforms.len() || bone_index >= working_transforms.len() {
+                continue;
+            }
+            let ov = &overrides[ov_idx];
+            let weight = ov._weight.clamp(0.0, 1.0);
+            let bone_data = &skeleton._bones[bone_index];
+            let parent_model = if bone_data._parent.is_null() {
+                skeleton._transform
+            } else {
+                let parent_idx = ptr_as_ref(bone_data._parent)._index;
+                self._bone_model_transforms[parent_idx]
+            };
+
+            let (new_model, local_mat) = match ov._space {
+                BoneOverrideSpace::LocalAdditive => {
+                    let local_tf = &mut working_transforms[bone_index];
+                    if let Some(dp) = ov._position {
+                        local_tf._position += dp * weight;
+                    }
+                    if let Some(dq) = ov._rotation {
+                        let q_norm = if dq.norm_squared() > 1e-8 {
+                            dq.normalize()
+                        } else {
+                            Quaternion::new(1.0, 0.0, 0.0, 0.0)
+                        };
+                        let q_blend = glm::quat_slerp(&Quaternion::new(1.0, 0.0, 0.0, 0.0), &q_norm, weight);
+                        let updated_q = local_tf._rotation * q_blend;
+                        if updated_q.norm_squared() > 1e-8 {
+                            local_tf._rotation = updated_q.normalize();
+                        }
+                    }
+                    if let Some(ds) = ov._scale {
+                        let target_scale = local_tf._scale.component_mul(&ds);
+                        local_tf._scale = glm::lerp(&local_tf._scale, &target_scale, weight);
+                    }
+                    let lm = local_tf.to_matrix();
+                    (parent_model * lm, lm)
+                }
+                BoneOverrideSpace::Model => {
+                    let cur_model = self._bone_model_transforms[bone_index];
+                    let nm = blend_matrix_override(&cur_model, ov._position, ov._rotation, ov._scale, weight);
+                    let lm = parent_model.try_inverse().map(|inv| inv * nm).unwrap_or(nm);
+                    (nm, lm)
+                }
+                BoneOverrideSpace::World => {
+                    let Some(inv_world) = inv_object_world else {
+                        continue;
+                    };
+                    let cur_world = object_world_transform * self._bone_model_transforms[bone_index];
+                    let target_world = blend_matrix_override(&cur_world, ov._position, ov._rotation, ov._scale, weight);
+                    let nm = inv_world * target_world;
+                    let lm = parent_model.try_inverse().map(|inv| inv * nm).unwrap_or(nm);
+                    (nm, lm)
+                }
+            };
+
+            let bone_node = &animation_data._nodes[bone_index];
+            self._bone_model_transforms[bone_index] = new_model;
+            self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
+                local_mat
+            } else {
+                new_model * ptr_as_ref(bone_node._bone)._inv_bind_matrix
+            };
+
+            for (_socket_name, socket) in sockets.iter_mut() {
+                let mut socket_borrowed = socket.borrow_mut();
+                let socket_bone_index = socket_borrowed._socket_data.borrow()._parent_bone_index;
+                if socket_bone_index == bone_index {
+                    socket_borrowed._transform = new_model;
+                }
+            }
+
+            self.update_hierarchical_animation_transform(
+                bone_data as *const BoneData,
+                &new_model,
+                animation_data,
+                &working_transforms,
+                sockets,
+            );
+        }
+    }
+}
+
+fn blend_matrix_override(
+    current: &Matrix4<f32>,
+    target_pos: Option<Vector3<f32>>,
+    target_rot: Option<Quaternion<f32>>,
+    target_scale: Option<Vector3<f32>>,
+    weight: f32,
+) -> Matrix4<f32> {
+    use crate::utilities::math;
+    let cur_pos = math::extract_location(current);
+    let cur_scale = math::extract_scale(current);
+    let cur_rot = math::extract_quaternion(current);
+
+    let pos = match target_pos {
+        Some(tp) => glm::lerp(&cur_pos, &tp, weight),
+        None => cur_pos,
+    };
+    let rot = match target_rot {
+        Some(tr) => {
+            let tr_norm = if tr.norm_squared() > 1e-8 {
+                tr.normalize()
+            } else {
+                cur_rot
+            };
+            let blended = glm::quat_slerp(&cur_rot, &tr_norm, weight);
+            if blended.norm_squared() > 1e-8 {
+                blended.normalize()
+            } else {
+                cur_rot
+            }
+        }
+        None => cur_rot,
+    };
+    let scale = match target_scale {
+        Some(ts) => glm::lerp(&cur_scale, &ts, weight),
+        None => cur_scale,
+    };
+
+    math::combinate_matrix(&pos, &math::quaternion_to_matrix(&rot), &scale)
 }
 
 impl Default for AnimationPlayInfo {
@@ -966,5 +1148,22 @@ mod tests {
         let q_zero = compute_clamped_bone_aim_delta_quaternion(&target_dir, &fwd, 0.0, 1.2, 1.2);
         let aimed_zero = apply(&q_zero, &fwd);
         assert!((aimed_zero - fwd).norm() < 1e-5);
+    }
+
+    #[test]
+    fn test_blend_matrix_override_world_and_partial_weight() {
+        let current = math::make_srt_transform(
+            &Vector3::new(1.0, 2.0, 3.0),
+            &Vector3::zeros(),
+            &Vector3::new(0.6, 0.6, 0.6),
+        );
+        let target_pos = Vector3::new(5.0, 0.0, 7.0);
+        let full = blend_matrix_override(&current, Some(target_pos), None, None, 1.0);
+        assert!((math::extract_location(&full) - target_pos).norm() < 1e-4);
+        assert!((math::extract_scale(&full) - Vector3::new(0.6, 0.6, 0.6)).norm() < 1e-4);
+
+        let half = blend_matrix_override(&current, Some(target_pos), None, Some(Vector3::new(1.0, 1.0, 1.0)), 0.5);
+        assert!((math::extract_location(&half) - Vector3::new(3.0, 1.0, 5.0)).norm() < 1e-4);
+        assert!((math::extract_scale(&half) - Vector3::new(0.8, 0.8, 0.8)).norm() < 1e-4);
     }
 }

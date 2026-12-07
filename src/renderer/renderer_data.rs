@@ -7,7 +7,9 @@ use crate::constants::{self, MAX_FRAME_COUNT};
 use crate::core::engine_service_locator::{get_effect_manager, get_effect_manager_mut, get_engine_resources};
 use crate::effect::effect_manager::EffectManager;
 use crate::render_pass::ray_tracing::ray_tracing;
-use crate::render_pass::render_object::{depth_prepass, render_forward_for_light_probe, render_gbuffer, render_shadow};
+use crate::render_pass::render_object::{
+    depth_prepass, render_forward, render_forward_for_light_probe, render_gbuffer, render_shadow,
+};
 use crate::render_pass::render_pass;
 use crate::renderer::push_constants::{
     PushConstant_BlendCubeMap, PushConstant_GaussianBlur, PushConstant_RenderCopy, PushConstant_RenderDebug,
@@ -2082,7 +2084,28 @@ impl<'a> RendererData<'a> {
         }
     }
 
-    pub fn render_translucent(&self, command_buffer: vk::CommandBuffer, swapchain_index: u32) {
+    pub fn render_translucent(
+        &self,
+        renderer_context: &RendererContext<'a>,
+        command_buffer: vk::CommandBuffer,
+        swapchain_index: u32,
+        static_translucent_elements: &Vec<RenderElementData>,
+        skeletal_translucent_elements: &Vec<RenderElementData>,
+    ) {
+        self.render_solid_object(
+            renderer_context,
+            command_buffer,
+            swapchain_index,
+            render_forward::get_render_pass_name(RenderObjectType::Static),
+            static_translucent_elements,
+        );
+        self.render_solid_object(
+            renderer_context,
+            command_buffer,
+            swapchain_index,
+            render_forward::get_render_pass_name(RenderObjectType::Skeletal),
+            skeletal_translucent_elements,
+        );
         get_effect_manager().render_effects(command_buffer, swapchain_index, self);
     }
 
@@ -2833,8 +2856,10 @@ impl<'a> RendererData<'a> {
         let quad_mesh = engine_resources.get_mesh_data("quad").borrow();
         let quad_geometry_data = quad_mesh.get_default_geometry_data().borrow();
         let static_render_elements = scene_manager.get_static_render_elements();
+        let static_translucent_render_elements = scene_manager.get_static_translucent_render_elements();
         let static_shadow_render_elements = scene_manager.get_static_shadow_render_elements();
         let skeletal_render_elements = scene_manager.get_skeletal_render_elements();
+        let skeletal_translucent_render_elements = scene_manager.get_skeletal_translucent_render_elements();
         let skeletal_shadow_render_elements = scene_manager.get_skeletal_shadow_render_elements();
         let capture_height_map = scene_manager.get_capture_height_map_mut();
 
@@ -3353,7 +3378,13 @@ impl<'a> RendererData<'a> {
                 command_buffer,
                 "render_translucent",
             );
-            self.render_translucent(command_buffer, swapchain_index);
+            self.render_translucent(
+                renderer_context,
+                command_buffer,
+                swapchain_index,
+                static_translucent_render_elements,
+                skeletal_translucent_render_elements,
+            );
         }
 
         // TEST_CODE: ray tracing test

@@ -28,23 +28,12 @@ void main() {
     vec3 normal = normalize(vs_output.tangent_to_world * unpack_normal_map(texture(sampler2D(textureNormal, g_samplers[SAMPLER_LINEAR_REPEAT]), vs_output.texCoord).xy));
     vec3 vertex_normal = normalize(vs_output.tangent_to_world[2]);
 
-#if (BlendMode_Opaque == RenderMode)
-    // xyz: albedo, w: encoded emissive_intensity
-    outAlbedo.xyz = base_color.xyz * pushConstant._color.xyz;
-    outAlbedo.w = material.z;
-    // x: roughness, y: metallic, zw: octahedral vertex_normal
-    outMaterial.xy = material.xy;
-    outMaterial.zw = oct_encode_normal(vertex_normal);
-    outNormal.xyz = normal * 0.5 + 0.5;
-    outNormal.w = encode_shading_model(ShadingModel_Default);
-    outVelocity = ((vs_output.projection_pos.xy / vs_output.projection_pos.w) - (vs_output.projection_pos_prev.xy / vs_output.projection_pos_prev.w)) * 0.5;
-    outVelocity -= view_constants.JITTER_DELTA;
-#elif (BlendMode_AlphaBlend == BlendMode) || (BlendMode_Additive == BlendMode)
+#if (BlendMode_Opaque == BlendMode) || (BlendMode_AlphaBlend == BlendMode) || (BlendMode_Additive == BlendMode)
     vec2 screen_texcoord = (vs_output.projection_pos.xy / vs_output.projection_pos.w) * 0.5 + 0.5;
     float depth = gl_FragCoord.z;
     vec3 world_position = vs_output.relative_position.xyz + view_constants.CAMERA_POSITION;
-    float opacity = base_color.w;
-    vec3 emissive_color = base_color.xyz * material.z;
+    float opacity = (BlendMode_Opaque == BlendMode) ? 1.0 : base_color.w;
+    vec3 emissive_color = base_color.xyz * material.z * opacity;
     float roughness = material.x;
     float metallic = material.y;
     float reflectance = 0.0;

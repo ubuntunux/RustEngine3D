@@ -429,6 +429,38 @@ impl JoystickInputData {
         })
     }
 
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        Self {
+            _stick_left_direction: Vector2::zeros(),
+            _stick_right_direction: Vector2::zeros(),
+            _btn_left_stick: ButtonState::None,
+            _btn_right_stick: ButtonState::None,
+            _btn_left: ButtonState::None,
+            _btn_right: ButtonState::None,
+            _btn_up: ButtonState::None,
+            _btn_down: ButtonState::None,
+            _btn_a: ButtonState::None,
+            _btn_b: ButtonState::None,
+            _btn_x: ButtonState::None,
+            _btn_y: ButtonState::None,
+            _btn_left_shoulder: ButtonState::None,
+            _btn_left_trigger: ButtonState::None,
+            _btn_left_trigger_value: 0,
+            _btn_right_shoulder: ButtonState::None,
+            _btn_right_trigger: ButtonState::None,
+            _btn_right_trigger_value: 0,
+            _btn_back: ButtonState::None,
+            _btn_start: ButtonState::None,
+            _btn_guide: ButtonState::None,
+            _is_any_button_pressed: false,
+            _is_any_button_hold: false,
+            _game_controller_subsystem: None,
+            _game_controllers: HashMap::new(),
+            _active_controller_id: None,
+        }
+    }
+
     pub fn clear_all_input_states(&mut self) {
         self._stick_left_direction = Vector2::zeros();
         self._stick_right_direction = Vector2::zeros();

@@ -73,6 +73,7 @@ pub struct RenderObjectInstanceKey<'a> {
     pub _is_render_camera: bool,
     pub _is_render_shadow: bool,
     pub _is_render_height_map: bool,
+    pub _is_translucent: bool,
     pub _instancing_block_indices: Vector3<i32>,
 }
 
@@ -120,8 +121,10 @@ pub struct SceneManager<'a> {
     pub _static_render_object_map: RenderObjectMap<'a>,
     pub _skeletal_render_object_map: RenderObjectMap<'a>,
     pub _static_render_elements: Vec<RenderElementData<'a>>,
+    pub _static_translucent_render_elements: Vec<RenderElementData<'a>>,
     pub _static_shadow_render_elements: Vec<RenderElementData<'a>>,
     pub _skeletal_render_elements: Vec<RenderElementData<'a>>,
+    pub _skeletal_translucent_render_elements: Vec<RenderElementData<'a>>,
     pub _skeletal_shadow_render_elements: Vec<RenderElementData<'a>>,
     pub _render_element_transform_count: usize,
     pub _render_element_transform_offset_count: usize,
@@ -276,11 +279,17 @@ impl<'a> SceneManager<'a> {
     pub fn get_static_render_elements(&self) -> &Vec<RenderElementData<'a>> {
         &self._static_render_elements
     }
+    pub fn get_static_translucent_render_elements(&self) -> &Vec<RenderElementData<'a>> {
+        &self._static_translucent_render_elements
+    }
     pub fn get_static_shadow_render_elements(&self) -> &Vec<RenderElementData<'a>> {
         &self._static_shadow_render_elements
     }
     pub fn get_skeletal_render_elements(&self) -> &Vec<RenderElementData<'a>> {
         &self._skeletal_render_elements
+    }
+    pub fn get_skeletal_translucent_render_elements(&self) -> &Vec<RenderElementData<'a>> {
+        &self._skeletal_translucent_render_elements
     }
     pub fn get_skeletal_shadow_render_elements(&self) -> &Vec<RenderElementData<'a>> {
         &self._skeletal_shadow_render_elements
@@ -325,8 +334,10 @@ impl<'a> SceneManager<'a> {
             _static_render_object_map: HashMap::new(),
             _skeletal_render_object_map: HashMap::new(),
             _static_render_elements: Vec::new(),
+            _static_translucent_render_elements: Vec::new(),
             _static_shadow_render_elements: Vec::new(),
             _skeletal_render_elements: Vec::new(),
+            _skeletal_translucent_render_elements: Vec::new(),
             _skeletal_shadow_render_elements: Vec::new(),
             _render_element_transform_count: 0,
             _render_element_transform_offset_count: 0,
@@ -672,6 +683,7 @@ impl<'a> SceneManager<'a> {
                 _is_render_camera: render_object_data_ref.is_render_camera(),
                 _is_render_shadow: render_object_data_ref.is_render_shadow(),
                 _is_render_height_map: render_object_data_ref.is_render_height_map(),
+                _is_translucent: render_object_data_ref.is_translucent(),
                 _instancing_block_indices: Vector3::new(
                     (render_object_create_info._position.x / INSTANCING_BLOCK_SIZE) as i32,
                     (render_object_create_info._position.y / INSTANCING_BLOCK_SIZE) as i32,
@@ -695,6 +707,7 @@ impl<'a> SceneManager<'a> {
                         _position: Vector3::zeros(),
                         _rotation: Vector3::zeros(),
                         _scale: Vector3::new(1.0, 1.0, 1.0),
+                        _is_translucent: render_object_create_info._is_translucent,
                     },
                     custom_collision_type,
                 );
@@ -930,6 +943,7 @@ impl<'a> SceneManager<'a> {
         shadow_point_lights: &[crate::scene::light::PointLightData],
         render_object_map: &RenderObjectMap<'a>,
         render_elements: &mut Vec<RenderElementData<'a>>,
+        translucent_render_elements: &mut Vec<RenderElementData<'a>>,
         render_shadow_elements: &mut Vec<RenderElementData<'a>>,
         capture_height_map_elements: &mut Vec<RenderElementData<'a>>,
         transform_offset_index: &mut usize,
@@ -960,14 +974,17 @@ impl<'a> SceneManager<'a> {
                 && SceneManager::view_frustum_culling_geometry(camera, &render_object_data._bounding_box, &to_geometry)
                     == false;
 
-            let in_shadow_point_light =
-                SceneManager::overlaps_shadow_point_light(shadow_point_lights, &render_object_data._bounding_box);
-            let is_render_shadow = render_object_data.is_visible()
+            let is_translucent = render_object_data._is_translucent;
+            let in_shadow_point_light = !is_translucent
+                && SceneManager::overlaps_shadow_point_light(shadow_point_lights, &render_object_data._bounding_box);
+            let is_render_shadow = !is_translucent
+                && render_object_data.is_visible()
                 && render_object_data._is_render_shadow
                 && (in_shadow_point_light
                     || SceneManager::shadow_culling(light, &[], &render_object_data._bounding_box) == false);
 
-            let is_render_height_map = enable_capture_height_map
+            let is_render_height_map = !is_translucent
+                && enable_capture_height_map
                 && render_object_data.is_ready()
                 && if capture_scene_top_view {
                     render_object_data.is_render_scene_top_view()
@@ -1028,6 +1045,7 @@ impl<'a> SceneManager<'a> {
                             _is_render_shadow: is_render_shadow
                                 && (in_shadow_point_light || is_distance_culled == false),
                             _is_render_height_map: is_render_height_map,
+                            _is_translucent: is_translucent,
                             _geometry_index: geometry_index,
                             _geometry_data: mesh_data.get_geometry_data(geometry_index).clone(),
                             _material_instance_data: render_object_data
@@ -1096,9 +1114,10 @@ impl<'a> SceneManager<'a> {
             *height_map_bounding_box = BoundingBox::create_bounding_box(&bound_min, &bound_max);
         }
 
-        // sort render element info list by material instance first (maximizes pipeline & render-pass batching), then mesh/geometry
+        // sort render element info list by translucency & material instance first (maximizes pipeline & render-pass batching), then mesh/geometry
         render_element_info_list.sort_by_key(|info: &RenderElementInfo<'a>| {
             (
+                info._is_translucent,
                 info._material_instance_data.as_ptr() as usize,
                 info._mesh_data.as_ptr() as usize,
                 info._geometry_data.as_ptr() as usize,
@@ -1172,7 +1191,8 @@ impl<'a> SceneManager<'a> {
 
             let next_render_element_info =
                 &render_element_info_list[(num_render_element_info - 1).min(render_element_index + 1)];
-            let is_changed = render_element_info._mesh_data.as_ptr() != next_render_element_info._mesh_data.as_ptr()
+            let is_changed = render_element_info._is_translucent != next_render_element_info._is_translucent
+                || render_element_info._mesh_data.as_ptr() != next_render_element_info._mesh_data.as_ptr()
                 || render_element_info._geometry_data.as_ptr() != next_render_element_info._geometry_data.as_ptr()
                 || render_element_info._material_instance_data.as_ptr()
                     != next_render_element_info._material_instance_data.as_ptr();
@@ -1203,7 +1223,12 @@ impl<'a> SceneManager<'a> {
                 begin_block!("render element");
                 {
                     if 0 < render_element_count {
-                        render_elements.push(RenderElementData {
+                        let target_list = if render_element_info._is_translucent {
+                            &mut *translucent_render_elements
+                        } else {
+                            &mut *render_elements
+                        };
+                        target_list.push(RenderElementData {
                             _geometry_data: render_element_info._geometry_data.clone(),
                             _material_instance_data: render_element_info._material_instance_data.clone(),
                             _push_constant_data_list: push_constant_data_list.clone(),
@@ -1441,8 +1466,10 @@ impl<'a> SceneManager<'a> {
         self._static_render_object_map.clear();
         self._skeletal_render_object_map.clear();
         self._static_render_elements.clear();
+        self._static_translucent_render_elements.clear();
         self._static_shadow_render_elements.clear();
         self._skeletal_render_elements.clear();
+        self._skeletal_translucent_render_elements.clear();
         self._skeletal_shadow_render_elements.clear();
         self._render_element_transform_count = 0;
         self._bound_boxes.clear();
@@ -1503,6 +1530,7 @@ impl<'a> SceneManager<'a> {
                 _position: object.get_transform_object_data().get_position().clone() as Vector3<f32>,
                 _rotation: object.get_transform_object_data().get_rotation().clone() as Vector3<f32>,
                 _scale: object.get_transform_object_data().get_scale().clone() as Vector3<f32>,
+                _is_translucent: object._is_translucent,
             };
             scene_data_create_info
                 ._static_objects
@@ -1517,6 +1545,7 @@ impl<'a> SceneManager<'a> {
                 _position: object.get_transform_object_data().get_position().clone() as Vector3<f32>,
                 _rotation: object.get_transform_object_data().get_rotation().clone() as Vector3<f32>,
                 _scale: object.get_transform_object_data().get_scale().clone() as Vector3<f32>,
+                _is_translucent: object._is_translucent,
             };
             scene_data_create_info
                 ._skeletal_objects
@@ -1548,7 +1577,12 @@ impl<'a> SceneManager<'a> {
 
         {
             let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.ObjectsReady");
-            for (_key, update_object_data) in self._dynamic_update_object_map.iter() {
+            let mut socket_attached_keys: Vec<SceneObjectID> = Vec::new();
+            for (&key, update_object_data) in self._dynamic_update_object_map.iter() {
+                if update_object_data.borrow().has_attached_socket() {
+                    socket_attached_keys.push(key);
+                    continue;
+                }
                 let was_ready = update_object_data.borrow().is_ready();
                 update_object_data.borrow_mut().update_render_object_data(delta_time as f32);
                 let obj_ref = update_object_data.borrow();
@@ -1557,6 +1591,19 @@ impl<'a> SceneManager<'a> {
                     need_recapture_scene_top_view |=
                         !obj_ref._is_render_height_map && obj_ref.is_render_scene_top_view();
                     need_refresh_light_probe |= obj_ref._is_render_camera;
+                }
+            }
+            for key in socket_attached_keys {
+                if let Some(update_object_data) = self._dynamic_update_object_map.get(&key) {
+                    let was_ready = update_object_data.borrow().is_ready();
+                    update_object_data.borrow_mut().update_render_object_data(delta_time as f32);
+                    let obj_ref = update_object_data.borrow();
+                    if !was_ready && obj_ref.is_ready() {
+                        need_recapture_height_map |= obj_ref._is_render_height_map;
+                        need_recapture_scene_top_view |=
+                            !obj_ref._is_render_height_map && obj_ref.is_render_scene_top_view();
+                        need_refresh_light_probe |= obj_ref._is_render_camera;
+                    }
                 }
             }
 
@@ -1667,8 +1714,10 @@ impl<'a> SceneManager<'a> {
         {
             let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.GatherElements");
             self._static_render_elements.clear();
+            self._static_translucent_render_elements.clear();
             self._static_shadow_render_elements.clear();
             self._skeletal_render_elements.clear();
+            self._skeletal_translucent_render_elements.clear();
             self._skeletal_shadow_render_elements.clear();
             self._capture_height_map._skeletal_render_elements.clear();
             self._render_element_transform_count = 0;
@@ -1707,6 +1756,7 @@ impl<'a> SceneManager<'a> {
                 shadow_point_lights,
                 &self._static_render_object_map,
                 &mut self._static_render_elements,
+                &mut self._static_translucent_render_elements,
                 &mut self._static_shadow_render_elements,
                 &mut self._capture_height_map._static_render_elements,
                 &mut transform_offset_index,
@@ -1728,6 +1778,7 @@ impl<'a> SceneManager<'a> {
                 shadow_point_lights,
                 &self._skeletal_render_object_map,
                 &mut self._skeletal_render_elements,
+                &mut self._skeletal_translucent_render_elements,
                 &mut self._skeletal_shadow_render_elements,
                 &mut self._capture_height_map._skeletal_render_elements,
                 &mut transform_offset_index,

@@ -494,11 +494,21 @@ pub enum Luminance {
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Default)]
 pub struct PushConstant_PrecomputedAtmosphere {
-    pub _luminance_from_radiance: Matrix3<f32>,
-    pub _luminance_from_radiance_reserved: [f32; 3],
+    /// GLSL `mat3` in push constants (`std430`) pads each `vec3` column to 16-byte alignment.
+    pub _luminance_from_radiance: [[f32; 4]; 3],
     pub _scattering_order: i32,
     pub _layer: i32,
     pub _render_light_probe_mode: i32,
+}
+
+impl PushConstant_PrecomputedAtmosphere {
+    pub fn pack_mat3_std430(m: &Matrix3<f32>) -> [[f32; 4]; 3] {
+        [
+            [m[(0, 0)], m[(1, 0)], m[(2, 0)], 0.0],
+            [m[(0, 1)], m[(1, 1)], m[(2, 1)], 0.0],
+            [m[(0, 2)], m[(1, 2)], m[(2, 2)], 0.0],
+        ]
+    }
 }
 
 impl PushConstantName for PushConstant_PrecomputedAtmosphere {
@@ -935,8 +945,7 @@ impl AtmosphereModel {
         println!("{}", shader_header);
 
         let mut push_constant = PushConstant_PrecomputedAtmosphere {
-            _luminance_from_radiance: (*luminance_from_radiance).into(),
-            _luminance_from_radiance_reserved: [0.0, 0.0, 0.0],
+            _luminance_from_radiance: PushConstant_PrecomputedAtmosphere::pack_mat3_std430(luminance_from_radiance),
             _scattering_order: 0,
             _layer: 0,
             _render_light_probe_mode: 0,
@@ -1605,5 +1614,29 @@ mod tests {
             3
         );
         assert_eq!(key_ultra & 0x0000_0018, 0x0000_0018);
+    }
+
+    #[test]
+    fn test_push_constant_precomputed_atmosphere_std430_mat3_layout() {
+        assert_eq!(std::mem::size_of::<PushConstant_PrecomputedAtmosphere>(), 60);
+        assert_eq!(
+            std::mem::offset_of!(PushConstant_PrecomputedAtmosphere, _luminance_from_radiance),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(PushConstant_PrecomputedAtmosphere, _scattering_order),
+            48
+        );
+        assert_eq!(std::mem::offset_of!(PushConstant_PrecomputedAtmosphere, _layer), 52);
+        assert_eq!(
+            std::mem::offset_of!(PushConstant_PrecomputedAtmosphere, _render_light_probe_mode),
+            56
+        );
+
+        let m = Matrix3::new(1.0, 4.0, 7.0, 2.0, 5.0, 8.0, 3.0, 6.0, 9.0);
+        let packed = PushConstant_PrecomputedAtmosphere::pack_mat3_std430(&m);
+        assert_eq!(packed[0], [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(packed[1], [4.0, 5.0, 6.0, 0.0]);
+        assert_eq!(packed[2], [7.0, 8.0, 9.0, 0.0]);
     }
 }

@@ -202,6 +202,23 @@ impl BoundingBox {
         self._orientation = math::extract_axes(matrix) * bound_box._orientation;
     }
 
+    pub fn expand_with_point(&mut self, point: &Vector3<f32>, padding: f32) {
+        let pad = padding.max(0.0);
+        let pad_vec = Vector3::new(pad, pad, pad);
+        let p_min = point - pad_vec;
+        let p_max = point + pad_vec;
+        self._min.x = self._min.x.min(p_min.x);
+        self._min.y = self._min.y.min(p_min.y);
+        self._min.z = self._min.z.min(p_min.z);
+        self._max.x = self._max.x.max(p_max.x);
+        self._max.y = self._max.y.max(p_max.y);
+        self._max.z = self._max.z.max(p_max.z);
+        self._center = (self._min + self._max) * 0.5;
+        self._extents = (self._max - self._min) * 0.5;
+        self._radius = self._extents.magnitude();
+        self._mag_xz = (self._extents.x * self._extents.x + self._extents.z * self._extents.z).sqrt();
+    }
+
     pub fn update_oriented_bounding_box(&mut self, bound_box: &BoundingBox, matrix: &Matrix4<f32>) {
         let rotation = math::extract_axes(matrix);
         let scale = math::extract_scale(matrix);
@@ -292,5 +309,15 @@ mod tests {
         assert!(edge_touch.intersects_ortho_view_projection(&vp));
         assert!(!outside_x.intersects_ortho_view_projection(&vp));
         assert!(!outside_z.intersects_ortho_view_projection(&vp));
+    }
+
+    #[test]
+    fn test_expand_with_point_grows_bounds_and_radius() {
+        let mut bb = BoundingBox::create_bounding_box(&Vector3::new(-0.5, 0.0, -0.5), &Vector3::new(0.5, 1.0, 0.5));
+        bb.expand_with_point(&Vector3::new(0.0, 0.2, 8.0), 0.5);
+        assert!(bb.collide_point(&Vector3::new(0.0, 0.2, 8.0)));
+        assert!((bb._max.z - 8.5).abs() < 1e-5);
+        assert!((bb._min.z - (-0.5)).abs() < 1e-5);
+        assert!(bb._radius >= 4.0);
     }
 }

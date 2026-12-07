@@ -23,6 +23,7 @@ pub struct RenderElementInfo<'a> {
     pub _is_render_camera: bool,
     pub _is_render_shadow: bool,
     pub _is_render_height_map: bool,
+    pub _is_translucent: bool,
     pub _geometry_index: usize,
     pub _geometry_data: RcRefCell<GeometryData>,
     pub _material_instance_data: RcRefCell<MaterialInstanceData<'a>>,

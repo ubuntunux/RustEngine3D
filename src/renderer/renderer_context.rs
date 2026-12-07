@@ -1274,8 +1274,9 @@ impl<'a> RendererContext<'a> {
         get_engine_resources_mut().load_render_pass_data_create_infos(render_context_ref);
         get_engine_resources_mut().load_framebuffer_data_list(render_context_ref);
         // set_is_first_rendering(true) clears LightProbeColor* via clear_render_targets();
-        // reset light probe timer so the environment cube re-renders immediately on the next frame.
+        // reset light probe timer and any in-flight heightmap gather so aborted frames never draw stale elements.
         get_renderer_data_mut().reset_render_light_probe_time();
+        get_scene_manager_mut().on_render_targets_recreated();
         self.set_is_first_rendering(true);
     }
 

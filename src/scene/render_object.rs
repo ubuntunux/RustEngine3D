@@ -3,7 +3,7 @@ use crate::ecs::entity::{EntityId, INVALID_ENTITY_ID};
 use crate::renderer::push_constants::PushConstantParameter;
 use crate::scene::animation::{
     AnimationBuffer, AnimationData, AnimationLayerData, AnimationPlayArgs, AnimationPlayInfo,
-    AnimationPlayInfoSaveData, BoneAimOverride, INVALID_BONE_INDEX,
+    AnimationPlayInfoSaveData, BoneAimOverride, BoneTransformOverride, INVALID_BONE_INDEX,
 };
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::collision::{CollisionData, CollisionType};
@@ -62,6 +62,7 @@ pub struct RenderObjectCreateInfo {
     pub _position: Vector3<f32>,
     pub _rotation: Vector3<f32>,
     pub _scale: Vector3<f32>,
+    pub _is_translucent: bool,
 }
 
 impl Default for RenderObjectCreateInfo {
@@ -72,6 +73,7 @@ impl Default for RenderObjectCreateInfo {
             _position: Vector3::zeros(),
             _rotation: Vector3::zeros(),
             _scale: Vector3::new(1.0, 1.0, 1.0),
+            _is_translucent: false,
         }
     }
 }
@@ -94,6 +96,7 @@ pub struct RenderObjectData<'a> {
     pub _is_render_camera: bool,
     pub _is_render_shadow: bool,
     pub _is_render_height_map: bool,
+    pub _is_translucent: bool,
     pub _render_object_name: String,
     pub _mesh_data: RcRefCell<MeshData>,
     pub _model_data: RcRefCell<ModelData<'a>>,
@@ -115,6 +118,10 @@ pub struct RenderObjectData<'a> {
     pub _animation_buffer: Option<AnimationBuffer>,
     pub _bone_count: usize,
     pub _bone_aim_overrides: Vec<BoneAimOverride>,
+    pub _bone_transform_overrides: Vec<BoneTransformOverride>,
+    pub _attached_socket: Option<RcRefCell<Socket>>,
+    pub _world_bound_expand_points: Vec<(Vector3<f32>, f32)>,
+    pub _reset_prev_animation_buffer: bool,
     pub _sockets: HashMap<String, RcRefCell<Socket>>,
     pub _material_instance_data_list: Vec<RcRefCell<MaterialInstanceData<'a>>>,
 }
@@ -170,8 +177,10 @@ impl<'a> RenderObjectData<'a> {
             _is_ready: model_data_ref.is_ready(),
             _is_visible: render_object_create_data._scene_object_type != SceneObjectType::Collision,
             _is_render_camera: model_data_ref.is_render_camera(),
-            _is_render_shadow: model_data_ref.is_render_shadow(),
-            _is_render_height_map: render_object_create_data._scene_object_type == SceneObjectType::Terrain,
+            _is_render_shadow: !render_object_create_data._is_translucent && model_data_ref.is_render_shadow(),
+            _is_render_height_map: !render_object_create_data._is_translucent
+                && render_object_create_data._scene_object_type == SceneObjectType::Terrain,
+            _is_translucent: render_object_create_data._is_translucent,
             _render_object_name: render_object_name.clone(),
             _model_data: model_data.clone(),
             _mesh_data: mesh_data.clone(),
@@ -192,6 +201,10 @@ impl<'a> RenderObjectData<'a> {
             _animation_buffer: None,
             _bone_count: 0,
             _bone_aim_overrides: Vec::new(),
+            _bone_transform_overrides: Vec::new(),
+            _attached_socket: None,
+            _world_bound_expand_points: Vec::new(),
+            _reset_prev_animation_buffer: false,
             _sockets: sockets,
             _material_instance_data_list: material_instance_data_list,
         };
@@ -249,6 +262,7 @@ impl<'a> RenderObjectData<'a> {
         self._is_render_camera = src_render_object._is_render_camera;
         self._is_render_shadow = src_render_object._is_render_shadow;
         self._is_render_height_map = src_render_object._is_render_height_map;
+        self._is_translucent = src_render_object._is_translucent;
         self._render_object_name = src_render_object._render_object_name.clone();
         self._local_transform = src_render_object._local_transform;
         self.get_transform_object_data_mut().clone_from(src_render_object.get_transform_object_data());
@@ -274,6 +288,18 @@ impl<'a> RenderObjectData<'a> {
 
     pub fn is_ready(&self) -> bool {
         self._is_ready
+    }
+
+    pub fn is_translucent(&self) -> bool {
+        self._is_translucent
+    }
+
+    pub fn set_translucent(&mut self, is_translucent: bool) {
+        self._is_translucent = is_translucent;
+        if is_translucent {
+            self._is_render_shadow = false;
+            self._is_render_height_map = false;
+        }
     }
 
     pub fn set_ready(&mut self, is_ready: bool) {
@@ -862,6 +888,34 @@ impl<'a> RenderObjectData<'a> {
         self._bone_aim_overrides.clear();
     }
 
+    pub fn set_bone_transform_overrides(&mut self, overrides: Vec<BoneTransformOverride>) {
+        self._bone_transform_overrides = overrides;
+    }
+
+    pub fn clear_bone_transform_overrides(&mut self) {
+        self._bone_transform_overrides.clear();
+    }
+
+    pub fn set_attached_socket(&mut self, socket: Option<RcRefCell<Socket>>) {
+        self._attached_socket = socket;
+    }
+
+    pub fn has_attached_socket(&self) -> bool {
+        self._attached_socket.is_some()
+    }
+
+    pub fn set_world_bound_expand_points(&mut self, points: Vec<(Vector3<f32>, f32)>) {
+        self._world_bound_expand_points = points;
+    }
+
+    pub fn clear_world_bound_expand_points(&mut self) {
+        self._world_bound_expand_points.clear();
+    }
+
+    pub fn request_reset_prev_animation_buffer(&mut self) {
+        self._reset_prev_animation_buffer = true;
+    }
+
     pub fn get_bone_world_transform(&self, bone_name: &str) -> Option<Matrix4<f32>> {
         let animation_buffer = self._animation_buffer.as_ref()?;
         let base_animation = self._animation_play_infos.get(AnimationLayer::BaseLayer as usize)?;
@@ -879,6 +933,11 @@ impl<'a> RenderObjectData<'a> {
         let mut need_to_update_socket = false;
 
         self._prev_transform = self._final_transform.clone();
+
+        if let Some(ref attached_socket) = self._attached_socket {
+            let socket_transform = attached_socket.borrow()._transform;
+            self.get_transform_object_data_mut().set_transform(&socket_transform);
+        }
 
         let (matrix, is_updated) = {
             let transform = self.get_transform_object_data_mut();
@@ -904,6 +963,13 @@ impl<'a> RenderObjectData<'a> {
                 socket_cell.borrow_mut()._transform = Matrix4::identity();
             }
             need_to_update_socket = true;
+        } else if !self._world_bound_expand_points.is_empty() {
+            self._bounding_box
+                .update_axis_aligned_bounding_box(&self._mesh_data.borrow()._bound_box, &self._final_transform);
+        }
+
+        for (expand_point, padding) in self._world_bound_expand_points.iter() {
+            self._bounding_box.expand_with_point(expand_point, *padding);
         }
 
         if self.has_animation() {
@@ -962,8 +1028,18 @@ impl<'a> RenderObjectData<'a> {
                         &mut self._sockets,
                     );
                 }
-                if became_ready {
+                if !self._bone_transform_overrides.is_empty() {
+                    animation_buffer.apply_bone_transform_overrides(
+                        base_animation,
+                        &self._final_transform,
+                        &self._bone_transform_overrides,
+                        &mut self._sockets,
+                    );
+                }
+                if became_ready || self._reset_prev_animation_buffer {
                     animation_buffer._prev_animation_buffer.clone_from(&animation_buffer._animation_buffer);
+                    self._prev_transform = self._final_transform.clone();
+                    self._reset_prev_animation_buffer = false;
                 }
             }
         }
@@ -1065,5 +1141,29 @@ mod tests {
         assert!(make_obj(SceneObjectType::Default).is_render_scene_top_view());
         assert!(!make_obj(SceneObjectType::NoCollision).is_render_scene_top_view());
         assert!(!make_obj(SceneObjectType::Collision).is_render_scene_top_view());
+
+        // Translucent render objects automatically disable shadow & height-map passes
+        let translucent_info = RenderObjectCreateInfo {
+            _scene_object_type: SceneObjectType::Default,
+            _is_translucent: true,
+            ..Default::default()
+        };
+        let (translucent_obj, _) = RenderObjectData::create_render_object_data(
+            uuid::Uuid::new_v4(),
+            &String::from("fx_obj"),
+            &dummy_model,
+            &translucent_info,
+            None,
+        );
+        assert!(translucent_obj.is_translucent());
+        assert!(!translucent_obj.is_render_shadow());
+        assert!(!translucent_obj.is_render_height_map());
+
+        // Built-in stylized 3D particle meshes generate valid geometry & indices
+        let sphere = crate::vulkan_context::geometry_buffer::sphere_mesh_create_info(6, 10);
+        assert!(!sphere._geometry_create_infos[0]._vertex_data_list.is_empty());
+        assert!(!sphere._geometry_create_infos[0]._indices.is_empty());
+        let shard = crate::vulkan_context::geometry_buffer::shard_mesh_create_info();
+        assert_eq!(shard._geometry_create_infos[0]._indices.len(), 24);
     }
 }

@@ -2608,6 +2608,16 @@ impl<'a> EngineResources<'a> {
             &String::from("cube"),
             geometry_buffer::cube_mesh_create_info(),
         );
+        self.register_mesh_data(
+            renderer_context,
+            &String::from("sphere"),
+            geometry_buffer::sphere_mesh_create_info(6, 10),
+        );
+        self.register_mesh_data(
+            renderer_context,
+            &String::from("shard"),
+            geometry_buffer::shard_mesh_create_info(),
+        );
         let mesh_directory = PathBuf::from(MESH_DIRECTORY);
         let mesh_source_directory = PathBuf::from(MESH_SOURCE_DIRECTORY);
         let resource_ext = if USE_JSON_FOR_MESH { EXT_JSON } else { EXT_MESH };

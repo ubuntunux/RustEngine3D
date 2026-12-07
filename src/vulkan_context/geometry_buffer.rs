@@ -583,3 +583,151 @@ pub fn plane_mesh_create_info(width: u32, height: u32, xz_plane: bool) -> MeshDa
         ..Default::default()
     }
 }
+
+/// Low-poly stylized UV-sphere (radius 0.5) for 3D mesh particles (smoke puffs, water drops, energy orbs).
+pub fn sphere_mesh_create_info(rings: u32, sectors: u32) -> MeshDataCreateInfo {
+    let rings = rings.max(4);
+    let sectors = sectors.max(6);
+    let radius: f32 = 0.5;
+    let mut positions: Vec<Vector3<f32>> = Vec::new();
+    let mut normals: Vec<Vector3<f32>> = Vec::new();
+    let mut texcoords: Vec<Vector2<f32>> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let phi = v * std::f32::consts::PI;
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        for s in 0..=sectors {
+            let u = s as f32 / sectors as f32;
+            let theta = u * std::f32::consts::TAU;
+            let nx = sin_phi * theta.cos();
+            let ny = cos_phi;
+            let nz = sin_phi * theta.sin();
+            positions.push(Vector3::new(nx * radius, ny * radius, nz * radius));
+            normals.push(Vector3::new(nx, ny, nz));
+            texcoords.push(Vector2::new(u, v));
+        }
+    }
+
+    let stride = sectors + 1;
+    for r in 0..rings {
+        for s in 0..sectors {
+            let i0 = r * stride + s;
+            let i1 = i0 + 1;
+            let i2 = (r + 1) * stride + s;
+            let i3 = i2 + 1;
+            indices.push(i0);
+            indices.push(i2);
+            indices.push(i1);
+            indices.push(i1);
+            indices.push(i2);
+            indices.push(i3);
+        }
+    }
+
+    let vertex_color = get_color32(255, 255, 255, 255);
+    let tangents = compute_tangent(&positions, &normals, &texcoords, &indices);
+    let vertex_data_list = positions
+        .iter()
+        .enumerate()
+        .map(|(index, _)| VertexData {
+            _position: positions[index],
+            _normal: normals[index],
+            _tangent: tangents[index],
+            _color: vertex_color,
+            _texcoord: texcoords[index],
+            ..Default::default()
+        })
+        .collect();
+
+    let geometry_create_infos = vec![GeometryCreateInfo {
+        _vertex_data_list: vertex_data_list,
+        _indices: indices,
+        _bounding_box: BoundingBox::calc_bounding_box(&positions),
+        ..Default::default()
+    }];
+    let bounding_box = MeshDataCreateInfo::calc_mesh_bounding_box(&geometry_create_infos);
+    MeshDataCreateInfo {
+        _bound_box: bounding_box,
+        _geometry_create_infos: geometry_create_infos,
+        ..Default::default()
+    }
+}
+
+/// Faceted stylized crystal/ember diamond shard (height 1.0, width 0.5) for 3D mesh FX particles.
+pub fn shard_mesh_create_info() -> MeshDataCreateInfo {
+    let top = Vector3::new(0.0, 0.5, 0.0);
+    let bot = Vector3::new(0.0, -0.5, 0.0);
+    let ring = [
+        Vector3::new(0.28, -0.05, 0.0),
+        Vector3::new(0.0, -0.05, 0.28),
+        Vector3::new(-0.28, -0.05, 0.0),
+        Vector3::new(0.0, -0.05, -0.28),
+    ];
+
+    let mut positions: Vec<Vector3<f32>> = Vec::new();
+    let mut normals: Vec<Vector3<f32>> = Vec::new();
+    let mut texcoords: Vec<Vector2<f32>> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    let mut push_tri =
+        |a: Vector3<f32>, b: Vector3<f32>, c: Vector3<f32>, ua: Vector2<f32>, ub: Vector2<f32>, uc: Vector2<f32>| {
+            let base = positions.len() as u32;
+            let n = (b - a).cross(&(c - a)).try_normalize(1e-6).unwrap_or(Vector3::new(0.0, 1.0, 0.0));
+            positions.extend_from_slice(&[a, b, c]);
+            normals.extend_from_slice(&[n, n, n]);
+            texcoords.extend_from_slice(&[ua, ub, uc]);
+            indices.extend_from_slice(&[base, base + 1, base + 2]);
+        };
+
+    for i in 0..4 {
+        let p0 = ring[i];
+        let p1 = ring[(i + 1) % 4];
+        push_tri(
+            top,
+            p1,
+            p0,
+            Vector2::new(0.5, 1.0),
+            Vector2::new(1.0, 0.45),
+            Vector2::new(0.0, 0.45),
+        );
+        push_tri(
+            bot,
+            p0,
+            p1,
+            Vector2::new(0.5, 0.0),
+            Vector2::new(0.0, 0.45),
+            Vector2::new(1.0, 0.45),
+        );
+    }
+
+    let vertex_color = get_color32(255, 255, 255, 255);
+    let tangents = compute_tangent(&positions, &normals, &texcoords, &indices);
+    let vertex_data_list = positions
+        .iter()
+        .enumerate()
+        .map(|(index, _)| VertexData {
+            _position: positions[index],
+            _normal: normals[index],
+            _tangent: tangents[index],
+            _color: vertex_color,
+            _texcoord: texcoords[index],
+            ..Default::default()
+        })
+        .collect();
+
+    let geometry_create_infos = vec![GeometryCreateInfo {
+        _vertex_data_list: vertex_data_list,
+        _indices: indices,
+        _bounding_box: BoundingBox::calc_bounding_box(&positions),
+        ..Default::default()
+    }];
+    let bounding_box = MeshDataCreateInfo::calc_mesh_bounding_box(&geometry_create_infos);
+    MeshDataCreateInfo {
+        _bound_box: bounding_box,
+        _geometry_create_infos: geometry_create_infos,
+        ..Default::default()
+    }
+}

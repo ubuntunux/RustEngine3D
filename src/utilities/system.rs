@@ -103,15 +103,35 @@ pub fn convert_to_bytes<'a, T>(data: *const T) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(data as *mut u8, std::mem::size_of::<T>()) }
 }
 
-pub fn convert_vec<S, D>(src: Vec<S>) -> Vec<D> {
+pub fn convert_vec<S, D: Copy>(src: Vec<S>) -> Vec<D> {
+    let size_of_src = std::mem::size_of::<S>();
+    let size_of_dst = std::mem::size_of::<D>();
+    assert!(size_of_dst > 0, "convert_vec destination type must be non-ZST");
+
+    let byte_len = src.len() * size_of_src;
+    let dst_len = byte_len / size_of_dst;
+
+    // Fast path only when layout (size and alignment) matches identically so Vec::drop passes a valid Layout.
+    if size_of_src == size_of_dst && std::mem::align_of::<S>() == std::mem::align_of::<D>() {
+        let mut src = std::mem::ManuallyDrop::new(src);
+        let ptr = src.as_mut_ptr() as *mut D;
+        let cap = src.capacity();
+        return unsafe { Vec::from_raw_parts(ptr, dst_len, cap) };
+    }
+
+    let mut dst: Vec<std::mem::MaybeUninit<D>> = Vec::with_capacity(dst_len);
     unsafe {
-        let size_of_src = std::mem::size_of::<S>();
-        let size_of_dst = std::mem::size_of::<D>();
-        let length = src.len() * size_of_src / size_of_dst;
-        let capacity = src.capacity() * size_of_src / size_of_dst;
-        let ptr = src.as_ptr() as *mut D;
-        std::mem::forget(src); // Don't run the destructor for vec32
-        Vec::from_raw_parts(ptr, length, capacity) // Construct new Vec
+        if dst_len > 0 {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr() as *const u8,
+                dst.as_mut_ptr() as *mut u8,
+                dst_len * size_of_dst,
+            );
+        }
+        dst.set_len(dst_len);
+        // Safe: D is Copy and all dst_len elements were initialized byte-for-byte from src.
+        let mut dst = std::mem::ManuallyDrop::new(dst);
+        Vec::from_raw_parts(dst.as_mut_ptr() as *mut D, dst_len, dst.capacity())
     }
 }
 
@@ -163,4 +183,24 @@ pub fn extract_name_and_uuid(raw_key: &str) -> (String, Option<Uuid>) {
         return (pure_name.to_string(), Some(parsed_uuid));
     }
     (raw_key.to_string(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::Vector3;
+
+    #[test]
+    fn test_convert_vec_preserves_values_with_safe_alignment() {
+        let expected = [Vector3::new(1.5_f32, -2.25, 3.75), Vector3::new(4.0, 5.5, -6.125)];
+        let mut bytes: Vec<u8> = Vec::new();
+        for v in expected.iter() {
+            for c in [v.x, v.y, v.z] {
+                bytes.extend_from_slice(&c.to_ne_bytes());
+            }
+        }
+        let converted: Vec<Vector3<f32>> = convert_vec(bytes);
+        assert_eq!(converted.as_slice(), &expected);
+        assert_eq!((converted.as_ptr() as usize) % std::mem::align_of::<Vector3<f32>>(), 0);
+    }
 }

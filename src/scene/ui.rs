@@ -7,6 +7,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const DEFAULT_UI_SCALE_BITS: u32 = 0x3f800000; // 1.0f32.to_bits()
 const MIN_UI_DPI_SCALE: f32 = 0.1;
+const SCROLLBAR_VISUAL_WIDTH: f32 = 6.0;
+const SCROLLBAR_HIT_WIDTH: f32 = 14.0;
+const SCROLLBAR_MARGIN_RIGHT: f32 = 2.0;
+const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 20.0;
+const SCROLLBAR_ROUND: f32 = 3.0;
+const SCROLL_WHEEL_SPEED: f32 = 40.0;
+const SCROLL_GAMEPAD_SPEED: f32 = 420.0;
+const SCROLLBAR_TRACK_COLOR: u32 = get_color32(20, 20, 25, 120);
+const SCROLLBAR_THUMB_COLOR: u32 = get_color32(140, 145, 160, 200);
+const SCROLLBAR_THUMB_ACTIVE_COLOR: u32 = get_color32(205, 212, 230, 240);
+
+struct ScrollbarYMetrics {
+    _track_area: Vector4<f32>,
+    _thumb_area: Vector4<f32>,
+    _hit_area: Vector4<f32>,
+    _track_h: f32,
+    _thumb_h: f32,
+    _max_scroll: f32,
+    _component_dpi_scale: f32,
+}
 
 static GLOBAL_DPI_SCALE: AtomicU32 = AtomicU32::new(DEFAULT_UI_SCALE_BITS);
 static GLOBAL_FONT_SCALE: AtomicU32 = AtomicU32::new(DEFAULT_UI_SCALE_BITS);
@@ -60,7 +80,7 @@ use crate::core::engine_service_locator::{
     get_debug_line_manager_mut, get_engine_resources, get_engine_resources_mut, get_font_manager_mut,
     get_renderer_context, get_ui_manager_mut, is_engine_core_valid,
 };
-use crate::core::input::{KeyboardInputData, MouseInputData, MouseMoveData};
+use crate::core::input::{ButtonState, JoystickInputData, KeyboardInputData, MouseInputData, MouseMoveData};
 use crate::renderer::push_constants::{PushConstant, PushConstantName, PushConstantParameter};
 use crate::renderer::renderer_context::RendererContext;
 use crate::scene::bounding_box::BoundingBox;
@@ -306,6 +326,11 @@ pub struct UIComponentInstance<'a> {
     pub _touched_over: bool,
     pub _touch_start_pos: Vector2<f32>,
     pub _touch_corner_flags: UICornerFlags,
+    pub _layout_scroll_pos: Vector2<f32>,
+    pub _enable_gamepad_hover_scroll: bool,
+    pub _scrollbar_dragging_y: bool,
+    pub _scrollbar_hovered_y: bool,
+    pub _scrollbar_drag_offset_y: f32,
     pub _text: String,
     pub _original_text: String,
     pub _render_text_count: u32,
@@ -536,6 +561,11 @@ impl<'a> Default for UIComponentInstance<'a> {
             _touched_over: false,
             _touch_start_pos: Vector2::zeros(),
             _touch_corner_flags: UICornerFlags::NONE,
+            _layout_scroll_pos: Vector2::zeros(),
+            _enable_gamepad_hover_scroll: true,
+            _scrollbar_dragging_y: false,
+            _scrollbar_hovered_y: false,
+            _scrollbar_drag_offset_y: 0.0,
             _text: String::new(),
             _original_text: String::new(),
             _text_counts: Vec::new(),
@@ -1099,6 +1129,9 @@ impl<'a> UIComponentInstance<'a> {
         self._touched = false;
         self._touched_over = false;
         self._touched_middle = false;
+        self._scrollbar_dragging_y = false;
+        self._scrollbar_hovered_y = false;
+        self._scrollbar_drag_offset_y = 0.0;
         self._touch_corner_flags = UICornerFlags::NONE;
     }
     pub fn set_enable(&mut self, enable: bool) {
@@ -1354,30 +1387,132 @@ impl<'a> UIComponentInstance<'a> {
             self.set_changed_child_layout(true);
         }
     }
+    pub fn get_enable_gamepad_hover_scroll(&self) -> bool {
+        self._enable_gamepad_hover_scroll
+    }
+    pub fn set_enable_gamepad_hover_scroll(&mut self, enable: bool) {
+        self._enable_gamepad_hover_scroll = enable;
+    }
+    fn compute_scrollbar_y_metrics(&self, dpi_scale: f32) -> Option<ScrollbarYMetrics> {
+        if !self.get_scroll_y() || self._contents_area_size.y >= self._required_contents_size.y {
+            return None;
+        }
+        let total_h = self._required_contents_size.y;
+        let visible_h = self._contents_area_size.y;
+        let max_scroll = total_h - visible_h;
+        if max_scroll <= 0.0 || visible_h <= 0.0 {
+            return None;
+        }
+        let component_dpi_scale = if self._enable_dpi_scale { dpi_scale } else { 1.0 };
+        let bar_w = SCROLLBAR_VISUAL_WIDTH * component_dpi_scale;
+        let hit_w = (SCROLLBAR_HIT_WIDTH * component_dpi_scale).max(bar_w);
+        let track_h = visible_h;
+        let thumb_h =
+            (visible_h / total_h * track_h).max(SCROLLBAR_MIN_THUMB_HEIGHT * component_dpi_scale).min(track_h);
+        let scroll_ratio = (self.get_scroll_pos_y() / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = self._contents_area.y + scroll_ratio * (track_h - thumb_h);
+        let thumb_x = self._contents_area.z - bar_w - SCROLLBAR_MARGIN_RIGHT * component_dpi_scale;
+        let hit_right = self._contents_area.z;
+        let hit_left = (hit_right - hit_w).min(thumb_x);
+        Some(ScrollbarYMetrics {
+            _track_area: Vector4::new(thumb_x, self._contents_area.y, thumb_x + bar_w, self._contents_area.w),
+            _thumb_area: Vector4::new(thumb_x, thumb_y, thumb_x + bar_w, thumb_y + thumb_h),
+            _hit_area: Vector4::new(hit_left, self._contents_area.y, hit_right, self._contents_area.w),
+            _track_h: track_h,
+            _thumb_h: thumb_h,
+            _max_scroll: max_scroll,
+            _component_dpi_scale: component_dpi_scale,
+        })
+    }
+    pub fn get_pending_ancestor_scroll_delta(&self) -> Vector2<f32> {
+        let mut delta = Vector2::zeros();
+        let mut parent_ptr = self._parent;
+        while !parent_ptr.is_null() {
+            let parent = ptr_as_ref(parent_ptr);
+            if parent.get_scroll_x() || parent.get_scroll_y() {
+                delta += parent._ui_component_data._scroll_pos - parent._layout_scroll_pos;
+            }
+            parent_ptr = parent._parent;
+        }
+        delta
+    }
+    pub fn get_effective_render_area(&self) -> Vector4<f32> {
+        let pending_delta = self.get_pending_ancestor_scroll_delta();
+        let mut area = Vector4::new(
+            self._render_area.x - pending_delta.x,
+            self._render_area.y - pending_delta.y,
+            self._render_area.z - pending_delta.x,
+            self._render_area.w - pending_delta.y,
+        );
+        if !self._ignore_parent_renderable_area {
+            let mut parent_ptr = self._parent;
+            while !parent_ptr.is_null() {
+                let parent = ptr_as_ref(parent_ptr);
+                if parent._enable_renderable_area || parent.get_scroll_x() || parent.get_scroll_y() {
+                    let clip = Vector4::new(
+                        parent._contents_area.x.max(parent._renderable_area.x),
+                        parent._contents_area.y.max(parent._renderable_area.y),
+                        parent._contents_area.z.min(parent._renderable_area.z),
+                        parent._contents_area.w.min(parent._renderable_area.w),
+                    );
+                    if clip.z > clip.x && clip.w > clip.y {
+                        area.x = area.x.max(clip.x);
+                        area.y = area.y.max(clip.y);
+                        area.z = area.z.min(clip.z);
+                        area.w = area.w.min(clip.w);
+                    }
+                }
+                parent_ptr = parent._parent;
+            }
+        }
+        area
+    }
     pub fn scroll_into_view(&mut self, target: &UIComponentInstance) {
         let container_area = *self.get_contents_area();
-        let target_area = *target.get_render_area();
+        if container_area.z <= container_area.x || container_area.w <= container_area.y {
+            return;
+        }
+        let raw_target = if target._ui_area.z > target._ui_area.x && target._ui_area.w > target._ui_area.y {
+            *target.get_ui_area()
+        } else if target._render_area.z > target._render_area.x && target._render_area.w > target._render_area.y {
+            *target.get_render_area()
+        } else {
+            return;
+        };
+        let pending_scroll = self._ui_component_data._scroll_pos - self._layout_scroll_pos;
+        let target_area = Vector4::new(
+            raw_target.x - pending_scroll.x,
+            raw_target.y - pending_scroll.y,
+            raw_target.z - pending_scroll.x,
+            raw_target.w - pending_scroll.y,
+        );
 
         if self.get_scroll_y() {
+            let max_scroll_y = (self._required_contents_size.y - self._contents_area_size.y).max(0.0);
             let current_scroll_y = self.get_scroll_pos_y();
+            let mut next_scroll_y = current_scroll_y;
             if target_area.y < container_area.y {
                 let delta = container_area.y - target_area.y;
-                self.set_scroll_pos_y((current_scroll_y - delta).max(0.0));
+                next_scroll_y = current_scroll_y - delta;
             } else if target_area.w > container_area.w {
                 let delta = target_area.w - container_area.w;
-                self.set_scroll_pos_y(current_scroll_y + delta);
+                next_scroll_y = current_scroll_y + delta;
             }
+            self.set_scroll_pos_y(next_scroll_y.clamp(0.0, max_scroll_y));
         }
 
         if self.get_scroll_x() {
+            let max_scroll_x = (self._required_contents_size.x - self._contents_area_size.x).max(0.0);
             let current_scroll_x = self.get_scroll_pos_x();
+            let mut next_scroll_x = current_scroll_x;
             if target_area.x < container_area.x {
                 let delta = container_area.x - target_area.x;
-                self.set_scroll_pos_x((current_scroll_x - delta).max(0.0));
+                next_scroll_x = current_scroll_x - delta;
             } else if target_area.z > container_area.z {
                 let delta = target_area.z - container_area.z;
-                self.set_scroll_pos_x(current_scroll_x + delta);
+                next_scroll_x = current_scroll_x + delta;
             }
+            self.set_scroll_pos_x(next_scroll_x.clamp(0.0, max_scroll_x));
         }
     }
     pub fn get_expandable(&self) -> (bool, bool) {
@@ -2041,77 +2176,69 @@ impl<'a> UIComponentInstance<'a> {
                 );
             }
 
-            if self.get_scroll_y() && self._contents_area_size.y < self._required_contents_size.y {
-                let total_h = self._required_contents_size.y;
-                let visible_h = self._contents_area_size.y;
-                let max_scroll = total_h - visible_h;
-                if max_scroll > 0.0 {
-                    let component_dpi_scale = if self._enable_dpi_scale { dpi_scale } else { 1.0 };
-                    let bar_w = 6.0 * component_dpi_scale;
-                    let track_h = visible_h;
-                    let thumb_h = (visible_h / total_h * track_h).max(20.0 * component_dpi_scale).min(track_h);
-                    let scroll_ratio = (self.get_scroll_pos_y() / max_scroll).clamp(0.0, 1.0);
-                    let thumb_y = self._contents_area.y + scroll_ratio * (track_h - thumb_h);
-                    let thumb_x = self._contents_area.z - bar_w - 2.0 * component_dpi_scale;
+            if let Some(metrics) = self.compute_scrollbar_y_metrics(dpi_scale) {
+                let component_dpi_scale = metrics._component_dpi_scale;
 
-                    if prev_render_group_data._material_instance != std::ptr::null() {
-                        UIRenderGroupData::add_ui_render_group_data(
-                            render_ui_group,
-                            *render_ui_count,
-                            prev_render_group_data,
-                            std::ptr::null(),
-                        );
-                    }
+                if prev_render_group_data._material_instance != std::ptr::null() {
+                    UIRenderGroupData::add_ui_render_group_data(
+                        render_ui_group,
+                        *render_ui_count,
+                        prev_render_group_data,
+                        std::ptr::null(),
+                    );
+                }
 
-                    // Render scrollbar track background
-                    let render_ui_index_track = *render_ui_count;
-                    *render_ui_count += 1;
-                    let track_render_data = &mut render_ui_instance_data_list[render_ui_index_track as usize];
-                    track_render_data._ui_render_area =
-                        Vector4::new(thumb_x, self._contents_area.y, thumb_x + bar_w, self._contents_area.w);
-                    track_render_data._ui_renderable_area = self._renderable_area;
-                    track_render_data._ui_renderable_area_round = self.get_renderable_area_round();
-                    track_render_data._ui_renderable_area_border = self.get_renderable_area_border();
-                    track_render_data._ui_round = 3.0 * component_dpi_scale;
-                    track_render_data._ui_border = 0.0;
-                    track_render_data._ui_opacity = opacity;
-                    track_render_data._ui_color = get_color32(20, 20, 25, 120);
-                    track_render_data._ui_touched_over_color = get_color32(20, 20, 25, 120);
-                    track_render_data._ui_touched_color = get_color32(20, 20, 25, 120);
-                    track_render_data._ui_border_color = 0;
-                    track_render_data._ui_touched_over_border_color = 0;
-                    track_render_data._ui_touched_border_color = 0;
-                    track_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
-                    track_render_data._ui_rotation = 0.0;
-                    track_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
-                    if child_restrict_renderable_area {
-                        track_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
-                    }
+                // Render scrollbar track background
+                let render_ui_index_track = *render_ui_count;
+                *render_ui_count += 1;
+                let track_render_data = &mut render_ui_instance_data_list[render_ui_index_track as usize];
+                track_render_data._ui_render_area = metrics._track_area;
+                track_render_data._ui_renderable_area = self._renderable_area;
+                track_render_data._ui_renderable_area_round = self.get_renderable_area_round();
+                track_render_data._ui_renderable_area_border = self.get_renderable_area_border();
+                track_render_data._ui_round = SCROLLBAR_ROUND * component_dpi_scale;
+                track_render_data._ui_border = 0.0;
+                track_render_data._ui_opacity = opacity;
+                track_render_data._ui_color = SCROLLBAR_TRACK_COLOR;
+                track_render_data._ui_touched_over_color = SCROLLBAR_TRACK_COLOR;
+                track_render_data._ui_touched_color = SCROLLBAR_TRACK_COLOR;
+                track_render_data._ui_border_color = 0;
+                track_render_data._ui_touched_over_border_color = 0;
+                track_render_data._ui_touched_border_color = 0;
+                track_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
+                track_render_data._ui_rotation = 0.0;
+                track_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
+                if child_restrict_renderable_area {
+                    track_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
+                }
 
-                    // Render scrollbar thumb
-                    let render_ui_index_thumb = *render_ui_count;
-                    *render_ui_count += 1;
-                    let thumb_render_data = &mut render_ui_instance_data_list[render_ui_index_thumb as usize];
-                    thumb_render_data._ui_render_area =
-                        Vector4::new(thumb_x, thumb_y, thumb_x + bar_w, thumb_y + thumb_h);
-                    thumb_render_data._ui_renderable_area = self._renderable_area;
-                    thumb_render_data._ui_renderable_area_round = self.get_renderable_area_round();
-                    thumb_render_data._ui_renderable_area_border = self.get_renderable_area_border();
-                    thumb_render_data._ui_round = 3.0 * component_dpi_scale;
-                    thumb_render_data._ui_border = 0.0;
-                    thumb_render_data._ui_opacity = opacity;
-                    thumb_render_data._ui_color = get_color32(140, 145, 160, 200);
-                    thumb_render_data._ui_touched_over_color = get_color32(140, 145, 160, 200);
-                    thumb_render_data._ui_touched_color = get_color32(140, 145, 160, 200);
-                    thumb_render_data._ui_border_color = 0;
-                    thumb_render_data._ui_touched_over_border_color = 0;
-                    thumb_render_data._ui_touched_border_color = 0;
-                    thumb_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
-                    thumb_render_data._ui_rotation = 0.0;
-                    thumb_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
-                    if child_restrict_renderable_area {
-                        thumb_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
-                    }
+                // Render scrollbar thumb
+                let thumb_color = if self._scrollbar_dragging_y || self._scrollbar_hovered_y {
+                    SCROLLBAR_THUMB_ACTIVE_COLOR
+                } else {
+                    SCROLLBAR_THUMB_COLOR
+                };
+                let render_ui_index_thumb = *render_ui_count;
+                *render_ui_count += 1;
+                let thumb_render_data = &mut render_ui_instance_data_list[render_ui_index_thumb as usize];
+                thumb_render_data._ui_render_area = metrics._thumb_area;
+                thumb_render_data._ui_renderable_area = self._renderable_area;
+                thumb_render_data._ui_renderable_area_round = self.get_renderable_area_round();
+                thumb_render_data._ui_renderable_area_border = self.get_renderable_area_border();
+                thumb_render_data._ui_round = SCROLLBAR_ROUND * component_dpi_scale;
+                thumb_render_data._ui_border = 0.0;
+                thumb_render_data._ui_opacity = opacity;
+                thumb_render_data._ui_color = thumb_color;
+                thumb_render_data._ui_touched_over_color = thumb_color;
+                thumb_render_data._ui_touched_color = thumb_color;
+                thumb_render_data._ui_border_color = 0;
+                thumb_render_data._ui_touched_over_border_color = 0;
+                thumb_render_data._ui_touched_border_color = 0;
+                thumb_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
+                thumb_render_data._ui_rotation = 0.0;
+                thumb_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
+                if child_restrict_renderable_area {
+                    thumb_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
                 }
             }
         }
@@ -2684,6 +2811,7 @@ impl<'a> UIComponentInstance<'a> {
                     self._ui_component_data._scroll_pos.x =
                         self._ui_component_data._scroll_pos.x.clamp(0.0, max_scroll_x);
                 }
+                self._layout_scroll_pos = self._ui_component_data._scroll_pos;
 
                 // calculate child_ui_pos
                 let mut child_ui_pos = Vector2::<f32>::new(
@@ -2794,28 +2922,98 @@ impl<'a> UIComponentInstance<'a> {
 
     fn recursive_touch_event(
         &mut self,
+        delta_time: f32,
+        dpi_scale: f32,
         mouse_pos: &Vector2<f32>,
         mouse_pos_delta: &Vector2<f32>,
         mouse_moved: bool,
         mouse_move_data: &MouseMoveData,
         mouse_input_data: &MouseInputData,
+        joystick_input_data: &JoystickInputData,
         touch_event: &mut bool,
+        wheel_scroll_consumed: &mut bool,
+        gamepad_scroll_consumed: &mut bool,
     ) {
         if !self._enable || !self._visible {
+            self._scrollbar_dragging_y = false;
+            self._scrollbar_hovered_y = false;
             return;
+        }
+
+        let occluded_before_children = *touch_event;
+        let mut scrollbar_consumed = false;
+
+        // Pre-empt child clicks when dragging or clicking the vertical scrollbar indicator/track
+        if self._scrollbar_dragging_y {
+            if mouse_input_data._btn_l_hold
+                && let Some(metrics) = self.compute_scrollbar_y_metrics(dpi_scale)
+            {
+                let travel = (metrics._track_h - metrics._thumb_h).max(1.0);
+                let thumb_top =
+                    (mouse_pos.y - self._scrollbar_drag_offset_y - metrics._track_area.y).clamp(0.0, travel);
+                let next_scroll_y = (thumb_top / travel) * metrics._max_scroll;
+                self.set_scroll_pos_y(next_scroll_y.clamp(0.0, metrics._max_scroll));
+                self._scrollbar_hovered_y = true;
+                self._changed_render_data = true;
+                *touch_event = true;
+                scrollbar_consumed = true;
+            } else {
+                self._scrollbar_dragging_y = false;
+                self._changed_render_data = true;
+            }
+        } else if !*touch_event && let Some(metrics) = self.compute_scrollbar_y_metrics(dpi_scale) {
+            let in_clip = self.check_collide(mouse_pos);
+            let over_bar = in_clip
+                && mouse_pos.x >= metrics._hit_area.x
+                && mouse_pos.x <= metrics._hit_area.z
+                && mouse_pos.y >= metrics._hit_area.y
+                && mouse_pos.y <= metrics._hit_area.w;
+            if over_bar != self._scrollbar_hovered_y {
+                self._scrollbar_hovered_y = over_bar;
+                self._changed_render_data = true;
+            }
+            if over_bar && mouse_input_data._btn_l_pressed {
+                if mouse_pos.y >= metrics._thumb_area.y && mouse_pos.y <= metrics._thumb_area.w {
+                    self._scrollbar_drag_offset_y = mouse_pos.y - metrics._thumb_area.y;
+                } else {
+                    self._scrollbar_drag_offset_y = metrics._thumb_h * 0.5;
+                    let travel = (metrics._track_h - metrics._thumb_h).max(1.0);
+                    let thumb_top =
+                        (mouse_pos.y - self._scrollbar_drag_offset_y - metrics._track_area.y).clamp(0.0, travel);
+                    let next_scroll_y = (thumb_top / travel) * metrics._max_scroll;
+                    self.set_scroll_pos_y(next_scroll_y.clamp(0.0, metrics._max_scroll));
+                }
+                self._scrollbar_dragging_y = true;
+                self._changed_render_data = true;
+                *touch_event = true;
+                scrollbar_consumed = true;
+            }
+        } else if self._scrollbar_hovered_y {
+            self._scrollbar_hovered_y = false;
+            self._changed_render_data = true;
         }
 
         let mut child_index: isize = self._children.len() as isize - 1;
         while 0 <= child_index {
             if (child_index as usize) < self._children.len() {
+                // Keep an owning Rc alive for the child widget during callback dispatch so self-clearing
+                // callbacks (e.g., radial menu rebuilds) cannot deallocate `child_ui_instance` mid-frame.
+                let _child_guard = self
+                    ._owner_widget
+                    .and_then(|owner_ptr| ptr_as_ref(owner_ptr)._widgets.get(child_index as usize).cloned());
                 let child_ui_instance = ptr_as_mut(self._children[child_index as usize]);
                 child_ui_instance.recursive_touch_event(
+                    delta_time,
+                    dpi_scale,
                     mouse_pos,
                     mouse_pos_delta,
                     mouse_moved,
                     mouse_move_data,
                     mouse_input_data,
+                    joystick_input_data,
                     touch_event,
+                    wheel_scroll_consumed,
+                    gamepad_scroll_consumed,
                 );
             } else {
                 child_index = (self._children.len() as isize) - 1;
@@ -2824,26 +3022,47 @@ impl<'a> UIComponentInstance<'a> {
             child_index -= 1;
         }
 
+        if scrollbar_consumed {
+            return;
+        }
+
         if (self.get_scroll_y() || self.get_scroll_x()) && self._enable && self._visible {
+            let max_scroll_y = (self._required_contents_size.y - self._contents_area_size.y).max(0.0);
+            let max_scroll_x = (self._required_contents_size.x - self._contents_area_size.x).max(0.0);
             let collided = self.check_collide(mouse_pos);
-            if collided {
-                if self.get_scroll_y() && mouse_move_data._scroll_delta.y != 0 {
-                    let scroll_speed = 40.0;
-                    let delta_y = -(mouse_move_data._scroll_delta.y as f32) * scroll_speed;
-                    let new_scroll_y = self.get_scroll_pos_y() + delta_y;
+            if collided && !occluded_before_children {
+                if !*wheel_scroll_consumed && self.get_scroll_y() && mouse_move_data._scroll_delta.y != 0 {
+                    let delta_y = -(mouse_move_data._scroll_delta.y as f32) * SCROLL_WHEEL_SPEED;
+                    let new_scroll_y = (self.get_scroll_pos_y() + delta_y).clamp(0.0, max_scroll_y);
                     self.set_scroll_pos_y(new_scroll_y);
+                    *wheel_scroll_consumed = true;
                     *touch_event = true;
                 }
-                if self.get_scroll_x() && mouse_move_data._scroll_delta.x != 0 {
-                    let scroll_speed = 40.0;
-                    let delta_x = -(mouse_move_data._scroll_delta.x as f32) * scroll_speed;
-                    let new_scroll_x = self.get_scroll_pos_x() + delta_x;
+                if !*wheel_scroll_consumed && self.get_scroll_x() && mouse_move_data._scroll_delta.x != 0 {
+                    let delta_x = -(mouse_move_data._scroll_delta.x as f32) * SCROLL_WHEEL_SPEED;
+                    let new_scroll_x = (self.get_scroll_pos_x() + delta_x).clamp(0.0, max_scroll_x);
                     self.set_scroll_pos_x(new_scroll_x);
+                    *wheel_scroll_consumed = true;
                     *touch_event = true;
+                }
+                if self.get_scroll_y()
+                    && self._enable_gamepad_hover_scroll
+                    && !*gamepad_scroll_consumed
+                    && max_scroll_y > 0.0
+                {
+                    let pad_up = matches!(joystick_input_data._btn_up, ButtonState::Pressed | ButtonState::Hold);
+                    let pad_down = matches!(joystick_input_data._btn_down, ButtonState::Pressed | ButtonState::Hold);
+                    if pad_up != pad_down {
+                        let dir = if pad_down { 1.0 } else { -1.0 };
+                        let step = dir * SCROLL_GAMEPAD_SPEED * delta_time.max(0.016);
+                        let new_scroll_y = (self.get_scroll_pos_y() + step).clamp(0.0, max_scroll_y);
+                        self.set_scroll_pos_y(new_scroll_y);
+                        *gamepad_scroll_consumed = true;
+                    }
                 }
             }
 
-            if mouse_input_data._btn_m_pressed {
+            if !occluded_before_children && mouse_input_data._btn_m_pressed {
                 if collided {
                     self._touched_middle = true;
                 }
@@ -2853,11 +3072,11 @@ impl<'a> UIComponentInstance<'a> {
                 if mouse_input_data._btn_m_hold {
                     if mouse_moved {
                         if self.get_scroll_y() && mouse_pos_delta.y != 0.0 {
-                            let new_scroll_y = self.get_scroll_pos_y() - mouse_pos_delta.y;
+                            let new_scroll_y = (self.get_scroll_pos_y() - mouse_pos_delta.y).clamp(0.0, max_scroll_y);
                             self.set_scroll_pos_y(new_scroll_y);
                         }
                         if self.get_scroll_x() && mouse_pos_delta.x != 0.0 {
-                            let new_scroll_x = self.get_scroll_pos_x() - mouse_pos_delta.x;
+                            let new_scroll_x = (self.get_scroll_pos_x() - mouse_pos_delta.x).clamp(0.0, max_scroll_x);
                             self.set_scroll_pos_x(new_scroll_x);
                         }
                     }
@@ -2997,7 +3216,9 @@ impl<'a> WidgetDefault<'a> {
     }
     pub fn clear_widgets(&mut self) {
         for child_widget in self._widgets.iter() {
-            ptr_as_mut(child_widget.as_ref()).clear_widgets();
+            let child_mut = ptr_as_mut(child_widget.as_ref());
+            child_mut.clear_parent();
+            child_mut.clear_widgets();
         }
         self._widgets.clear();
         self._ui_component._children.clear();
@@ -3391,7 +3612,7 @@ impl<'a> UIManager<'a> {
 
     pub fn update_ui_manager(
         &mut self,
-        _delta_time: f64,
+        delta_time: f64,
         engine_core: &EngineCore<'a>,
         window_size: &Vector2<i32>,
         _time_data: &TimeData,
@@ -3502,13 +3723,20 @@ impl<'a> UIManager<'a> {
         // );
 
         let mut touch_event: bool = false;
+        let mut wheel_scroll_consumed: bool = false;
+        let mut gamepad_scroll_consumed: bool = false;
         root_ui_component.recursive_touch_event(
+            delta_time as f32,
+            self._dpi_scale,
             &mouse_pos,
             &mouse_pos_delta,
             mouse_moved,
             mouse_move_data,
             mouse_input_data,
+            &engine_core._joystick_input_data,
             &mut touch_event,
+            &mut wheel_scroll_consumed,
+            &mut gamepad_scroll_consumed,
         );
 
         // collect_ui_render_data
@@ -3789,5 +4017,285 @@ mod tests {
         comp.set_text("안녕 Hi!");
         comp.compute_text_contents_size(&cjk_font, 1.0);
         assert_eq!(comp._text_counts, vec![8]);
+    }
+
+    #[test]
+    fn test_scrollbar_indicator_drag_and_gamepad_hover_scroll() {
+        let mut container = UIComponentInstance::default();
+        container.set_scroll_y(true);
+        container.set_enable_renderable_area(true);
+        container._contents_area = Vector4::new(100.0, 100.0, 300.0, 300.0);
+        container._renderable_area = Vector4::new(100.0, 100.0, 300.0, 300.0);
+        container._contents_area_size = Vector2::new(200.0, 200.0);
+        container._required_contents_size = Vector2::new(200.0, 600.0); // max_scroll = 400
+
+        let metrics = container.compute_scrollbar_y_metrics(1.0).expect("scrollbar metrics");
+        assert!((metrics._max_scroll - 400.0).abs() < 1e-4);
+
+        // Grab thumb center and drag halfway down
+        let mouse_move = crate::core::input::create_mouse_move_data(1280, 720);
+        let mut mouse_input = MouseInputData::default();
+        let joystick = JoystickInputData::new_for_test();
+        mouse_input._btn_l_pressed = true;
+        mouse_input._btn_l_hold = true;
+        let thumb_cx = (metrics._thumb_area.x + metrics._thumb_area.z) * 0.5;
+        let thumb_cy = (metrics._thumb_area.y + metrics._thumb_area.w) * 0.5;
+        let mut touch_event = false;
+        let mut wheel_consumed = false;
+        let mut pad_consumed = false;
+        container.recursive_touch_event(
+            0.016,
+            1.0,
+            &Vector2::new(thumb_cx, thumb_cy),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(container._scrollbar_dragging_y);
+        assert!(touch_event);
+
+        // Drag down by half the travel distance
+        mouse_input._btn_l_pressed = false;
+        let half_travel = (metrics._track_h - metrics._thumb_h) * 0.5;
+        touch_event = false;
+        wheel_consumed = false;
+        container.recursive_touch_event(
+            0.016,
+            1.0,
+            &Vector2::new(thumb_cx + 40.0, thumb_cy + half_travel),
+            &Vector2::new(40.0, half_travel),
+            true,
+            &mouse_move,
+            &mouse_input,
+            &joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!((container.get_scroll_pos_y() - 200.0).abs() < 1.0);
+
+        // Release drag, then hover inside container and press gamepad DPadDown
+        mouse_input._btn_l_hold = false;
+        let mut pad_joystick = JoystickInputData::new_for_test();
+        pad_joystick._btn_down = ButtonState::Hold;
+        touch_event = false;
+        wheel_consumed = false;
+        pad_consumed = false;
+        container.recursive_touch_event(
+            0.1,
+            1.0,
+            &Vector2::new(150.0, 150.0),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &pad_joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(!container._scrollbar_dragging_y);
+        // Next frame applies gamepad hover scroll
+        touch_event = false;
+        wheel_consumed = false;
+        pad_consumed = false;
+        let before = container.get_scroll_pos_y();
+        container.recursive_touch_event(
+            0.1,
+            1.0,
+            &Vector2::new(150.0, 150.0),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &pad_joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(pad_consumed);
+        assert!(container.get_scroll_pos_y() > before);
+    }
+
+    #[test]
+    fn test_scroll_into_view_and_effective_render_area_prevent_out_of_bounds_snap() {
+        let mut container = UIComponentInstance::default();
+        container.set_scroll_y(true);
+        container.set_enable_renderable_area(true);
+        container._contents_area = Vector4::new(100.0, 200.0, 400.0, 500.0);
+        container._renderable_area = Vector4::new(100.0, 200.0, 400.0, 500.0);
+        container._contents_area_size = Vector2::new(300.0, 300.0);
+        container._required_contents_size = Vector2::new(300.0, 700.0);
+        container._layout_scroll_pos = Vector2::new(0.0, 0.0);
+
+        let mut child = UIComponentInstance::default();
+        child._parent = &container as *const UIComponentInstance;
+        child._render_area = Vector4::new(110.0, 520.0, 380.0, 560.0);
+        child._ui_area = Vector4::new(110.0, 516.0, 380.0, 564.0);
+
+        container.scroll_into_view(&child);
+        assert!((container.get_scroll_pos_y() - 64.0).abs() < 1e-4);
+
+        // Even before layout pass updates child._render_area, effective_render_area is inside container [200..500]
+        let effective = child.get_effective_render_area();
+        assert!(effective.y >= 200.0);
+        assert!(effective.w <= 500.0);
+        assert!((effective.w - 496.0).abs() < 1e-4);
+
+        // Unlaid-out zero-sized target must not snap scroll_pos back to 0.0
+        let unlaid_target = UIComponentInstance::default();
+        container.scroll_into_view(&unlaid_target);
+        assert!((container.get_scroll_pos_y() - 64.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_clear_widgets_clears_child_parent_pointers() {
+        let root = WidgetDefault::create_widget("root");
+        let row = WidgetDefault::create_widget("row");
+        let button = WidgetDefault::create_widget("button");
+        ptr_as_mut(row.as_ref()).add_widget(&button);
+        ptr_as_mut(root.as_ref()).add_widget(&row);
+        assert!(row.has_parent());
+        assert!(button.has_parent());
+        assert!(!button.get_ui_component()._parent.is_null());
+
+        ptr_as_mut(root.as_ref()).clear_widgets();
+        assert!(!row.has_parent());
+        assert!(row.get_ui_component()._parent.is_null());
+        assert!(!button.has_parent());
+        assert!(button.get_ui_component()._parent.is_null());
+        // Calling get_effective_render_area on a retained detached Rc must never dereference freed parents
+        let _ = button.get_ui_component().get_effective_render_area();
+    }
+
+    #[test]
+    fn test_recursive_touch_event_survives_self_clearing_callback() {
+        let parent = WidgetDefault::create_widget("parent");
+        let child = WidgetDefault::create_widget("child");
+        {
+            let p_ui = ptr_as_mut(parent.as_ref()).get_ui_component_mut();
+            p_ui._contents_area = Vector4::new(0.0, 0.0, 200.0, 200.0);
+            p_ui._renderable_area = Vector4::new(0.0, 0.0, 200.0, 200.0);
+        }
+        let parent_ptr = parent.as_ref() as *const WidgetDefault;
+        {
+            let c_ui = ptr_as_mut(child.as_ref()).get_ui_component_mut();
+            c_ui.set_touchable(true);
+            c_ui._ui_area = Vector4::new(10.0, 10.0, 100.0, 100.0);
+            c_ui._render_area = Vector4::new(10.0, 10.0, 100.0, 100.0);
+            c_ui._renderable_area = Vector4::new(0.0, 0.0, 200.0, 200.0);
+            c_ui.set_user_data(parent_ptr as *const c_void);
+            c_ui.set_callback_touch_down(Some(Box::new(|widget, _, _| {
+                let p = widget.get_user_data() as *const WidgetDefault;
+                ptr_as_mut(p).clear_widgets();
+                true
+            })));
+        }
+        ptr_as_mut(parent.as_ref()).add_widget(&child);
+        // Drop external Rc so parent._widgets holds the sole remaining strong reference
+        drop(child);
+
+        let mouse_move = crate::core::input::create_mouse_move_data(200, 200);
+        let mut mouse_input = MouseInputData::default();
+        mouse_input._btn_l_pressed = true;
+        mouse_input._btn_l_hold = true;
+        let joystick = JoystickInputData::new_for_test();
+        let mut touch_event = false;
+        let mut wheel_consumed = false;
+        let mut pad_consumed = false;
+        ptr_as_mut(parent.as_ref()).get_ui_component_mut().recursive_touch_event(
+            0.016,
+            1.0,
+            &Vector2::new(50.0, 50.0),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(touch_event);
+        assert!(parent._widgets.is_empty());
+    }
+
+    #[test]
+    fn test_scroll_blocked_by_foreground_modal_but_allowed_over_child_button() {
+        let root = WidgetDefault::create_widget("root");
+        let bg_scroll = WidgetDefault::create_widget("bg_scroll");
+        let row_btn = WidgetDefault::create_widget("row_btn");
+        let modal = WidgetDefault::create_widget("modal");
+
+        for w in [&root, &bg_scroll, &row_btn, &modal] {
+            let ui = ptr_as_mut(w.as_ref()).get_ui_component_mut();
+            ui._ui_area = Vector4::new(0.0, 0.0, 300.0, 300.0);
+            ui._render_area = Vector4::new(0.0, 0.0, 300.0, 300.0);
+            ui._contents_area = Vector4::new(0.0, 0.0, 300.0, 300.0);
+            ui._renderable_area = Vector4::new(0.0, 0.0, 300.0, 300.0);
+            ui._contents_area_size = Vector2::new(300.0, 300.0);
+        }
+        {
+            let s_ui = ptr_as_mut(bg_scroll.as_ref()).get_ui_component_mut();
+            s_ui.set_scroll_y(true);
+            s_ui._required_contents_size = Vector2::new(300.0, 900.0);
+        }
+        ptr_as_mut(row_btn.as_ref()).get_ui_component_mut().set_touchable(true);
+        ptr_as_mut(modal.as_ref()).get_ui_component_mut().set_touchable(true);
+
+        ptr_as_mut(bg_scroll.as_ref()).add_widget(&row_btn);
+        ptr_as_mut(root.as_ref()).add_widget(&bg_scroll);
+        ptr_as_mut(root.as_ref()).add_widget(&modal);
+
+        let mut mouse_move = crate::core::input::create_mouse_move_data(300, 300);
+        mouse_move._scroll_delta.y = -2;
+        let mouse_input = MouseInputData::default();
+        let joystick = JoystickInputData::new_for_test();
+
+        // 1. Foreground modal active: background scroll must NOT move
+        let mut touch_event = false;
+        let mut wheel_consumed = false;
+        let mut pad_consumed = false;
+        ptr_as_mut(root.as_ref()).get_ui_component_mut().recursive_touch_event(
+            0.016,
+            1.0,
+            &Vector2::new(150.0, 150.0),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(touch_event);
+        assert_eq!(bg_scroll.get_ui_component().get_scroll_pos_y(), 0.0);
+
+        // 2. Modal hidden: hovering touchable child row_btn must STILL allow bg_scroll to wheel-scroll
+        ptr_as_mut(modal.as_ref()).get_ui_component_mut().set_visible(false);
+        touch_event = false;
+        wheel_consumed = false;
+        pad_consumed = false;
+        ptr_as_mut(root.as_ref()).get_ui_component_mut().recursive_touch_event(
+            0.016,
+            1.0,
+            &Vector2::new(150.0, 150.0),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(wheel_consumed);
+        assert!(bg_scroll.get_ui_component().get_scroll_pos_y() > 0.0);
     }
 }

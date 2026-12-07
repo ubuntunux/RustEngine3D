@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::os::raw::c_char;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::process;
 
@@ -73,37 +74,81 @@ pub fn get_shader_file_path(shader_filename: &PathBuf) -> (bool, PathBuf) {
     }
 }
 
-pub fn compile_glsl(shader_filename: &PathBuf, shader_defines: &[String], stage_flag: vk::ShaderStageFlags) -> Vec<u8> {
+pub fn collect_transitive_include_files(root_shader_path: &Path) -> Vec<PathBuf> {
+    let re_include = Regex::new(r#"^\s*#include\s+["<](.+?)[">]"#).unwrap();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<PathBuf> = vec![root_shader_path.to_path_buf()];
+    let mut included_files: Vec<PathBuf> = Vec::new();
+
+    if let Ok(canon) = fs::canonicalize(root_shader_path) {
+        visited.insert(canon);
+    } else {
+        visited.insert(root_shader_path.to_path_buf());
+    }
+
+    while let Some(current_path) = stack.pop() {
+        let Ok(contents) = fs::read_to_string(&current_path) else {
+            continue;
+        };
+        let Some(current_dir) = current_path.parent() else {
+            continue;
+        };
+        for line in contents.lines() {
+            if let Some(captures) = re_include.captures(line) {
+                let raw_inc = captures[1].trim();
+                let direct_candidate = current_dir.join(raw_inc);
+                let resolved = if direct_candidate.is_file() {
+                    direct_candidate
+                } else {
+                    let (_, fallback) = get_shader_file_path(&PathBuf::from(raw_inc));
+                    if fallback.is_file() {
+                        fallback
+                    } else {
+                        continue;
+                    }
+                };
+                let key = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+                if visited.insert(key) {
+                    included_files.push(resolved.clone());
+                    stack.push(resolved);
+                }
+            }
+        }
+    }
+
+    included_files
+}
+
+pub fn bytes_to_spirv_words(mut bytes: Vec<u8>) -> Vec<u32> {
+    let pad = (4 - (bytes.len() % 4)) % 4;
+    bytes.resize(bytes.len() + pad, 0);
+    bytes.chunks_exact(4).map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).collect()
+}
+
+pub fn compile_glsl(
+    shader_filename: &PathBuf,
+    shader_defines: &[String],
+    stage_flag: vk::ShaderStageFlags,
+) -> Vec<u32> {
     let (is_engine_resource, shader_file_path) = get_shader_file_path(shader_filename);
     let spirv_file_path: PathBuf = spirv_file_path_with_defines(is_engine_resource, &shader_filename, &shader_defines);
 
     if constants::is_development() {
-        // collect include files
-        let re_include = Regex::new("\\#include\\s+[\"|<](.+?)[\"|>]").unwrap();
         if false == shader_file_path.is_file() {
             panic!("compileGLSL: {:?} does not exist.", shader_file_path);
         }
 
-        let shader_file_contents: String =
-            fs::read_to_string(&shader_file_path).expect("Something went wrong reading the file");
-        let mut included_files: Vec<PathBuf> = Vec::new();
-        let shader_file_lines = shader_file_contents.split("\n");
-        let shader_file_dir = shader_filename.parent().unwrap().to_path_buf();
-        for line in shader_file_lines {
-            if let Some(captures) = re_include.captures(line) {
-                let included_file = shader_file_dir.join(&captures[1]);
-                let (_, included_file_path) = get_shader_file_path(&PathBuf::from(included_file));
-                included_files.push(included_file_path);
-            }
-        }
+        let included_files = collect_transitive_include_files(&shader_file_path);
 
-        // check need to compile
+        // check need to compile across shader source and all transitive #include dependencies
         let need_to_compile: bool = if spirv_file_path.is_file() {
             let spirv_file_modified_time = fs::metadata(&spirv_file_path).unwrap().modified().unwrap();
             let mut recent_modified_time = fs::metadata(&shader_file_path).unwrap().modified().unwrap();
             for included_file_path in included_files.iter() {
-                let included_file_modified_time = fs::metadata(included_file_path).unwrap().modified().unwrap();
-                if recent_modified_time < included_file_modified_time {
+                if let Ok(meta) = fs::metadata(included_file_path)
+                    && let Ok(included_file_modified_time) = meta.modified()
+                    && recent_modified_time < included_file_modified_time
+                {
                     recent_modified_time = included_file_modified_time;
                 }
             }
@@ -177,18 +222,11 @@ pub fn compile_glsl(shader_filename: &PathBuf, shader_defines: &[String], stage_
         }
     }
 
-    // read spirv
+    // read spirv into 4-byte aligned Vec<u32>
     let mut f = system::load(&spirv_file_path);
     let mut buffer: Vec<u8> = Vec::new();
     f.read_to_end(&mut buffer).unwrap();
-    let content_size = buffer.len() as u32;
-    let remain = content_size % 4;
-    if 0 < remain {
-        for __i in 0..remain {
-            buffer.push(0);
-        }
-    }
-    buffer
+    bytes_to_spirv_words(buffer)
 }
 
 pub fn create_shader_stage_create_info<'a>(
@@ -201,8 +239,8 @@ pub fn create_shader_stage_create_info<'a>(
     // ex) shaderDefines = ["STATIC_MESH", "RENDER_SHADOW=true", "SAMPLES=16"]
     let code_buffer = compile_glsl(shader_filename, shader_defines, stage_flag);
     let shader_module_create_info = vk::ShaderModuleCreateInfo {
-        code_size: code_buffer.len(),
-        p_code: code_buffer.as_ptr() as *const u32,
+        code_size: code_buffer.len() * std::mem::size_of::<u32>(),
+        p_code: code_buffer.as_ptr(),
         ..Default::default()
     };
     unsafe {
@@ -242,5 +280,46 @@ pub fn destroy_shader_stage_create_info(device: &Device, shader_stage_create_inf
         unsafe {
             device.destroy_shader_module(shader_stage_create_info.module, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bytes_to_spirv_words_pads_and_aligns_correctly() {
+        // 5 bytes -> pads 3 zero bytes -> 2 u32 words (never 1 byte like old `0..remain` bug)
+        let words = bytes_to_spirv_words(vec![0x03, 0x02, 0x23, 0x07, 0xAB]);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0], u32::from_ne_bytes([0x03, 0x02, 0x23, 0x07]));
+        assert_eq!(words[1], u32::from_ne_bytes([0xAB, 0x00, 0x00, 0x00]));
+        assert_eq!((words.as_ptr() as usize) % std::mem::align_of::<u32>(), 0);
+
+        // Multiple of 4 adds no extra padding
+        let exact = bytes_to_spirv_words(vec![1, 2, 3, 4]);
+        assert_eq!(exact.len(), 1);
+    }
+
+    #[test]
+    fn test_collect_transitive_include_files_handles_multi_level_and_cycles() {
+        let dir = std::env::temp_dir().join(format!("rust_engine_3d_shader_inc_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let leaf = dir.join("leaf.frag");
+        let mid = dir.join("mid.glsl");
+        let deep = dir.join("deep.glsl");
+
+        fs::write(&leaf, "#version 450\n#include \"mid.glsl\"\nvoid main() {}\n").unwrap();
+        fs::write(&mid, "#include \"deep.glsl\"\n").unwrap();
+        fs::write(&deep, "#include \"mid.glsl\"\n// cyclic guard\n").unwrap();
+
+        let includes = collect_transitive_include_files(&leaf);
+        let names: HashSet<String> =
+            includes.iter().filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from)).collect();
+        assert!(names.contains("mid.glsl"));
+        assert!(names.contains("deep.glsl"));
+        assert_eq!(names.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
