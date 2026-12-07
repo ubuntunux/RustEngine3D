@@ -1926,6 +1926,9 @@ impl<'a> UIComponentInstance<'a> {
                             && ui_render_area.x < self._contents_area.z
                             && ui_render_area.y < self._contents_area.w
                         {
+                            if (render_ui_index as usize) >= render_ui_instance_data_list.len() {
+                                return;
+                            }
                             let render_ui_instance_data = &mut render_ui_instance_data_list[render_ui_index as usize];
                             render_ui_instance_data._ui_texcoord.x = metric._uv_min.x;
                             render_ui_instance_data._ui_texcoord.y = metric._uv_min.y;
@@ -1973,6 +1976,9 @@ impl<'a> UIComponentInstance<'a> {
                         && ui_render_area.x < self._contents_area.z
                         && ui_render_area.y < self._contents_area.w
                     {
+                        if (render_ui_index as usize) >= render_ui_instance_data_list.len() {
+                            return;
+                        }
                         let render_ui_instance_data = &mut render_ui_instance_data_list[render_ui_index as usize];
                         if is_cjk_font && !char_is_full {
                             let half_u = inv_count_of_side * 0.25;
@@ -2048,7 +2054,12 @@ impl<'a> UIComponentInstance<'a> {
 
         opacity *= self.get_opacity();
 
-        if self._enable && self._visible && self._renderable && is_material_ready {
+        if self._enable
+            && self._visible
+            && self._renderable
+            && is_material_ready
+            && (*render_ui_count as usize) < render_ui_instance_data_list.len()
+        {
             let render_ui_index = *render_ui_count;
             *render_ui_count += 1;
 
@@ -2177,68 +2188,70 @@ impl<'a> UIComponentInstance<'a> {
             }
 
             if let Some(metrics) = self.compute_scrollbar_y_metrics(dpi_scale) {
-                let component_dpi_scale = metrics._component_dpi_scale;
+                if (*render_ui_count as usize) + 2 <= render_ui_instance_data_list.len() {
+                    let component_dpi_scale = metrics._component_dpi_scale;
 
-                if prev_render_group_data._material_instance != std::ptr::null() {
-                    UIRenderGroupData::add_ui_render_group_data(
-                        render_ui_group,
-                        *render_ui_count,
-                        prev_render_group_data,
-                        std::ptr::null(),
-                    );
-                }
+                    if prev_render_group_data._material_instance != std::ptr::null() {
+                        UIRenderGroupData::add_ui_render_group_data(
+                            render_ui_group,
+                            *render_ui_count,
+                            prev_render_group_data,
+                            std::ptr::null(),
+                        );
+                    }
 
-                // Render scrollbar track background
-                let render_ui_index_track = *render_ui_count;
-                *render_ui_count += 1;
-                let track_render_data = &mut render_ui_instance_data_list[render_ui_index_track as usize];
-                track_render_data._ui_render_area = metrics._track_area;
-                track_render_data._ui_renderable_area = self._renderable_area;
-                track_render_data._ui_renderable_area_round = self.get_renderable_area_round();
-                track_render_data._ui_renderable_area_border = self.get_renderable_area_border();
-                track_render_data._ui_round = SCROLLBAR_ROUND * component_dpi_scale;
-                track_render_data._ui_border = 0.0;
-                track_render_data._ui_opacity = opacity;
-                track_render_data._ui_color = SCROLLBAR_TRACK_COLOR;
-                track_render_data._ui_touched_over_color = SCROLLBAR_TRACK_COLOR;
-                track_render_data._ui_touched_color = SCROLLBAR_TRACK_COLOR;
-                track_render_data._ui_border_color = 0;
-                track_render_data._ui_touched_over_border_color = 0;
-                track_render_data._ui_touched_border_color = 0;
-                track_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
-                track_render_data._ui_rotation = 0.0;
-                track_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
-                if child_restrict_renderable_area {
-                    track_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
-                }
+                    // Render scrollbar track background
+                    let render_ui_index_track = *render_ui_count;
+                    *render_ui_count += 1;
+                    let track_render_data = &mut render_ui_instance_data_list[render_ui_index_track as usize];
+                    track_render_data._ui_render_area = metrics._track_area;
+                    track_render_data._ui_renderable_area = self._renderable_area;
+                    track_render_data._ui_renderable_area_round = self.get_renderable_area_round();
+                    track_render_data._ui_renderable_area_border = self.get_renderable_area_border();
+                    track_render_data._ui_round = SCROLLBAR_ROUND * component_dpi_scale;
+                    track_render_data._ui_border = 0.0;
+                    track_render_data._ui_opacity = opacity;
+                    track_render_data._ui_color = SCROLLBAR_TRACK_COLOR;
+                    track_render_data._ui_touched_over_color = SCROLLBAR_TRACK_COLOR;
+                    track_render_data._ui_touched_color = SCROLLBAR_TRACK_COLOR;
+                    track_render_data._ui_border_color = 0;
+                    track_render_data._ui_touched_over_border_color = 0;
+                    track_render_data._ui_touched_border_color = 0;
+                    track_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
+                    track_render_data._ui_rotation = 0.0;
+                    track_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
+                    if child_restrict_renderable_area {
+                        track_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
+                    }
 
-                // Render scrollbar thumb
-                let thumb_color = if self._scrollbar_dragging_y || self._scrollbar_hovered_y {
-                    SCROLLBAR_THUMB_ACTIVE_COLOR
-                } else {
-                    SCROLLBAR_THUMB_COLOR
-                };
-                let render_ui_index_thumb = *render_ui_count;
-                *render_ui_count += 1;
-                let thumb_render_data = &mut render_ui_instance_data_list[render_ui_index_thumb as usize];
-                thumb_render_data._ui_render_area = metrics._thumb_area;
-                thumb_render_data._ui_renderable_area = self._renderable_area;
-                thumb_render_data._ui_renderable_area_round = self.get_renderable_area_round();
-                thumb_render_data._ui_renderable_area_border = self.get_renderable_area_border();
-                thumb_render_data._ui_round = SCROLLBAR_ROUND * component_dpi_scale;
-                thumb_render_data._ui_border = 0.0;
-                thumb_render_data._ui_opacity = opacity;
-                thumb_render_data._ui_color = thumb_color;
-                thumb_render_data._ui_touched_over_color = thumb_color;
-                thumb_render_data._ui_touched_color = thumb_color;
-                thumb_render_data._ui_border_color = 0;
-                thumb_render_data._ui_touched_over_border_color = 0;
-                thumb_render_data._ui_touched_border_color = 0;
-                thumb_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
-                thumb_render_data._ui_rotation = 0.0;
-                thumb_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
-                if child_restrict_renderable_area {
-                    thumb_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
+                    // Render scrollbar thumb
+                    let thumb_color = if self._scrollbar_dragging_y || self._scrollbar_hovered_y {
+                        SCROLLBAR_THUMB_ACTIVE_COLOR
+                    } else {
+                        SCROLLBAR_THUMB_COLOR
+                    };
+                    let render_ui_index_thumb = *render_ui_count;
+                    *render_ui_count += 1;
+                    let thumb_render_data = &mut render_ui_instance_data_list[render_ui_index_thumb as usize];
+                    thumb_render_data._ui_render_area = metrics._thumb_area;
+                    thumb_render_data._ui_renderable_area = self._renderable_area;
+                    thumb_render_data._ui_renderable_area_round = self.get_renderable_area_round();
+                    thumb_render_data._ui_renderable_area_border = self.get_renderable_area_border();
+                    thumb_render_data._ui_round = SCROLLBAR_ROUND * component_dpi_scale;
+                    thumb_render_data._ui_border = 0.0;
+                    thumb_render_data._ui_opacity = opacity;
+                    thumb_render_data._ui_color = thumb_color;
+                    thumb_render_data._ui_touched_over_color = thumb_color;
+                    thumb_render_data._ui_touched_color = thumb_color;
+                    thumb_render_data._ui_border_color = 0;
+                    thumb_render_data._ui_touched_over_border_color = 0;
+                    thumb_render_data._ui_touched_border_color = 0;
+                    thumb_render_data._ui_texcoord = Vector4::new(0.0, 0.0, 1.0, 1.0);
+                    thumb_render_data._ui_rotation = 0.0;
+                    thumb_render_data._ui_render_flags = UI_RENDER_FLAG_NONE;
+                    if child_restrict_renderable_area {
+                        thumb_render_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
+                    }
                 }
             }
         }
@@ -2993,15 +3006,26 @@ impl<'a> UIComponentInstance<'a> {
             self._changed_render_data = true;
         }
 
-        let mut child_index: isize = self._children.len() as isize - 1;
-        while 0 <= child_index {
-            if (child_index as usize) < self._children.len() {
-                // Keep an owning Rc alive for the child widget during callback dispatch so self-clearing
-                // callbacks (e.g., radial menu rebuilds) cannot deallocate `child_ui_instance` mid-frame.
-                let _child_guard = self
-                    ._owner_widget
-                    .and_then(|owner_ptr| ptr_as_ref(owner_ptr)._widgets.get(child_index as usize).cloned());
-                let child_ui_instance = ptr_as_mut(self._children[child_index as usize]);
+        if !self._children.is_empty() {
+            // Snapshot children in front-to-back order with strong Rc guards so callbacks that
+            // clear or rebuild `_children` cannot UAF, double-dispatch shifted siblings, or fire
+            // the same frame's click onto newly added widgets.
+            let owner_widgets = self._owner_widget.map(|owner_ptr| &ptr_as_ref(owner_ptr)._widgets);
+            let child_snapshot: Vec<(*mut UIComponentInstance<'a>, Option<Rc<WidgetDefault<'a>>>)> = self
+                ._children
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, &child_ptr)| {
+                    let child_guard = owner_widgets.and_then(|widgets| widgets.get(index).cloned());
+                    (child_ptr as *mut UIComponentInstance<'a>, child_guard)
+                })
+                .collect();
+            for (child_ptr, _child_guard) in child_snapshot {
+                if !self._children.iter().any(|&c| std::ptr::addr_eq(c, child_ptr)) {
+                    continue;
+                }
+                let child_ui_instance = ptr_as_mut(child_ptr);
                 child_ui_instance.recursive_touch_event(
                     delta_time,
                     dpi_scale,
@@ -3015,11 +3039,7 @@ impl<'a> UIComponentInstance<'a> {
                     wheel_scroll_consumed,
                     gamepad_scroll_consumed,
                 );
-            } else {
-                child_index = (self._children.len() as isize) - 1;
-                continue;
             }
-            child_index -= 1;
         }
 
         if scrollbar_consumed {
@@ -3224,6 +3244,19 @@ impl<'a> WidgetDefault<'a> {
         self._ui_component._children.clear();
         self._ui_component.set_changed_child_layout(true);
         self._ui_component.set_changed_layout(true);
+    }
+}
+
+impl<'a> Drop for WidgetDefault<'a> {
+    fn drop(&mut self) {
+        // Detach all direct children so externally held child Rc handles never retain dangling parent pointers.
+        for child_widget in self._widgets.iter() {
+            let child_mut = ptr_as_mut(child_widget.as_ref());
+            if child_mut._parent.is_some_and(|parent| std::ptr::addr_eq(parent, self)) {
+                child_mut.clear_parent();
+            }
+        }
+        self._ui_component._children.clear();
     }
 }
 
@@ -4297,5 +4330,104 @@ mod tests {
         );
         assert!(wheel_consumed);
         assert!(bg_scroll.get_ui_component().get_scroll_pos_y() > 0.0);
+    }
+
+    #[test]
+    fn test_dropping_parent_widget_clears_child_parent_pointer() {
+        let parent = WidgetDefault::create_widget("parent");
+        let child = WidgetDefault::create_widget("child");
+        ptr_as_mut(parent.as_ref()).add_widget(&child);
+        assert!(child.has_parent());
+        assert!(!child.get_ui_component()._parent.is_null());
+
+        drop(parent);
+
+        assert!(!child.has_parent());
+        assert!(child.get_ui_component()._parent.is_null());
+    }
+
+    #[test]
+    fn test_touch_callback_rebuilding_children_does_not_dispatch_to_new_children() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RebuildState<'a> {
+            _parent: *mut WidgetDefault<'a>,
+            _old_hits: AtomicUsize,
+            _new_hits: AtomicUsize,
+        }
+
+        fn on_new_child_touch_down(_ui: &UIComponentInstance, _pos: &Vector2<f32>, _delta: &Vector2<f32>) -> bool {
+            let state = ptr_as_ref(_ui.get_user_data() as *const RebuildState);
+            state._new_hits.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        fn on_old_child_touch_down(ui: &UIComponentInstance, _pos: &Vector2<f32>, _delta: &Vector2<f32>) -> bool {
+            let state_ptr = ui.get_user_data() as *const RebuildState;
+            let state = ptr_as_ref(state_ptr);
+            state._old_hits.fetch_add(1, Ordering::SeqCst);
+            let parent = ptr_as_mut(state._parent);
+            parent.clear_widgets();
+
+            let spawned = WidgetDefault::create_widget("spawned_child");
+            let spawned_ui = ptr_as_mut(spawned.as_ref()).get_ui_component_mut();
+            spawned_ui._ui_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            spawned_ui._render_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            spawned_ui._contents_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            spawned_ui._renderable_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            spawned_ui.set_touchable(true);
+            spawned_ui.set_user_data(state_ptr as *const c_void);
+            spawned_ui.set_callback_touch_down(Some(Box::new(on_new_child_touch_down as CallbackTouchEvent)));
+            parent.add_widget(&spawned);
+            true
+        }
+
+        let parent = WidgetDefault::create_widget("parent");
+        let old_child = WidgetDefault::create_widget("old_child");
+        let state = Box::new(RebuildState {
+            _parent: parent.as_ref() as *const WidgetDefault as *mut WidgetDefault,
+            _old_hits: AtomicUsize::new(0),
+            _new_hits: AtomicUsize::new(0),
+        });
+        for w in [&parent, &old_child] {
+            let ui = ptr_as_mut(w.as_ref()).get_ui_component_mut();
+            ui._ui_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            ui._render_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            ui._contents_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+            ui._renderable_area = Vector4::new(0.0, 0.0, 100.0, 100.0);
+        }
+        {
+            let ui = ptr_as_mut(old_child.as_ref()).get_ui_component_mut();
+            ui.set_touchable(true);
+            ui.set_user_data(&*state as *const RebuildState as *const c_void);
+            ui.set_callback_touch_down(Some(Box::new(on_old_child_touch_down as CallbackTouchEvent)));
+        }
+        ptr_as_mut(parent.as_ref()).add_widget(&old_child);
+
+        let mouse_move = crate::core::input::create_mouse_move_data(200, 200);
+        let mut mouse_input = MouseInputData::default();
+        mouse_input._btn_l_pressed = true;
+        mouse_input._btn_l_hold = true;
+        let joystick = JoystickInputData::new_for_test();
+        let mut touch_event = false;
+        let mut wheel_consumed = false;
+        let mut pad_consumed = false;
+        ptr_as_mut(parent.as_ref()).get_ui_component_mut().recursive_touch_event(
+            0.016,
+            1.0,
+            &Vector2::new(50.0, 50.0),
+            &Vector2::zeros(),
+            false,
+            &mouse_move,
+            &mouse_input,
+            &joystick,
+            &mut touch_event,
+            &mut wheel_consumed,
+            &mut pad_consumed,
+        );
+        assert!(touch_event);
+        assert_eq!(state._old_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state._new_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(parent._widgets.len(), 1);
     }
 }

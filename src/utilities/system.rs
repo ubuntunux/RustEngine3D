@@ -103,12 +103,17 @@ pub fn convert_to_bytes<'a, T>(data: *const T) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(data as *mut u8, std::mem::size_of::<T>()) }
 }
 
-pub fn convert_vec<S, D: Copy>(src: Vec<S>) -> Vec<D> {
+pub fn convert_vec<S: Copy, D: Copy>(src: Vec<S>) -> Vec<D> {
     let size_of_src = std::mem::size_of::<S>();
     let size_of_dst = std::mem::size_of::<D>();
     assert!(size_of_dst > 0, "convert_vec destination type must be non-ZST");
 
     let byte_len = src.len() * size_of_src;
+    debug_assert_eq!(
+        byte_len % size_of_dst,
+        0,
+        "convert_vec byte length ({byte_len}) is not divisible by destination element size ({size_of_dst})"
+    );
     let dst_len = byte_len / size_of_dst;
 
     // Fast path only when layout (size and alignment) matches identically so Vec::drop passes a valid Layout.

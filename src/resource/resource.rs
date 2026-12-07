@@ -1070,11 +1070,35 @@ impl<'a> EngineResources<'a> {
         self._model_data_map.insert(model_name, entry);
     }
 
+    pub fn should_include_in_resource_manifest(path: &Path) -> bool {
+        if path.file_name().and_then(|n| n.to_str()) == Some("empty") {
+            return false;
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if matches!(ext, "log" | "meta" | "blend" | "blend1" | "html") {
+                return false;
+            }
+        }
+        let rel = path
+            .strip_prefix(ENGINE_RESOURCE_PATH)
+            .or_else(|_| path.strip_prefix(APPLICATION_RESOURCE_PATH))
+            .unwrap_or(path);
+        if rel == Path::new("resources.txt") {
+            return false;
+        }
+        if rel.starts_with("externals") {
+            return rel.starts_with(AUDIO_DIRECTORY)
+                || rel.starts_with(FONT_SOURCE_DIRECTORY)
+                || rel.starts_with(TEXTURE_SOURCE_DIRECTORY);
+        }
+        true
+    }
+
     pub fn update_resource_list_file(&mut self) {
         log::info!("Updating resources.txt file");
         let resource_list_file_path: PathBuf = PathBuf::from(APPLICATION_RESOURCE_PATH).join("resources.txt");
         let include_extensions: &[&str] = &[];
-        let ignore_extensions: &[&str] = &["log"];
+        let ignore_extensions: &[&str] = &["log", "meta", "blend", "blend1", "html"];
         let mut application_resource_files = walk_directory(
             &Path::new(APPLICATION_RESOURCE_PATH),
             include_extensions,
@@ -1083,14 +1107,11 @@ impl<'a> EngineResources<'a> {
         application_resource_files.sort();
         let mut write_file = File::create(&resource_list_file_path).expect("Failed to create file");
         for file_path in application_resource_files {
-            if let Some(filename) = file_path.file_name() {
-                if "empty" == filename {
-                    continue;
-                }
+            if resource_list_file_path == file_path || !Self::should_include_in_resource_manifest(&file_path) {
+                continue;
             }
-
-            if resource_list_file_path != file_path {
-                write_file.write_all(format!("{}\n", file_path.to_str().unwrap()).as_bytes()).expect("Failed to write");
+            if let Some(path_str) = file_path.to_str() {
+                write_file.write_all(format!("{path_str}\n").as_bytes()).expect("Failed to write");
             }
         }
         self.load_resource_list();
@@ -4361,5 +4382,46 @@ mod tests {
             Path::new("resources/textures/characters/aru.dds"),
             &engine_rel_paths
         ));
+    }
+
+    #[test]
+    fn test_should_include_in_resource_manifest_filters_authoring_and_meta() {
+        assert!(EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/models/characters/aru.model"
+        )));
+        assert!(EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/sounds/footstep.wav"
+        )));
+        assert!(EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/fonts/D2Coding-Regular.ttf"
+        )));
+        assert!(EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/textures/ui/emoji/heart.png"
+        )));
+        assert!(EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/engine_resources/externals/fonts/Pretendard-Regular.ttf"
+        )));
+
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/models/characters/aru.model.meta"
+        )));
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/meshes/characters/aru.blend"
+        )));
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/asset_tags.json"
+        )));
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/asset_catalog.html"
+        )));
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/externals/source_assets/ref.png"
+        )));
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/resources.txt"
+        )));
+        assert!(!EngineResources::should_include_in_resource_manifest(Path::new(
+            "resources/textures/empty"
+        )));
     }
 }

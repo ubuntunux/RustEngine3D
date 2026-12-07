@@ -954,6 +954,29 @@ impl<'a> SceneManager<'a> {
         true
     }
 
+    pub fn compare_render_element_sort_order(
+        is_translucent_a: bool,
+        camera_distance_sq_a: f32,
+        material_ptr_a: usize,
+        mesh_ptr_a: usize,
+        geometry_ptr_a: usize,
+        is_translucent_b: bool,
+        camera_distance_sq_b: f32,
+        material_ptr_b: usize,
+        mesh_ptr_b: usize,
+        geometry_ptr_b: usize,
+    ) -> std::cmp::Ordering {
+        is_translucent_a.cmp(&is_translucent_b).then_with(|| {
+            if is_translucent_a {
+                camera_distance_sq_b.total_cmp(&camera_distance_sq_a).then_with(|| {
+                    (material_ptr_a, mesh_ptr_a, geometry_ptr_a).cmp(&(material_ptr_b, mesh_ptr_b, geometry_ptr_b))
+                })
+            } else {
+                (material_ptr_a, mesh_ptr_a, geometry_ptr_a).cmp(&(material_ptr_b, mesh_ptr_b, geometry_ptr_b))
+            }
+        })
+    }
+
     pub fn gather_render_elements(
         render_object_type: RenderObjectType,
         camera: &CameraObjectData,
@@ -984,8 +1007,9 @@ impl<'a> SceneManager<'a> {
             let render_object_data = ptr_as_ref(render_object_refcell.as_ptr());
 
             let to_geometry = &render_object_data._bounding_box._center - camera.get_camera_position();
+            let camera_distance_sq = to_geometry.dot(&to_geometry);
             let is_distance_culled = render_object_data._is_render_height_map == false
-                && render_object_data._bounding_box._radius * DISTANCE_CULL_FACTOR <= to_geometry.dot(&to_geometry);
+                && render_object_data._bounding_box._radius * DISTANCE_CULL_FACTOR <= camera_distance_sq;
 
             let is_render_camera = render_object_data.is_visible()
                 && render_object_data._is_render_camera
@@ -1064,6 +1088,7 @@ impl<'a> SceneManager<'a> {
                                 && (in_shadow_point_light || is_distance_culled == false),
                             _is_render_height_map: is_render_height_map,
                             _is_translucent: is_translucent,
+                            _camera_distance_sq: camera_distance_sq,
                             _geometry_index: geometry_index,
                             _geometry_data: mesh_data.get_geometry_data(geometry_index).clone(),
                             _material_instance_data: render_object_data
@@ -1132,13 +1157,20 @@ impl<'a> SceneManager<'a> {
             *height_map_bounding_box = BoundingBox::create_bounding_box(&bound_min, &bound_max);
         }
 
-        // sort render element info list by translucency & material instance first (maximizes pipeline & render-pass batching), then mesh/geometry
-        render_element_info_list.sort_by_key(|info: &RenderElementInfo<'a>| {
-            (
-                info._is_translucent,
-                info._material_instance_data.as_ptr() as usize,
-                info._mesh_data.as_ptr() as usize,
-                info._geometry_data.as_ptr() as usize,
+        // Opaque elements sort by material/mesh/geometry to maximize batching;
+        // translucent elements sort back-to-front by camera distance so alpha blending composites cleanly.
+        render_element_info_list.sort_by(|a: &RenderElementInfo<'a>, b: &RenderElementInfo<'a>| {
+            SceneManager::compare_render_element_sort_order(
+                a._is_translucent,
+                a._camera_distance_sq,
+                a._material_instance_data.as_ptr() as usize,
+                a._mesh_data.as_ptr() as usize,
+                a._geometry_data.as_ptr() as usize,
+                b._is_translucent,
+                b._camera_distance_sq,
+                b._material_instance_data.as_ptr() as usize,
+                b._mesh_data.as_ptr() as usize,
+                b._geometry_data.as_ptr() as usize,
             )
         });
 
@@ -1955,5 +1987,31 @@ mod tests {
         assert_eq!(total, MAX_POINT_LIGHTS as i32);
         assert_eq!(shadow, 1);
         assert_eq!(out_lights._point_light_data[0]._light_position.x, 999.0);
+    }
+
+    #[test]
+    fn test_compare_render_element_sort_order_opaque_batched_translucent_back_to_front() {
+        let mut items = vec![
+            // (label, is_translucent, dist_sq, mat, mesh, geom)
+            ("translucent_near", true, 10.0f32, 1usize, 1usize, 1usize),
+            ("opaque_mat2", false, 5.0, 2, 1, 1),
+            ("translucent_far", true, 90.0, 2, 1, 1),
+            ("opaque_mat1", false, 100.0, 1, 1, 1),
+            ("translucent_mid", true, 40.0, 1, 2, 1),
+        ];
+        items.sort_by(|a, b| {
+            SceneManager::compare_render_element_sort_order(a.1, a.2, a.3, a.4, a.5, b.1, b.2, b.3, b.4, b.5)
+        });
+        let order: Vec<&str> = items.iter().map(|i| i.0).collect();
+        assert_eq!(
+            order,
+            vec![
+                "opaque_mat1",
+                "opaque_mat2",
+                "translucent_far",
+                "translucent_mid",
+                "translucent_near",
+            ]
+        );
     }
 }
