@@ -28,6 +28,8 @@ pub struct KeyboardInputData {
     pub _modifier_keys_control: bool,
     pub _modifier_keys_alt: bool,
     pub _modifier_keys_super: bool,
+    pub _typed_text: String,
+    pub _repeated_keys: Vec<KeyCode>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +114,8 @@ pub fn create_keyboard_input_data() -> Box<KeyboardInputData> {
         _modifier_keys_control: false,
         _modifier_keys_alt: false,
         _modifier_keys_super: false,
+        _typed_text: String::new(),
+        _repeated_keys: Vec::new(),
     })
 }
 
@@ -318,6 +322,32 @@ impl KeyboardInputData {
 
     pub fn clear_key_pressed(&mut self) {
         self._key_pressed_map.clear();
+        self._typed_text.clear();
+        self._repeated_keys.clear();
+    }
+
+    pub fn push_typed_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self._typed_text.push(ch);
+            }
+        }
+    }
+
+    pub fn get_typed_text(&self) -> &str {
+        self._typed_text.as_str()
+    }
+
+    pub fn push_repeated_key(&mut self, key: KeyCode) {
+        self._repeated_keys.push(key);
+    }
+
+    pub fn get_repeated_keys(&self) -> &[KeyCode] {
+        self._repeated_keys.as_slice()
+    }
+
+    pub fn is_key_pressed_or_repeated(&self, key: KeyCode) -> bool {
+        self.get_key_pressed(key) || self._repeated_keys.contains(&key)
     }
 
     pub fn get_key_released(&self, key: KeyCode) -> bool {

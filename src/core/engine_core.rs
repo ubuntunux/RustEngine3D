@@ -1754,6 +1754,14 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
                         engine_core.update_keyboard_input(raw_key.physical_key, raw_key.state);
                         engine_core.set_keyboard_input_mode(true);
                     }
+                    if raw_key.state == winit::event::ElementState::Pressed {
+                        if let winit::keyboard::PhysicalKey::Code(key) = raw_key.physical_key {
+                            engine_core._keyboard_input_data.push_repeated_key(key);
+                        }
+                        if let Some(text) = raw_key.text.as_deref() {
+                            engine_core._keyboard_input_data.push_typed_text(text);
+                        }
+                    }
                 }
 
                 // Global CPU/GPU profiler shortcuts (F3: toggle HUD, F4: dump full timings to log)
@@ -1776,51 +1784,6 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
                             }
                         }
                         _ => {}
-                    }
-                }
-
-                // exit
-                if engine_core._is_grab_mode == false {
-                    if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit1) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderSSR)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit2) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderOcean)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit3) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderAtmosphere)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit4) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderSky)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit5) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderShadow)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit6) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderSSAO)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit7) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderSSGI)
-                    } else if engine_core._keyboard_input_data.get_key_pressed(KeyCode::Digit8) {
-                        engine_core
-                            ._renderer_context
-                            .get_renderer_data_mut()
-                            .toggle_render_option(RenderOption::RenderHalfLambert)
                     }
                 }
             }
