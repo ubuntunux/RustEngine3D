@@ -2132,7 +2132,7 @@ impl<'a> RendererData<'a> {
                 command_buffer,
                 swapchain_index,
                 renderer_context.get_shader_buffer_data_from_str("BoundBoxInstanceDataBuffer"),
-                &bound_box_matrices,
+                &bound_box_matrices[..instance_count as usize],
             );
 
             // render

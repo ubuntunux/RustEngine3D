@@ -195,7 +195,14 @@ pub fn destroy_buffer_data(device: &Device, buffer_data: &BufferData) {
 pub fn upload_buffer_data<T: Copy>(device: &Device, buffer_data: &BufferData, upload_data: &[T]) {
     unsafe {
         let upload_data_size = mem::size_of::<T>() as u64 * upload_data.len() as u64;
-        assert!(upload_data_size <= buffer_data._buffer_memory_requirements.size);
+        assert!(
+            upload_data_size <= buffer_data._buffer_memory_requirements.size,
+            "upload_buffer_data overflow: upload_data_size={} > buffer_capacity={} (len={}, stride={})",
+            upload_data_size,
+            buffer_data._buffer_memory_requirements.size,
+            upload_data.len(),
+            mem::size_of::<T>(),
+        );
         let buffer_ptr = device
             .map_memory(
                 buffer_data._buffer_memory,

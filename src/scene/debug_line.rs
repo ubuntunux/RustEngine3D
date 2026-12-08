@@ -151,8 +151,15 @@ impl DebugLineManager {
         }
     }
 
+    pub fn clear_debug_lines(&mut self) {
+        self._debug_line_instance_data_list.clear();
+    }
+
     // screen size coordinate
     pub fn add_debug_line_2d(&mut self, position0: &Vector2<f32>, position1: &Vector2<f32>, color: u32) {
+        if self._debug_line_instance_data_list.len() >= constants::MAX_DEBUG_LINE_INSTANCE_COUNT {
+            return;
+        }
         self._debug_line_instance_data_list.push(DebugLineInstanceData {
             _positions0: Vector3::new(position0.x, position0.y, 0.0),
             _color: color,
@@ -162,6 +169,9 @@ impl DebugLineManager {
     }
 
     pub fn add_debug_line_3d(&mut self, position0: &Vector3<f32>, position1: &Vector3<f32>, color: u32) {
+        if self._debug_line_instance_data_list.len() >= constants::MAX_DEBUG_LINE_INSTANCE_COUNT {
+            return;
+        }
         self._debug_line_instance_data_list.push(DebugLineInstanceData {
             _positions0: position0.clone(),
             _color: color,
@@ -193,14 +203,14 @@ impl DebugLineManager {
             let pipeline_binding_data = material_instance_data.get_default_pipeline_binding_data();
             let render_debug_line_descriptor_sets = Some(&pipeline_binding_data._descriptor_sets);
 
-            // upload storage buffer
+            // upload storage buffer (always clamp slice to GPU buffer capacity)
             let debug_line_count =
-                constants::MAX_DEBUG_LINE_INSTANCE_COUNT.min(self._debug_line_instance_data_list.len()) as u32;
+                constants::MAX_DEBUG_LINE_INSTANCE_COUNT.min(self._debug_line_instance_data_list.len());
             renderer_context.upload_shader_buffer_data_list(
                 command_buffer,
                 swapchain_index,
                 renderer_context.get_shader_buffer_data_from_str("DebugLineInstanceDataBuffer"),
-                &self._debug_line_instance_data_list,
+                &self._debug_line_instance_data_list[..debug_line_count],
             );
             self._debug_line_instance_data_list.clear();
 
@@ -211,13 +221,37 @@ impl DebugLineManager {
                 pipeline_binding_data,
                 &self._debug_line_geometry_data,
                 &[],
-                debug_line_count,
+                debug_line_count as u32,
                 None,
                 render_debug_line_descriptor_sets,
                 None,
             );
+        } else {
+            self._debug_line_instance_data_list.clear();
         }
     }
 
     pub fn update_debug_line(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_debug_line_manager_caps_at_max_instance_count_and_clears() {
+        let mut mgr = DebugLineManager::create_debug_line_manager();
+        let p0 = Vector3::zeros();
+        let p1 = Vector3::new(1.0, 0.0, 0.0);
+        let color = get_color32(255, 0, 0, 255);
+        for _ in 0..(constants::MAX_DEBUG_LINE_INSTANCE_COUNT + 100) {
+            mgr.add_debug_line_3d(&p0, &p1, color);
+        }
+        assert_eq!(
+            mgr._debug_line_instance_data_list.len(),
+            constants::MAX_DEBUG_LINE_INSTANCE_COUNT
+        );
+        mgr.clear_debug_lines();
+        assert!(mgr._debug_line_instance_data_list.is_empty());
+    }
 }
