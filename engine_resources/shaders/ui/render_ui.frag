@@ -130,7 +130,8 @@ void main()
     if(check_flags_any(UI_RENDER_FLAG_RENDER_TEXT, ui_render_data._ui_render_flags))
     {
         vec4 font_texture_color = textureLod(sampler2D(texture_font, g_samplers[SAMPLER_LINEAR_CLAMP]), vs_output._texcoord, 0.0);
-        float opacity = distance_field_font_opacity(font_texture_color);
+        float coverage = font_texture_color.r * font_texture_color.a;
+        float opacity = font_perceptual_alpha(coverage, color.rgb);
         color.w *= opacity;
     }
     else

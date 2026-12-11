@@ -85,6 +85,7 @@ use crate::renderer::push_constants::{PushConstant, PushConstantName, PushConsta
 use crate::renderer::renderer_context::RendererContext;
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::camera::CameraObjectData;
+use crate::scene::dynamic_font_atlas::DynamicFontAtlas;
 use crate::scene::font::FontData;
 use crate::scene::material_instance::{MaterialInstanceData, PipelineBindingData};
 use crate::scene::transform_object::TransformObjectData;
@@ -303,6 +304,7 @@ pub struct UIComponentInstance<'a> {
     pub _required_contents_size: Vector2<f32>, // required size of text_contents_size and sum of uisize of children
     pub _required_contents_size_hint: Vector2<f32>,
     pub _text_counts: Vec<usize>,       // text column count, text row count
+    pub _text_line_widths: Vec<f32>,    // exact pixel width per wrapped line (dynamic raster fonts)
     pub _render_area: Vector4<f32>,     // border + _ui_component_data._size
     pub _renderable_area: Vector4<f32>, // inherit _render_area
     pub _parent_renderable_area: Vector4<f32>,
@@ -569,6 +571,7 @@ impl<'a> Default for UIComponentInstance<'a> {
             _text: String::new(),
             _original_text: String::new(),
             _text_counts: Vec::new(),
+            _text_line_widths: Vec::new(),
             _render_text_count: 0,
             _callback_touch_down: None,
             _callback_touch_move: None,
@@ -1620,8 +1623,33 @@ impl<'a> UIComponentInstance<'a> {
         FontData::is_fullwidth(ch)
     }
 
+    fn measure_raster_str_width(font_data: &FontData, text: &str, px_size: u16, space_advance: f32) -> f32 {
+        let mut width = 0.0f32;
+        let mut prev_ch: Option<char> = None;
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            } else if ch == '\t' {
+                width += space_advance * 4.0;
+                prev_ch = None;
+            } else if ch == ' ' {
+                width += space_advance;
+                prev_ch = Some(' ');
+            } else {
+                if let Some(prev) = prev_ch {
+                    width += font_data.get_kerning(prev, ch, px_size);
+                }
+                let adv = font_data.get_raster_glyph_metric(ch, px_size).map(|m| m._advance_x).unwrap_or(space_advance);
+                width += adv;
+                prev_ch = Some(ch);
+            }
+        }
+        width
+    }
+
     pub fn compute_text_contents_size(&mut self, font_data: &FontData, dpi_scale: f32) -> Vector2<f32> {
         self._text_counts.clear();
+        self._text_line_widths.clear();
 
         if false == self._text.is_empty() {
             let source_text = if self._original_text.is_empty() {
@@ -1630,14 +1658,193 @@ impl<'a> UIComponentInstance<'a> {
                 self._original_text.clone()
             };
 
-            font_data.ensure_glyphs(&source_text);
-
             let font_scale = if self._enable_dpi_scale {
                 get_global_font_scale()
             } else {
                 1.0
             };
             let is_cjk_font = font_data.is_cjk_font();
+
+            // Dynamic Pixel-Exact Hinted Raster Font Path (true proportional metrics + kerning)
+            if font_data.is_dynamic() {
+                let em_scale = self.get_font_size() * dpi_scale * font_scale * UI_RENDER_FONT_PADDING_RATIO;
+                let px_size = DynamicFontAtlas::quantize_pixel_size(em_scale);
+                font_data.ensure_glyphs_at_size(&source_text, px_size);
+
+                let line_metrics = font_data.get_line_metrics(px_size);
+                let space_advance = font_data
+                    .get_raster_glyph_metric(' ', px_size)
+                    .map(|m| m._advance_x)
+                    .unwrap_or(px_size as f32 * 0.5);
+
+                if self.get_wrap() && self.has_parent() {
+                    let parent = self.get_parent();
+                    if !parent.get_expandable_x() {
+                        let parent_real_width = parent._contents_area.z - parent._contents_area.x;
+                        let mut parent_content_size_x = if parent_real_width > 0.0 {
+                            parent_real_width
+                        } else if parent._contents_area_size.x > 0.0 {
+                            parent._contents_area_size.x
+                        } else if parent._base_contents_area_size.x > 0.0 {
+                            parent._base_contents_area_size.x
+                        } else {
+                            parent._required_contents_size.x
+                        };
+
+                        if parent_real_width > 0.0 && parent_real_width < parent_content_size_x {
+                            parent_content_size_x = parent_real_width;
+                        }
+
+                        let self_real_width = self._contents_area.z - self._contents_area.x;
+                        let available_width = if self._base_contents_area_size.x > 0.0
+                            && self._base_contents_area_size.x <= parent_content_size_x
+                        {
+                            self._base_contents_area_size.x
+                        } else if self_real_width > 0.0 && self_real_width < parent_content_size_x {
+                            self_real_width
+                        } else if self._contents_area_size.x > 0.0 && self._contents_area_size.x < parent_content_size_x
+                        {
+                            self._contents_area_size.x
+                        } else {
+                            parent_content_size_x - (self._spaces.x + self._spaces.z)
+                        };
+
+                        let max_width = available_width.max(0.0);
+                        if max_width > 0.0 {
+                            let mut needs_wrap = false;
+                            for line in source_text.split('\n') {
+                                if Self::measure_raster_str_width(font_data, line, px_size, space_advance) > max_width {
+                                    needs_wrap = true;
+                                    break;
+                                }
+                            }
+
+                            if needs_wrap {
+                                let mut new_lines = Vec::new();
+                                for line in source_text.split('\n') {
+                                    let mut cur_line = String::new();
+                                    let mut cur_w = 0.0f32;
+                                    let words: Vec<&str> = line.split(' ').collect();
+
+                                    for (i, word) in words.iter().enumerate() {
+                                        if word.is_empty() {
+                                            if i > 0 && cur_w + space_advance <= max_width {
+                                                cur_line.push(' ');
+                                                cur_w += space_advance;
+                                            }
+                                            continue;
+                                        }
+
+                                        let word_w =
+                                            Self::measure_raster_str_width(font_data, word, px_size, space_advance);
+                                        let space_w = if cur_line.is_empty() { 0.0 } else { space_advance };
+
+                                        if cur_w + space_w + word_w <= max_width {
+                                            if !cur_line.is_empty() {
+                                                cur_line.push(' ');
+                                                cur_w += space_advance;
+                                            }
+                                            cur_line.push_str(word);
+                                            cur_w += word_w;
+                                        } else {
+                                            if !cur_line.is_empty() {
+                                                new_lines.push(cur_line);
+                                                cur_line = String::new();
+                                                cur_w = 0.0;
+                                            }
+
+                                            if word_w > max_width {
+                                                let mut prev_ch: Option<char> = None;
+                                                for ch in word.chars() {
+                                                    let kern = prev_ch
+                                                        .map(|p| font_data.get_kerning(p, ch, px_size))
+                                                        .unwrap_or(0.0);
+                                                    let ch_w = font_data
+                                                        .get_raster_glyph_metric(ch, px_size)
+                                                        .map(|m| m._advance_x)
+                                                        .unwrap_or(space_advance);
+                                                    if cur_w + kern + ch_w > max_width && !cur_line.is_empty() {
+                                                        new_lines.push(cur_line);
+                                                        cur_line = String::new();
+                                                        cur_w = 0.0;
+                                                        prev_ch = None;
+                                                    }
+                                                    let eff_kern = prev_ch
+                                                        .map(|p| font_data.get_kerning(p, ch, px_size))
+                                                        .unwrap_or(0.0);
+                                                    cur_line.push(ch);
+                                                    cur_w += eff_kern + ch_w;
+                                                    prev_ch = Some(ch);
+                                                }
+                                            } else {
+                                                cur_line.push_str(word);
+                                                cur_w = word_w;
+                                            }
+                                        }
+                                    }
+
+                                    if !cur_line.is_empty() {
+                                        new_lines.push(cur_line);
+                                    } else if line.is_empty() {
+                                        new_lines.push(String::new());
+                                    }
+                                }
+                                self._text = new_lines.join("\n");
+                            } else {
+                                self._text = source_text;
+                            }
+                        }
+                    }
+                }
+
+                let mut column_count: usize = 0;
+                let mut line_width: f32 = 0.0;
+                let mut max_line_width: f32 = 0.0;
+                let mut row_count: usize = 0;
+                let mut prev_ch: Option<char> = None;
+
+                for ch in self._text.chars() {
+                    if '\n' == ch {
+                        self._text_counts.push(column_count);
+                        self._text_line_widths.push(line_width);
+                        max_line_width = max_line_width.max(line_width);
+                        column_count = 0;
+                        line_width = 0.0;
+                        row_count += 1;
+                        prev_ch = None;
+                    } else if '\r' == ch {
+                        continue;
+                    } else if '\t' == ch {
+                        column_count += 4;
+                        line_width += space_advance * 4.0;
+                        prev_ch = None;
+                    } else if ' ' == ch {
+                        column_count += 1;
+                        line_width += space_advance;
+                        prev_ch = Some(' ');
+                    } else {
+                        if let Some(prev) = prev_ch {
+                            line_width += font_data.get_kerning(prev, ch, px_size);
+                        }
+                        let adv = font_data
+                            .get_raster_glyph_metric(ch, px_size)
+                            .map(|m| m._advance_x)
+                            .unwrap_or(space_advance);
+                        line_width += adv;
+                        column_count += if is_cjk_font && Self::is_fullwidth(ch) { 2 } else { 1 };
+                        prev_ch = Some(ch);
+                    }
+                }
+
+                self._text_counts.push(column_count);
+                self._text_line_widths.push(line_width);
+                max_line_width = max_line_width.max(line_width);
+                row_count += 1;
+
+                return Vector2::new(max_line_width.ceil(), row_count as f32 * line_metrics._line_height);
+            }
+
+            font_data.ensure_glyphs(&source_text);
             let (char_step_x, font_size_y) = if font_data.has_glyph_metrics() {
                 let em_scale = self.get_font_size() * dpi_scale * font_scale * UI_RENDER_FONT_PADDING_RATIO;
                 let step_x = if is_cjk_font {
@@ -1831,15 +2038,161 @@ impl<'a> UIComponentInstance<'a> {
             return;
         }
 
-        font_data.ensure_glyphs(&self._text);
-
-        let count_of_side: u32 = font_data._count_of_side;
-        let inv_count_of_side: f32 = 1.0 / font_data._count_of_side as f32;
         let font_scale = if self._enable_dpi_scale {
             get_global_font_scale()
         } else {
             1.0
         };
+
+        // Dynamic Pixel-Exact Hinted Raster Font Path
+        if font_data.is_dynamic() {
+            let em_scale = self.get_font_size() * dpi_scale * font_scale * UI_RENDER_FONT_PADDING_RATIO;
+            let px_size = DynamicFontAtlas::quantize_pixel_size(em_scale);
+            font_data.ensure_glyphs_at_size(&self._text, px_size);
+
+            let line_metrics = font_data.get_line_metrics(px_size);
+            let space_advance =
+                font_data.get_raster_glyph_metric(' ', px_size).map(|m| m._advance_x).unwrap_or(px_size as f32 * 0.5);
+
+            if self._text_line_widths.is_empty() {
+                for line in self._text.split('\n') {
+                    self._text_line_widths.push(Self::measure_raster_str_width(
+                        font_data,
+                        line,
+                        px_size,
+                        space_advance,
+                    ));
+                }
+            }
+
+            let text_renderable_area = Vector4::new(
+                self._contents_area.x.max(self._renderable_area.x),
+                self._contents_area.y.max(self._renderable_area.y),
+                self._contents_area.z.min(self._renderable_area.z),
+                self._contents_area.w.min(self._renderable_area.w),
+            );
+
+            let get_line_start_x = |halign: HorizontalAlign, area_w: f32, area_x: f32, line_w: f32| -> f32 {
+                match halign {
+                    HorizontalAlign::LEFT => area_x.round(),
+                    HorizontalAlign::CENTER => (area_x + (area_w - line_w) * 0.5).round(),
+                    HorizontalAlign::RIGHT => (area_x + area_w - line_w).round(),
+                }
+            };
+
+            let row_count = self._text_line_widths.len().max(1);
+            let text_render_size_y = row_count as f32 * line_metrics._line_height;
+            let text_render_area_y: f32 = match self.get_valign() {
+                VerticalAlign::TOP => self._contents_area.y.round(),
+                VerticalAlign::CENTER => {
+                    (self._contents_area.y + (self._contents_area_size.y - text_render_size_y) * 0.5).round()
+                }
+                VerticalAlign::BOTTOM => {
+                    (self._contents_area.y + self._contents_area_size.y - text_render_size_y).round()
+                }
+            };
+
+            let mut row: usize = 0;
+            let mut cursor_x = get_line_start_x(
+                self.get_halign(),
+                self._contents_area_size.x,
+                self._contents_area.x,
+                *self._text_line_widths.get(0).unwrap_or(&0.0),
+            );
+            let mut prev_ch: Option<char> = None;
+            self._render_text_count = 0;
+            let mut ui_render_area: Vector4<f32> = Vector4::zeros();
+
+            for ch in self._text.chars() {
+                if '\n' == ch {
+                    row += 1;
+                    cursor_x = get_line_start_x(
+                        self.get_halign(),
+                        self._contents_area_size.x,
+                        self._contents_area.x,
+                        *self._text_line_widths.get(row).unwrap_or(&0.0),
+                    );
+                    prev_ch = None;
+                } else if '\r' == ch {
+                    continue;
+                } else if '\t' == ch {
+                    cursor_x += space_advance * 4.0;
+                    prev_ch = None;
+                } else if ' ' == ch {
+                    cursor_x += space_advance;
+                    prev_ch = Some(' ');
+                } else {
+                    if let Some(prev) = prev_ch {
+                        cursor_x += font_data.get_kerning(prev, ch, px_size);
+                    }
+                    if let Some(metric) = font_data.get_raster_glyph_metric(ch, px_size) {
+                        if metric._pixel_width > 0.0 && metric._pixel_height > 0.0 {
+                            let pen_x = cursor_x.round();
+                            let baseline_y = (text_render_area_y
+                                + row as f32 * line_metrics._line_height
+                                + line_metrics._baseline_offset)
+                                .round();
+                            ui_render_area.x = pen_x + metric._placement_left;
+                            ui_render_area.y = baseline_y - metric._placement_top;
+                            ui_render_area.z = ui_render_area.x + metric._pixel_width;
+                            ui_render_area.w = ui_render_area.y + metric._pixel_height;
+
+                            if self._contents_area.x < ui_render_area.z
+                                && self._contents_area.y < ui_render_area.w
+                                && ui_render_area.x < self._contents_area.z
+                                && ui_render_area.y < self._contents_area.w
+                            {
+                                if (render_ui_index as usize) >= render_ui_instance_data_list.len() {
+                                    return;
+                                }
+                                let render_ui_instance_data =
+                                    &mut render_ui_instance_data_list[render_ui_index as usize];
+                                render_ui_instance_data._ui_texcoord.x = metric._uv_min.x;
+                                render_ui_instance_data._ui_texcoord.y = metric._uv_min.y;
+                                render_ui_instance_data._ui_texcoord.z = metric._uv_max.x;
+                                render_ui_instance_data._ui_texcoord.w = metric._uv_max.y;
+                                render_ui_instance_data._ui_render_area = ui_render_area;
+                                render_ui_instance_data._ui_renderable_area.clone_from(&text_renderable_area);
+                                render_ui_instance_data._ui_renderable_area_round = self.get_renderable_area_round();
+                                render_ui_instance_data._ui_renderable_area_border = self.get_renderable_area_border();
+                                render_ui_instance_data._ui_color = self.get_font_color();
+                                render_ui_instance_data._ui_touched_over_color = self.get_font_color();
+                                render_ui_instance_data._ui_touched_color = self.get_font_color();
+                                render_ui_instance_data._ui_round = 0.0;
+                                render_ui_instance_data._ui_border = 0.0;
+                                render_ui_instance_data._ui_border_color = 0;
+                                render_ui_instance_data._ui_touched_over_border_color = 0;
+                                render_ui_instance_data._ui_touched_border_color = 0;
+                                render_ui_instance_data._ui_opacity = opacity;
+                                render_ui_instance_data._ui_rotation = 0.0;
+                                render_ui_instance_data._ui_render_flags = UI_RENDER_FLAG_RENDER_TEXT;
+                                if self._touched {
+                                    render_ui_instance_data._ui_render_flags |= UI_RENDER_FLAG_TOUCHED;
+                                } else if self._touched_over {
+                                    render_ui_instance_data._ui_render_flags |= UI_RENDER_FLAG_TOUCHED_OVER;
+                                }
+                                if restrict_renderable_area {
+                                    render_ui_instance_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
+                                }
+
+                                render_ui_index += 1;
+                                self._render_text_count += 1;
+                            }
+                        }
+                        cursor_x += metric._advance_x;
+                    } else {
+                        cursor_x += space_advance;
+                    }
+                    prev_ch = Some(ch);
+                }
+            }
+            return;
+        }
+
+        font_data.ensure_glyphs(&self._text);
+
+        let count_of_side: u32 = font_data._count_of_side;
+        let inv_count_of_side: f32 = 1.0 / font_data._count_of_side as f32;
         let is_cjk_font = font_data.is_cjk_font();
         let has_metrics = font_data.has_glyph_metrics();
         let (char_step_x, font_size_y) = if has_metrics {
@@ -3774,6 +4127,7 @@ impl<'a> UIManager<'a> {
 
         // collect_ui_render_data
         let font_data = self._font_data.borrow();
+        let atlas_gen_before = font_data.get_atlas_generation();
         let need_to_collect_render_data: bool = false;
         let opacity: f32 = 1.0;
         let mut render_ui_count: u32 = 0;
@@ -3795,6 +4149,27 @@ impl<'a> UIManager<'a> {
             self._dpi_scale,
             restrict_renderable_area,
         );
+
+        // If the dynamic font atlas overflowed and reset mid-collection, re-collect once so all UVs are fresh
+        if font_data.get_atlas_generation() != atlas_gen_before {
+            render_ui_count = 0;
+            render_ui_group.clear();
+            prev_render_group_data = UIRenderGroupData {
+                _accumulated_render_count: 0,
+                _material_instance: std::ptr::null(),
+            };
+            root_ui_component.collect_ui_render_data(
+                &font_data,
+                &mut render_ui_count,
+                &mut render_ui_group,
+                &mut prev_render_group_data,
+                &mut self._ui_render_data_list,
+                true,
+                opacity,
+                self._dpi_scale,
+                restrict_renderable_area,
+            );
+        }
 
         // last render count
         if 0 < render_ui_count {
@@ -4429,5 +4804,88 @@ mod tests {
         assert_eq!(state._old_hits.load(Ordering::SeqCst), 1);
         assert_eq!(state._new_hits.load(Ordering::SeqCst), 0);
         assert_eq!(parent._widgets.len(), 1);
+    }
+
+    #[test]
+    fn test_dynamic_raster_proportional_layout_and_pixel_snap() {
+        let root = if std::path::PathBuf::from("resources").exists() {
+            std::path::PathBuf::from(".")
+        } else {
+            std::path::PathBuf::from("..")
+        };
+        let ttf_path = root.join("resources/engine_resources/externals/fonts/Pretendard-Regular.ttf");
+        if !ttf_path.exists() {
+            return;
+        }
+        let font_bytes = std::fs::read(&ttf_path).expect("Failed to read Pretendard");
+        let texture = system::newRcRefCell(crate::vulkan_context::texture::TextureData::default());
+        let font_data = FontData::create_dynamic_font_data("Pretendard-Regular_Korean", font_bytes, texture);
+
+        let mut comp_narrow = UIComponentInstance::default();
+        comp_narrow.set_enable_dpi_scale(false);
+        comp_narrow.set_font_size(20.0);
+        comp_narrow.set_text("iiiiiiiiii");
+        let size_narrow = comp_narrow.compute_text_contents_size(&font_data, 1.0);
+
+        let mut comp_wide = UIComponentInstance::default();
+        comp_wide.set_enable_dpi_scale(false);
+        comp_wide.set_font_size(20.0);
+        comp_wide.set_text("WWWWWWWWWW");
+        let size_wide = comp_wide.compute_text_contents_size(&font_data, 1.0);
+
+        assert!(
+            size_wide.x > size_narrow.x * 2.0,
+            "Proportional width must reflect real glyph advances: narrow={} wide={}",
+            size_narrow.x,
+            size_wide.x
+        );
+
+        // Verify emitted quads snap to exact integer screen pixels matching atlas texel dimensions
+        let mut comp = UIComponentInstance::default();
+        comp.set_enable_dpi_scale(false);
+        comp.set_font_size(20.0);
+        comp.set_text("Hello 한글");
+        comp._contents_area = Vector4::new(10.3, 20.7, 300.3, 80.7);
+        comp._contents_area_size = Vector2::new(290.0, 60.0);
+        comp._renderable_area = comp._contents_area;
+        comp.compute_text_contents_size(&font_data, 1.0);
+
+        let mut group = Vec::new();
+        let mut prev_group = UIRenderGroupData {
+            _accumulated_render_count: 0,
+            _material_instance: std::ptr::null(),
+        };
+        let mut instances = vec![UIRenderData::default(); 32];
+        comp.collect_ui_font_render_data(
+            &font_data,
+            0,
+            &mut group,
+            &mut prev_group,
+            &mut instances,
+            1.0,
+            1.0,
+            false,
+        );
+        assert!(comp._render_text_count >= 7);
+        for i in 0..comp._render_text_count as usize {
+            let area = instances[i]._ui_render_area;
+            assert_eq!(area.x.fract(), 0.0, "quad x1 must snap to integer pixel");
+            assert_eq!(area.y.fract(), 0.0, "quad y1 must snap to integer pixel");
+            assert_eq!(area.z.fract(), 0.0, "quad x2 must snap to integer pixel");
+            assert_eq!(area.w.fract(), 0.0, "quad y2 must snap to integer pixel");
+            let uv = instances[i]._ui_texcoord;
+            let atlas_px_w = ((uv.z - uv.x) * crate::scene::dynamic_font_atlas::DYNAMIC_FONT_ATLAS_SIZE as f32).round();
+            let atlas_px_h = ((uv.w - uv.y) * crate::scene::dynamic_font_atlas::DYNAMIC_FONT_ATLAS_SIZE as f32).round();
+            assert_eq!(
+                area.z - area.x,
+                atlas_px_w,
+                "quad width must match atlas texel width 1:1"
+            );
+            assert_eq!(
+                area.w - area.y,
+                atlas_px_h,
+                "quad height must match atlas texel height 1:1"
+            );
+        }
     }
 }

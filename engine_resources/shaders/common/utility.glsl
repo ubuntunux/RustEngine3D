@@ -262,22 +262,29 @@ float median(float r, float g, float b)
     return max(min(r, g), min(max(r, g), b));
 }
 
+float font_perceptual_alpha(float coverage, vec3 linear_color)
+{
+    // Compensate linear-space alpha blending into sRGB swapchains so dark text on bright
+    // surfaces does not thin out and light text on dark surfaces does not bloom.
+    float srgb_luma = pow(saturate(get_luminance(linear_color)), 1.0 / 2.2);
+    float gamma = mix(0.65, 1.30, srgb_luma);
+    return pow(saturate(coverage), gamma);
+}
+
 float distance_field_font_opacity(vec4 font_sample)
 {
-    // MTSDF (Multi-channel True Signed Distance Field)
-    // Reconstruct sharp-cornered signed distance from RGB channels via median filter
+    // Legacy MTSDF fallback helper
     float dist = median(font_sample.r, font_sample.g, font_sample.b);
-    float grad = (font_sample.a > 0.0) ? min(fwidth(dist), fwidth(font_sample.a)) : fwidth(dist);
-    float afwidth = clamp(grad * 0.85, 0.015, 0.10);
-    const float edge = 0.38;
+    float afwidth = max(fwidth(dist) * 0.7, 0.015);
+    const float edge = 0.5;
     return smoothstep(edge - afwidth, edge + afwidth, dist);
 }
 
 float distance_field_font_opacity(float dist)
 {
-    // Single-channel True SDF fallback (e.g. from font_sample.a)
-    float afwidth = clamp(fwidth(dist) * 0.85, 0.015, 0.10);
-    const float edge = 0.38;
+    // Legacy single-channel True SDF fallback helper
+    float afwidth = max(fwidth(dist) * 0.7, 0.015);
+    const float edge = 0.5;
     return smoothstep(edge - afwidth, edge + afwidth, dist);
 }
 #endif

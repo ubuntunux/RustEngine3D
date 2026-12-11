@@ -1569,7 +1569,7 @@ fn create_texture_data_inner<T: Copy>(
     }
 }
 
-pub fn update_texture_data_region(
+fn update_texture_data_region_typed<T: Copy>(
     device: &Device,
     command_pool: vk::CommandPool,
     command_queue: vk::Queue,
@@ -1580,23 +1580,24 @@ pub fn update_texture_data_region(
     offset_y: u32,
     width: u32,
     height: u32,
-    data: &[Vector4<u8>],
+    data: &[T],
     row_pitch_pixels: u32,
+    zero_pixel: T,
 ) {
     if width == 0 || height == 0 || data.is_empty() {
         return;
     }
 
     let sub_pixel_count = (width * height) as usize;
-    let buffer_size = (sub_pixel_count * std::mem::size_of::<Vector4<u8>>()) as vk::DeviceSize;
-    let mut packed_pixels: Vec<Vector4<u8>> = Vec::with_capacity(sub_pixel_count);
+    let buffer_size = (sub_pixel_count * std::mem::size_of::<T>()) as vk::DeviceSize;
+    let mut packed_pixels: Vec<T> = Vec::with_capacity(sub_pixel_count);
     for y in 0..height {
         let row_start = ((offset_y + y) * row_pitch_pixels + offset_x) as usize;
         let row_end = row_start + width as usize;
         if row_end <= data.len() {
             packed_pixels.extend_from_slice(&data[row_start..row_end]);
         } else {
-            packed_pixels.resize(packed_pixels.len() + width as usize, Vector4::new(0, 0, 0, 0));
+            packed_pixels.resize(packed_pixels.len() + width as usize, zero_pixel);
         }
     }
 
@@ -1621,7 +1622,7 @@ pub fn update_texture_data_region(
             .expect("Failed to map_memory!");
         let mut staging_buffer_slice = Align::new(
             staging_buffer_ptr,
-            align_of::<Vector4<u8>>() as u64,
+            align_of::<T>() as u64,
             staging_buffer_data._buffer_memory_requirements.size,
         );
         staging_buffer_slice.copy_from_slice(&packed_pixels);
@@ -1724,6 +1725,68 @@ pub fn update_texture_data_region(
     );
 
     buffer::destroy_buffer_data(device, &staging_buffer_data);
+}
+
+pub fn update_texture_data_region(
+    device: &Device,
+    command_pool: vk::CommandPool,
+    command_queue: vk::Queue,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    debug_utils_device: &ext::debug_utils::Device,
+    texture_data: &TextureData,
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    data: &[Vector4<u8>],
+    row_pitch_pixels: u32,
+) {
+    update_texture_data_region_typed(
+        device,
+        command_pool,
+        command_queue,
+        memory_properties,
+        debug_utils_device,
+        texture_data,
+        offset_x,
+        offset_y,
+        width,
+        height,
+        data,
+        row_pitch_pixels,
+        Vector4::new(0, 0, 0, 0),
+    );
+}
+
+pub fn update_texture_data_region_r8(
+    device: &Device,
+    command_pool: vk::CommandPool,
+    command_queue: vk::Queue,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    debug_utils_device: &ext::debug_utils::Device,
+    texture_data: &TextureData,
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    data: &[u8],
+    row_pitch_pixels: u32,
+) {
+    update_texture_data_region_typed(
+        device,
+        command_pool,
+        command_queue,
+        memory_properties,
+        debug_utils_device,
+        texture_data,
+        offset_x,
+        offset_y,
+        width,
+        height,
+        data,
+        row_pitch_pixels,
+        0u8,
+    );
 }
 
 pub fn destroy_texture_data(device: &Device, texture_data: &TextureData) {

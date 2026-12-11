@@ -2456,7 +2456,7 @@ impl<'a> EngineResources<'a> {
                             _texture_width: DYNAMIC_FONT_ATLAS_SIZE,
                             _texture_height: DYNAMIC_FONT_ATLAS_SIZE,
                             _texture_layers: 1,
-                            _texture_format: vk::Format::R8G8B8A8_UNORM,
+                            _texture_format: vk::Format::R8_UNORM,
                             _texture_view_type: vk::ImageViewType::TYPE_2D,
                             _texture_initial_data_list: Vec::new(),
                             _enable_mipmap: false,
@@ -2578,7 +2578,6 @@ impl<'a> EngineResources<'a> {
                     _char_to_index: char_to_index,
                     _glyphs: font_data_create_info._glyphs,
                     _dynamic_atlas: None,
-                    _dynamic_glyphs: Vec::new().into_boxed_slice(),
                 });
                 self._font_data_map.insert(font_data_name, font_data);
             }
@@ -2659,7 +2658,6 @@ impl<'a> EngineResources<'a> {
                     _char_to_index: char_to_index,
                     _glyphs: font_data_create_info._glyphs,
                     _dynamic_atlas: None,
-                    _dynamic_glyphs: Vec::new().into_boxed_slice(),
                 });
                 self._font_data_map.insert(font_data_name.clone(), font_data);
             }
@@ -2675,12 +2673,12 @@ impl<'a> EngineResources<'a> {
     }
 
     pub fn get_default_font_data(&self) -> &RcRefCell<FontData> {
-        if self._font_data_map.contains_key("D2Coding-Regular_Korean") {
+        if self._font_data_map.contains_key("Pretendard-Regular_Korean") {
+            get_resource_data_must("font_data", &self._font_data_map, "Pretendard-Regular_Korean")
+        } else if self._font_data_map.contains_key("D2Coding-Regular_Korean") {
             get_resource_data_must("font_data", &self._font_data_map, "D2Coding-Regular_Korean")
         } else if self._font_data_map.contains_key("NanumGothicCoding-Regular_Korean") {
             get_resource_data_must("font_data", &self._font_data_map, "NanumGothicCoding-Regular_Korean")
-        } else if self._font_data_map.contains_key("Pretendard-Regular_Korean") {
-            get_resource_data_must("font_data", &self._font_data_map, "Pretendard-Regular_Korean")
         } else if self._font_data_map.contains_key(DEFAULT_FONT_NAME) {
             get_resource_data_must("font_data", &self._font_data_map, DEFAULT_FONT_NAME)
         } else if self._font_data_map.contains_key("UbuntuSansMono-Regular_Basic_Latin") {

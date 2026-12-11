@@ -513,7 +513,7 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
             _texture_name: RenderTargetType::DynamicFontAtlas.to_string(),
             _texture_width: dynamic_font_atlas::DYNAMIC_FONT_ATLAS_SIZE,
             _texture_height: dynamic_font_atlas::DYNAMIC_FONT_ATLAS_SIZE,
-            _texture_format: vk::Format::R8G8B8A8_UNORM,
+            _texture_format: vk::Format::R8_UNORM,
             _texture_min_filter: vk::Filter::LINEAR,
             _texture_mag_filter: vk::Filter::LINEAR,
             _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,

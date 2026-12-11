@@ -1,4 +1,4 @@
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::RefCell;
 use std::cmp::max;
 
 use ash::ext;
@@ -14,7 +14,8 @@ use crate::renderer::renderer_context::RendererContext;
 use crate::renderer::utility;
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::dynamic_font_atlas::{
-    DYNAMIC_FONT_ATLAS_SIZE, DYNAMIC_FONT_CELL_SIZE, DynamicFontAtlas, MAX_DYNAMIC_GLYPHS,
+    DYNAMIC_FONT_ATLAS_SIZE, DYNAMIC_FONT_CELL_SIZE, DYNAMIC_FONT_DEFAULT_PREWARM_SIZE, DynamicFontAtlas,
+    FontLineMetrics, RasterizedGlyphMetric,
 };
 use crate::utilities::system::{RcRefCell, newRcRefCell};
 use crate::vulkan_context::buffer;
@@ -24,7 +25,7 @@ use crate::vulkan_context::texture::TextureData;
 use crate::vulkan_context::vulkan_context::SwapchainArray;
 
 pub const UI_RENDER_FONT_PADDING_RATIO: f32 = 0.7;
-pub const USE_DISTANCE_FIELD: bool = true;
+pub const USE_DISTANCE_FIELD: bool = false;
 pub const FONT_SIZE: u32 = 80;
 pub const FONT_PADDING: u32 = 1;
 pub const KOREAN_FONT_CELL_SIZE: u32 = 64;
@@ -117,7 +118,6 @@ pub struct FontData {
     pub _char_to_index: Vec<i32>,
     pub _glyphs: Vec<GlyphMetric>,
     pub _dynamic_atlas: Option<RefCell<DynamicFontAtlas>>,
-    pub _dynamic_glyphs: Box<[UnsafeCell<GlyphMetric>]>,
 }
 
 impl Default for FontData {
@@ -133,7 +133,6 @@ impl Default for FontData {
             _char_to_index: Vec::new(),
             _glyphs: Vec::new(),
             _dynamic_atlas: None,
-            _dynamic_glyphs: Vec::new().into_boxed_slice(),
         }
     }
 }
@@ -147,26 +146,17 @@ impl FontData {
         let mut atlas = DynamicFontAtlas::create_dynamic_font_atlas(font_data_name, font_bytes);
         atlas.prewarm_ascii();
 
-        let dynamic_glyphs: Box<[UnsafeCell<GlyphMetric>]> = (0..MAX_DYNAMIC_GLYPHS)
-            .map(|i| {
-                let m = atlas._glyphs.get(i).copied().unwrap_or_default();
-                UnsafeCell::new(m)
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
         FontData {
             _font_data_name: font_data_name.to_string(),
             _range_min: 0,
             _range_max: 0,
-            _text_count: atlas._glyphs.len() as u32,
+            _text_count: atlas._glyph_map.len() as u32,
             _count_of_side: DYNAMIC_FONT_ATLAS_SIZE / DYNAMIC_FONT_CELL_SIZE,
             _font_size: Vector2::new(DYNAMIC_FONT_CELL_SIZE as f32, DYNAMIC_FONT_CELL_SIZE as f32),
             _texture: texture,
             _char_to_index: Vec::new(),
             _glyphs: Vec::new(),
             _dynamic_atlas: Some(RefCell::new(atlas)),
-            _dynamic_glyphs: dynamic_glyphs,
         }
     }
 
@@ -197,36 +187,55 @@ impl FontData {
     }
 
     pub fn ensure_glyphs(&self, text: &str) {
+        self.ensure_glyphs_at_size(text, DYNAMIC_FONT_DEFAULT_PREWARM_SIZE);
+    }
+
+    pub fn ensure_glyphs_at_size(&self, text: &str, px_size: u16) {
         if let Some(atlas_cell) = &self._dynamic_atlas {
             let mut atlas = atlas_cell.borrow_mut();
             for ch in text.chars() {
                 if ch != '\n' && ch != '\r' && ch != '\t' {
-                    if let Some(idx) = atlas.get_or_create_glyph(ch) {
-                        let idx_usize = idx as usize;
-                        if idx_usize < self._dynamic_glyphs.len() {
-                            let m = atlas._glyphs[idx_usize];
-                            unsafe {
-                                *self._dynamic_glyphs[idx_usize].get() = m;
-                            }
-                        }
-                    }
+                    atlas.get_or_create_glyph_at_size(ch, px_size);
                 }
             }
         }
     }
 
+    pub fn get_raster_glyph_metric(&self, ch: char, px_size: u16) -> Option<RasterizedGlyphMetric> {
+        if let Some(atlas_cell) = &self._dynamic_atlas {
+            return atlas_cell.borrow_mut().get_or_create_glyph_at_size(ch, px_size);
+        }
+        None
+    }
+
+    pub fn get_line_metrics(&self, px_size: u16) -> FontLineMetrics {
+        if let Some(atlas_cell) = &self._dynamic_atlas {
+            return atlas_cell.borrow_mut().get_line_metrics(px_size);
+        }
+        let size_f = px_size as f32;
+        FontLineMetrics {
+            _ascent: (size_f * 0.8).round(),
+            _descent: (size_f * 0.2).round(),
+            _line_height: size_f.ceil(),
+            _baseline_offset: (size_f * 0.8).round(),
+        }
+    }
+
+    pub fn get_kerning(&self, prev_ch: char, ch: char, px_size: u16) -> f32 {
+        if let Some(atlas_cell) = &self._dynamic_atlas {
+            return atlas_cell.borrow_mut().get_kerning(prev_ch, ch, px_size);
+        }
+        0.0
+    }
+
+    pub fn get_atlas_generation(&self) -> u64 {
+        self._dynamic_atlas.as_ref().map(|a| a.borrow().get_generation()).unwrap_or(0)
+    }
+
     pub fn get_glyph_index(&self, ch: char) -> Option<u32> {
         if let Some(atlas_cell) = &self._dynamic_atlas {
-            let mut atlas = atlas_cell.borrow_mut();
-            if let Some(idx) = atlas.get_or_create_glyph(ch) {
-                let idx_usize = idx as usize;
-                if idx_usize < self._dynamic_glyphs.len() {
-                    let m = atlas._glyphs[idx_usize];
-                    unsafe {
-                        *self._dynamic_glyphs[idx_usize].get() = m;
-                    }
-                }
-                return Some(idx);
+            if atlas_cell.borrow_mut().get_or_create_glyph_at_size(ch, DYNAMIC_FONT_DEFAULT_PREWARM_SIZE).is_some() {
+                return Some(ch as u32);
             }
             return None;
         }
@@ -249,12 +258,6 @@ impl FontData {
 
     pub fn get_glyph_metric(&self, ch: char) -> Option<&GlyphMetric> {
         if self._dynamic_atlas.is_some() {
-            let index = self.get_glyph_index(ch)? as usize;
-            if index < self._dynamic_glyphs.len() {
-                unsafe {
-                    return Some(&*self._dynamic_glyphs[index].get());
-                }
-            }
             return None;
         }
         let index = self.get_glyph_index(ch)? as usize;
@@ -270,13 +273,21 @@ impl FontData {
             let mut atlas = atlas_cell.borrow_mut();
             if let Some((x, y, w, h)) = atlas.get_dirty_rect() {
                 let texture_data = self._texture.borrow();
-                renderer_context.update_texture_region(&texture_data, x, y, w, h, &atlas._pixels, atlas._atlas_width);
+                renderer_context.update_texture_region_r8(
+                    &texture_data,
+                    x,
+                    y,
+                    w,
+                    h,
+                    &atlas._pixels,
+                    atlas._atlas_width,
+                );
                 let renderer_data = renderer_context.get_renderer_data();
                 if let Some(rt) = renderer_data
                     ._render_target_data_map
                     .get(&crate::renderer::render_target::RenderTargetType::DynamicFontAtlas)
                 {
-                    renderer_context.update_texture_region(rt, x, y, w, h, &atlas._pixels, atlas._atlas_width);
+                    renderer_context.update_texture_region_r8(rt, x, y, w, h, &atlas._pixels, atlas._atlas_width);
                 }
                 atlas.clear_dirty();
             }
@@ -291,7 +302,7 @@ impl FontData {
                 ._render_target_data_map
                 .get(&crate::renderer::render_target::RenderTargetType::DynamicFontAtlas)
             {
-                renderer_context.update_texture_region(
+                renderer_context.update_texture_region_r8(
                     rt,
                     0,
                     0,
@@ -468,6 +479,87 @@ impl TextRenderData {
         self._text = text;
 
         let font_data = self._font_data.borrow();
+
+        // Path 0: Pixel-Exact Hinted Dynamic Raster Atlas
+        if font_data.is_dynamic() {
+            let em_scale = self._font_size as f32 * UI_RENDER_FONT_PADDING_RATIO;
+            let px_size = DynamicFontAtlas::quantize_pixel_size(em_scale);
+            font_data.ensure_glyphs_at_size(&self._text, px_size);
+
+            let line_metrics = font_data.get_line_metrics(px_size);
+            let space_advance =
+                font_data.get_raster_glyph_metric(' ', px_size).map(|m| m._advance_x).unwrap_or(px_size as f32 * 0.5);
+            let initial_x = (self._initial_column as f32 * space_advance).round();
+            let initial_y = (self._initial_row as f32 * line_metrics._line_height).round();
+            let mut cursor_x = initial_x;
+            let mut cursor_y = initial_y;
+            let mut max_width = 0.0f32;
+            let mut render_index: u32 = 0;
+            let mut row: i32 = self._initial_row;
+            let mut prev_ch: Option<char> = None;
+
+            for ch in self._text.chars() {
+                if '\n' == ch {
+                    max_width = max_width.max(cursor_x - initial_x);
+                    cursor_x = initial_x;
+                    cursor_y += line_metrics._line_height;
+                    row += 1;
+                    prev_ch = None;
+                } else if '\r' == ch {
+                    continue;
+                } else if '\t' == ch {
+                    cursor_x += space_advance * 4.0;
+                    prev_ch = None;
+                } else if ' ' == ch {
+                    cursor_x += space_advance;
+                    prev_ch = Some(' ');
+                } else {
+                    if let Some(prev) = prev_ch {
+                        cursor_x += font_data.get_kerning(prev, ch, px_size);
+                    }
+                    if let Some(metric) = font_data.get_raster_glyph_metric(ch, px_size) {
+                        if metric._pixel_width > 0.0 && metric._pixel_height > 0.0 {
+                            let pen_x = cursor_x.round();
+                            let baseline_y = (cursor_y + line_metrics._baseline_offset).round();
+                            let x1 = pen_x + metric._placement_left;
+                            let y1 = baseline_y - metric._placement_top;
+                            let x2 = x1 + metric._pixel_width;
+                            let y2 = y1 + metric._pixel_height;
+
+                            if (render_index as usize) < self._font_instance_data_list.len() {
+                                let font_instance_data = &mut self._font_instance_data_list[render_index as usize];
+                                font_instance_data._font_render_area = Vector4::new(x1, y1, x2, y2);
+                                font_instance_data._font_texcoord = Vector4::new(
+                                    metric._uv_min.x,
+                                    metric._uv_min.y,
+                                    metric._uv_max.x,
+                                    metric._uv_max.y,
+                                );
+                                render_index += 1;
+                            }
+                        }
+                        cursor_x += metric._advance_x;
+                    } else {
+                        cursor_x += space_advance;
+                    }
+                    prev_ch = Some(ch);
+                }
+                max_width = max_width.max(cursor_x - initial_x);
+            }
+            row += 1;
+
+            self._width = max_width;
+            self._height = (row - self._initial_row) as f32 * line_metrics._line_height;
+            self._column = if space_advance > 0.0 {
+                (self._width / space_advance).round() as i32
+            } else {
+                0
+            };
+            self._row = row - self._initial_row;
+            self._render_count = render_index;
+            return;
+        }
+
         font_data.ensure_glyphs(&self._text);
 
         // Path A: Standard Typography Glyph Metrics Pipeline
@@ -816,7 +908,19 @@ impl FontManager {
 
     pub fn update_font_manager(&self) {
         let renderer_context = get_renderer_context();
-        self._ascii.borrow().sync_dynamic_font_atlas(renderer_context);
+        let font_data = self._ascii.borrow();
+        if self._show && !self._logs.is_empty() && font_data.is_dynamic() {
+            let debug_size = if self._text_render_data._font_size > 0 {
+                self._text_render_data._font_size as f32
+            } else {
+                24.0
+            };
+            let px_size = DynamicFontAtlas::quantize_pixel_size(debug_size * UI_RENDER_FONT_PADDING_RATIO);
+            for line in &self._logs {
+                font_data.ensure_glyphs_at_size(line, px_size);
+            }
+        }
+        font_data.sync_dynamic_font_atlas(renderer_context);
     }
 }
 
