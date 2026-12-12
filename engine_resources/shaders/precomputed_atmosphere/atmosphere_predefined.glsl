@@ -215,7 +215,7 @@ void GetRMuSFromIrradianceTextureUv(const in AtmosphereParameters atmosphere, co
 vec3 GetIrradiance(const in AtmosphereParameters atmosphere, const in sampler2D irradiance_texture, float r, float mu_s)
 {
     vec2 uv = GetIrradianceTextureUvFromRMuS(atmosphere, r, mu_s);
-    return vec3(texture(irradiance_texture, uv));
+    return vec3(textureLod(irradiance_texture, uv, 0.0));
 }
 
 vec2 GetTransmittanceTextureUvFromRMu(const in AtmosphereParameters atmosphere, float r, float mu)
@@ -267,7 +267,7 @@ float mu
 )
 {
     vec2 uv = GetTransmittanceTextureUvFromRMu(atmosphere, r, mu);
-    return vec3(texture(transmittance_texture, uv));
+    return vec3(textureLod(transmittance_texture, uv, 0.0));
 }
 
 
@@ -545,7 +545,7 @@ bool ray_r_mu_intersects_ground
     float lerp = tex_coord_x - tex_x;
     vec3 uvw0 = vec3((tex_x + uvwz.y) / float(SCATTERING_TEXTURE_NU_SIZE), uvwz.z, uvwz.w);
     vec3 uvw1 = vec3((tex_x + 1.0 + uvwz.y) / float(SCATTERING_TEXTURE_NU_SIZE), uvwz.z, uvwz.w);
-    return vec3(texture(scattering_texture, uvw0) * (1.0 - lerp) + texture(scattering_texture, uvw1) * lerp);
+    return vec3(textureLod(scattering_texture, uvw0, 0.0) * (1.0 - lerp) + textureLod(scattering_texture, uvw1, 0.0) * lerp);
 }
 
 vec3 GetScattering(
@@ -852,13 +852,13 @@ out vec3 single_mie_scattering
     vec3 uvw0 = vec3((tex_x + uvwz.y) / float(SCATTERING_TEXTURE_NU_SIZE), uvwz.z, uvwz.w);
     vec3 uvw1 = vec3((tex_x + 1.0 + uvwz.y) / float(SCATTERING_TEXTURE_NU_SIZE), uvwz.z, uvwz.w);
     #if COMBINED_SCATTERING_TEXTURES == 1
-    vec4 combined_scattering = texture(scattering_texture, uvw0) * (1.0 - lerp) + texture(scattering_texture, uvw1) * lerp;
+    vec4 combined_scattering = textureLod(scattering_texture, uvw0, 0.0) * (1.0 - lerp) + textureLod(scattering_texture, uvw1, 0.0) * lerp;
     vec3 scattering = vec3(combined_scattering.xyz);
     single_mie_scattering = GetExtrapolatedSingleMieScattering(atmosphere, combined_scattering);
     #else
     vec3 scattering = vec3(
-    texture(scattering_texture, uvw0) * (1.0 - lerp) + texture(scattering_texture, uvw1) * lerp);
-    single_mie_scattering = vec3(texture(single_mie_scattering_texture, uvw0) * (1.0 - lerp) + texture(single_mie_scattering_texture, uvw1) * lerp);
+    textureLod(scattering_texture, uvw0, 0.0) * (1.0 - lerp) + textureLod(scattering_texture, uvw1, 0.0) * lerp);
+    single_mie_scattering = vec3(textureLod(single_mie_scattering_texture, uvw0, 0.0) * (1.0 - lerp) + textureLod(single_mie_scattering_texture, uvw1, 0.0) * lerp);
     #endif
     return scattering;
 }

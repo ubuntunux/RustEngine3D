@@ -62,10 +62,16 @@ vec3 ComputeCelestialTransmittance(vec3 p_cam, vec3 eye_dir)
 void main()
 {
     vec2 texcoord = vs_output.uv.xy;
-    float device_depth = texture(texture_depth, texcoord).x;
+    float device_depth = textureLod(texture_depth, texcoord, 0.0).x;
     vec4 color = max(textureLod(texture_atmosphere, texcoord, 0.0), vec4(0.0));
 
     vec3 eye_dir = normalize(vs_output.eye_ray);
+    // Compute angular pixel footprint in strictly uniform control flow before per-pixel branches
+    // so AMD quad-shuffle derivatives never read inactive neighbor VGPRs across sky/cone boundaries.
+    float pixel_angular_size = max(length(dFdx(eye_dir)), length(dFdy(eye_dir)));
+    float sun_aa = clamp(pixel_angular_size, 0.0006, 0.01);
+    float moon_aa = clamp(pixel_angular_size, 0.0008, 0.01);
+
     vec3 sun_dir = normalize(-light_data.LIGHT_DIRECTION.xyz);
     vec3 moon_dir = -sun_dir;
 
@@ -113,13 +119,12 @@ void main()
             vec3 T_atm = ComputeCelestialTransmittance(p_cam, eye_dir);
             float cloud_vis = 1.0 - saturate(color.a);
             float space_vis = smoothstep(25.0, 90.0, cam_alt_km);
-            float night_vis = smoothstep(0.08, -0.10, sun_dir.y);
+            float night_vis = 1.0 - smoothstep(-0.10, 0.08, sun_dir.y);
 
             // Precompute Moon disc occlusion mask so Milky Way stars never shine through the Moon body
             const float MOON_ANGULAR_RADIUS = 0.042;
             float VdotM = dot(eye_dir, moon_dir);
             float moon_angle = acos(clamp(VdotM, -1.0, 1.0));
-            float moon_aa = max(fwidth(moon_angle), 0.0008);
             float moon_disc_geom = (!is_light_probe && VdotM > 0.90)
                 ? (1.0 - smoothstep(MOON_ANGULAR_RADIUS - moon_aa, MOON_ANGULAR_RADIUS + moon_aa, moon_angle))
                 : 0.0;
@@ -158,11 +163,12 @@ void main()
             {
                 const float SUN_ANGULAR_RADIUS = 0.022;
                 float sun_angle = acos(clamp(VdotS, -1.0, 1.0));
-                float sun_aa = max(fwidth(sun_angle), 0.0006);
                 float sun_disc_mask = 1.0 - smoothstep(SUN_ANGULAR_RADIUS - sun_aa, SUN_ANGULAR_RADIUS + sun_aa, sun_angle);
 
-                float mu_sun = sqrt(max(0.0, 1.0 - pow(min(sun_angle / SUN_ANGULAR_RADIUS, 1.0), 2.0)));
-                vec3 limb_tint = mix(vec3(1.0, 0.80, 0.56), vec3(1.0, 0.99, 0.96), pow(mu_sun, 0.45));
+                float sun_r = min(sun_angle / SUN_ANGULAR_RADIUS, 1.0);
+                float mu_sun = sqrt(max(0.0, 1.0 - sun_r * sun_r));
+                float mu_sun_limb = (mu_sun > 1e-6) ? pow(mu_sun, 0.45) : 0.0;
+                vec3 limb_tint = mix(vec3(1.0, 0.80, 0.56), vec3(1.0, 0.99, 0.96), mu_sun_limb);
 
                 float sun_corona = exp(-sun_angle * 22.0) * 0.90 + exp(-sun_angle * 6.5) * 0.18;
                 float sun_core_intensity = is_light_probe ? 2.2 : 18.0;
@@ -191,7 +197,10 @@ void main()
                 if (moon_r2 < 1.08 && moon_disc_geom > 0.001)
                 {
                     vec2 moon_uv = clamp(moon_plane * 0.5 + 0.5, vec2(0.002), vec2(0.998));
-                    vec4 moon_tex = texture(texture_moon, moon_uv);
+                    vec2 moon_tex_size = max(vec2(textureSize(texture_moon, 0)), vec2(1.0));
+                    float moon_texels_per_px = (pixel_angular_size / (2.0 * MOON_ANGULAR_RADIUS)) * max(moon_tex_size.x, moon_tex_size.y);
+                    float moon_lod = max(log2(max(moon_texels_per_px, 1.0)), 0.0);
+                    vec4 moon_tex = textureLod(texture_moon, moon_uv, moon_lod);
                     vec3 moon_albedo = pow(max(moon_tex.rgb, vec3(0.0)), vec3(2.2));
 
                     // Spherical limb darkening + soft 3D gibbous relief shading
@@ -199,7 +208,7 @@ void main()
                     vec3 moon_normal = normalize(vec3(moon_plane.x, moon_plane.y, moon_z));
                     vec3 moon_light_local = normalize(vec3(0.26, 0.22, 0.94));
                     float moon_shade = mix(0.65, 1.08, saturate(dot(moon_normal, moon_light_local)));
-                    float limb_dark = pow(moon_z, 0.28);
+                    float limb_dark = (moon_z > 1e-6) ? pow(moon_z, 0.28) : 0.0;
 
                     float moon_mask = moon_disc_geom * moon_tex.a;
                     float moon_brightness = mix(0.65, 2.35, max(night_vis, space_vis));
@@ -216,7 +225,8 @@ void main()
 
     float linear_depth = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, device_depth);
     float distance_ratio = clamp(linear_depth / view_constants.NEAR_FAR.y, 0.0, 1.0);
-    vec3 inscatter_color = texture(texture_inscatter, texcoord).xyz * pow(distance_ratio, atmosphere_constants.inscatter_power);
+    float inscatter_factor = (distance_ratio > 0.0) ? pow(distance_ratio, atmosphere_constants.inscatter_power) : 0.0;
+    vec3 inscatter_color = textureLod(texture_inscatter, texcoord, 0.0).xyz * inscatter_factor;
 
     // Near/mid-range Exponential Height Fog + Sun/Moon-Tinted Aerial Perspective (fades out at high altitude / space)
     vec4 relative_pos = relative_world_from_device_depth(view_constants.INV_VIEW_ORIGIN_PROJECTION, texcoord, device_depth);
@@ -234,7 +244,7 @@ void main()
     float moon_amount = saturate(dot(eye_dir, moon_dir));
     float sun_height = smoothstep(-0.08, 0.25, sun_dir.y);
     float sunset_factor = smoothstep(-0.08, 0.04, sun_dir.y) * (1.0 - smoothstep(0.08, 0.30, sun_dir.y));
-    float night_factor = smoothstep(0.06, -0.10, sun_dir.y) * smoothstep(-0.04, 0.18, moon_dir.y);
+    float night_factor = (1.0 - smoothstep(-0.10, 0.06, sun_dir.y)) * smoothstep(-0.04, 0.18, moon_dir.y);
     float weather_scale = clamp(get_luminance(light_data.LIGHT_COLOR.xyz) / 1.2, 0.25, 1.5);
 
     // Blend aerial fog toward sky color with warm sunset haze, sunlit Mie glow, and cool night moonlight glow
@@ -242,11 +252,13 @@ void main()
     vec3 day_haze = mix(atmosphere_constants.fog_tint * 0.65 * weather_scale, color.xyz * 0.85, 0.65);
     day_haze = mix(day_haze, sunset_haze, sunset_factor * 0.45);
     vec3 night_haze = scene_constants.MOON_LIGHT_COLOR * 0.35;
-    vec3 sun_glow = vec3(1.15, 0.88, 0.58) * light_data.LIGHT_COLOR.xyz * pow(sun_amount, 6.0) * 0.45 * sun_height;
-    vec3 moon_glow = scene_constants.MOON_LIGHT_COLOR * pow(moon_amount, 6.0) * 0.35 * night_factor;
+    float sun_a2 = sun_amount * sun_amount;
+    float moon_a2 = moon_amount * moon_amount;
+    vec3 sun_glow = vec3(1.15, 0.88, 0.58) * light_data.LIGHT_COLOR.xyz * (sun_a2 * sun_a2 * sun_a2) * 0.45 * sun_height;
+    vec3 moon_glow = scene_constants.MOON_LIGHT_COLOR * (moon_a2 * moon_a2 * moon_a2) * 0.35 * night_factor;
     vec3 aerial_fog_color = mix(night_haze, day_haze, sun_height) + sun_glow + moon_glow;
 
-    float far_blend = saturate(pow(distance_ratio, 2.0)) * alt_fog_fade;
+    float far_blend = saturate(distance_ratio * distance_ratio) * alt_fog_fade;
     float final_alpha = saturate(max(far_blend, fog_factor));
 
     // PreMultipliedAlpha blending: src_color * 1.0 + dst_color * (1.0 - src_alpha)
