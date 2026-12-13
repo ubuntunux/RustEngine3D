@@ -158,63 +158,81 @@ void main()
             }
 
             // 2. Full-Resolution HDR Sun Disc + Solar Corona (drives Karis Bloom & God Rays)
+            const float SUN_CORONA_MIN_COS = 0.50;
+            const float SUN_CORONA_FADE_END_COS = 0.95;
+            const float SUN_DISC_GUARD_COS = 0.99;
             float VdotS = dot(eye_dir, sun_dir);
-            if (VdotS > 0.85 && cloud_vis > 0.005)
+            if (VdotS > SUN_CORONA_MIN_COS && cloud_vis > 0.005)
             {
                 const float SUN_ANGULAR_RADIUS = 0.022;
                 float sun_angle = acos(clamp(VdotS, -1.0, 1.0));
-                float sun_disc_mask = 1.0 - smoothstep(SUN_ANGULAR_RADIUS - sun_aa, SUN_ANGULAR_RADIUS + sun_aa, sun_angle);
+                float sun_disc_mask = (VdotS > SUN_DISC_GUARD_COS)
+                    ? (1.0 - smoothstep(SUN_ANGULAR_RADIUS - sun_aa, SUN_ANGULAR_RADIUS + sun_aa, sun_angle))
+                    : 0.0;
 
-                float sun_r = min(sun_angle / SUN_ANGULAR_RADIUS, 1.0);
-                float mu_sun = sqrt(max(0.0, 1.0 - sun_r * sun_r));
-                float mu_sun_limb = (mu_sun > 1e-6) ? pow(mu_sun, 0.45) : 0.0;
-                vec3 limb_tint = mix(vec3(1.0, 0.80, 0.56), vec3(1.0, 0.99, 0.96), mu_sun_limb);
+                vec3 sun_disc_contrib = vec3(0.0);
+                if (sun_disc_mask > 0.001)
+                {
+                    float sun_r = min(sun_angle / SUN_ANGULAR_RADIUS, 1.0);
+                    float mu_sun = sqrt(max(0.0, 1.0 - sun_r * sun_r));
+                    float mu_sun_limb = (mu_sun > 1e-6) ? pow(mu_sun, 0.45) : 0.0;
+                    vec3 limb_tint = mix(vec3(1.0, 0.80, 0.56), vec3(1.0, 0.99, 0.96), mu_sun_limb);
+                    float sun_core_intensity = is_light_probe ? 2.2 : 18.0;
+                    sun_disc_contrib = sun_disc_mask * limb_tint * sun_core_intensity;
+                }
 
-                float sun_corona = exp(-sun_angle * 22.0) * 0.90 + exp(-sun_angle * 6.5) * 0.18;
-                float sun_core_intensity = is_light_probe ? 2.2 : 18.0;
+                float sun_corona_fade = smoothstep(SUN_CORONA_MIN_COS, SUN_CORONA_FADE_END_COS, VdotS);
+                float sun_corona = (exp(-sun_angle * 22.0) * 0.90 + exp(-sun_angle * 6.5) * 0.18) * sun_corona_fade;
                 float corona_scale = is_light_probe ? 0.35 : 1.0;
 
                 vec3 sun_color = light_data.LIGHT_COLOR.xyz * T_atm;
-                vec3 sun_contrib = (sun_disc_mask * limb_tint * sun_core_intensity + sun_corona * vec3(1.0, 0.92, 0.78) * corona_scale) * sun_color;
+                vec3 sun_contrib = (sun_disc_contrib + sun_corona * vec3(1.0, 0.92, 0.78) * corona_scale) * sun_color;
                 color.rgb += sun_contrib * cloud_vis;
             }
 
             // 3. Full-Resolution Textured Moon + Lunar Halo behind atmosphere & clouds
-            if (!is_light_probe && VdotM > 0.90 && cloud_vis > 0.005)
+            const float MOON_HALO_MIN_COS = 0.50;
+            const float MOON_HALO_FADE_END_COS = 0.95;
+            if (!is_light_probe && VdotM > MOON_HALO_MIN_COS && cloud_vis > 0.005)
             {
-                vec3 up_ref = (abs(moon_dir.y) < 0.98) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-                vec3 moon_right = normalize(cross(up_ref, moon_dir));
-                vec3 moon_up = cross(moon_dir, moon_right);
-
-                vec2 moon_plane = vec2(dot(eye_dir, moon_right), dot(eye_dir, moon_up)) / sin(MOON_ANGULAR_RADIUS);
-                float moon_r2 = dot(moon_plane, moon_plane);
-
-                // Soft silver-blue Lunar Halo (subtler in space vacuum)
+                // Soft silver-blue Lunar Halo (subtler in space vacuum; smoothly faded to 0 at cutoff)
                 float halo_atm = mix(1.0, 0.20, space_vis);
-                float moon_halo = (exp(-moon_angle * 16.0) * 0.28 + exp(-moon_angle * 5.5) * 0.08) * halo_atm * max(night_vis, space_vis * 0.40);
+                float moon_halo_fade = smoothstep(MOON_HALO_MIN_COS, MOON_HALO_FADE_END_COS, VdotM);
+                float moon_halo = (exp(-moon_angle * 16.0) * 0.28 + exp(-moon_angle * 5.5) * 0.08)
+                    * moon_halo_fade * halo_atm * max(night_vis, space_vis * 0.40);
                 color.rgb += vec3(0.72, 0.82, 0.98) * T_atm * moon_halo * cloud_vis;
 
-                if (moon_r2 < 1.08 && moon_disc_geom > 0.001)
+                if (moon_disc_geom > 0.001)
                 {
-                    vec2 moon_uv = clamp(moon_plane * 0.5 + 0.5, vec2(0.002), vec2(0.998));
-                    vec2 moon_tex_size = max(vec2(textureSize(texture_moon, 0)), vec2(1.0));
-                    float moon_texels_per_px = (pixel_angular_size / (2.0 * MOON_ANGULAR_RADIUS)) * max(moon_tex_size.x, moon_tex_size.y);
-                    float moon_lod = max(log2(max(moon_texels_per_px, 1.0)), 0.0);
-                    vec4 moon_tex = textureLod(texture_moon, moon_uv, moon_lod);
-                    vec3 moon_albedo = pow(max(moon_tex.rgb, vec3(0.0)), vec3(2.2));
+                    vec3 up_ref = (abs(moon_dir.y) < 0.98) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                    vec3 moon_right = normalize(cross(up_ref, moon_dir));
+                    vec3 moon_up = cross(moon_dir, moon_right);
 
-                    // Spherical limb darkening + soft 3D gibbous relief shading
-                    float moon_z = sqrt(max(0.0, 1.0 - min(moon_r2, 1.0)));
-                    vec3 moon_normal = normalize(vec3(moon_plane.x, moon_plane.y, moon_z));
-                    vec3 moon_light_local = normalize(vec3(0.26, 0.22, 0.94));
-                    float moon_shade = mix(0.65, 1.08, saturate(dot(moon_normal, moon_light_local)));
-                    float limb_dark = (moon_z > 1e-6) ? pow(moon_z, 0.28) : 0.0;
+                    vec2 moon_plane = vec2(dot(eye_dir, moon_right), dot(eye_dir, moon_up)) / sin(MOON_ANGULAR_RADIUS);
+                    float moon_r2 = dot(moon_plane, moon_plane);
 
-                    float moon_mask = moon_disc_geom * moon_tex.a;
-                    float moon_brightness = mix(0.65, 2.35, max(night_vis, space_vis));
-                    vec3 moon_tint = vec3(0.98, 0.97, 0.95);
-                    vec3 moon_lit = moon_albedo * moon_shade * limb_dark * moon_tint * moon_brightness * T_atm;
-                    color.rgb += moon_lit * moon_mask * cloud_vis;
+                    if (moon_r2 < 1.08)
+                    {
+                        vec2 moon_uv = clamp(moon_plane * 0.5 + 0.5, vec2(0.002), vec2(0.998));
+                        vec2 moon_tex_size = max(vec2(textureSize(texture_moon, 0)), vec2(1.0));
+                        float moon_texels_per_px = (pixel_angular_size / (2.0 * MOON_ANGULAR_RADIUS)) * max(moon_tex_size.x, moon_tex_size.y);
+                        float moon_lod = max(log2(max(moon_texels_per_px, 1.0)), 0.0);
+                        vec4 moon_tex = textureLod(texture_moon, moon_uv, moon_lod);
+                        vec3 moon_albedo = pow(max(moon_tex.rgb, vec3(0.0)), vec3(2.2));
+
+                        // Spherical limb darkening + soft 3D gibbous relief shading
+                        float moon_z = sqrt(max(0.0, 1.0 - min(moon_r2, 1.0)));
+                        vec3 moon_normal = normalize(vec3(moon_plane.x, moon_plane.y, moon_z));
+                        vec3 moon_light_local = normalize(vec3(0.26, 0.22, 0.94));
+                        float moon_shade = mix(0.65, 1.08, saturate(dot(moon_normal, moon_light_local)));
+                        float limb_dark = (moon_z > 1e-6) ? pow(moon_z, 0.28) : 0.0;
+
+                        float moon_mask = moon_disc_geom * moon_tex.a;
+                        float moon_brightness = mix(0.65, 2.35, max(night_vis, space_vis));
+                        vec3 moon_tint = vec3(0.98, 0.97, 0.95);
+                        vec3 moon_lit = moon_albedo * moon_shade * limb_dark * moon_tint * moon_brightness * T_atm;
+                        color.rgb += moon_lit * moon_mask * cloud_vis;
+                    }
                 }
             }
         }
