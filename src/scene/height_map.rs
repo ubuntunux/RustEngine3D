@@ -161,6 +161,10 @@ impl HeightMapData {
         }
     }
 
+    pub fn get_dead_zone(&self) -> f32 {
+        self._dead_zone
+    }
+
     pub fn initialize_height_map_data(
         &mut self,
         bounding_box: &BoundingBox,
