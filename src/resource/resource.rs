@@ -491,6 +491,7 @@ pub struct EngineResources<'a> {
     pub _animation_layer_data_map: AnimationLayerDataMap,
     pub _audio_data_map: ResourceEntryMap<AudioData>,
     pub _audio_bank_data_map: ResourceEntryMap<AudioBankData>,
+    pub _audio_bank_manifest_cache: std::cell::RefCell<HashMap<String, Vec<String>>>,
     pub _effect_data_map: EffectDataMap<'a>,
     pub _font_data_map: FontDataMap,
     pub _mesh_data_map: MeshDataMap,
@@ -745,6 +746,7 @@ impl<'a> EngineResources<'a> {
             _animation_layer_data_map: AnimationLayerDataMap::default(),
             _audio_data_map: ResourceEntryMap::new(),
             _audio_bank_data_map: ResourceEntryMap::new(),
+            _audio_bank_manifest_cache: std::cell::RefCell::new(HashMap::new()),
             _effect_data_map: EffectDataMap::default(),
             _font_data_map: FontDataMap::default(),
             _mesh_data_map: MeshDataMap::default(),
@@ -836,6 +838,97 @@ impl<'a> EngineResources<'a> {
             }
         }
         false
+    }
+
+    pub fn shutdown_async_loader(&mut self) {
+        self._async_loader = None;
+    }
+
+    pub fn request_audio_data(&self, audio_name: &str) -> bool {
+        self.request_audio_data_with_priority(audio_name, LoadPriority::High)
+    }
+
+    pub fn request_audio_data_with_priority(&self, audio_name: &str, priority: LoadPriority) -> bool {
+        if let Some(entry) = self._audio_data_map.get(audio_name) {
+            if entry.is_loaded() {
+                return false;
+            }
+            if entry.is_loading() {
+                self.boost_resource_priority(audio_name, priority);
+                return false;
+            }
+            if entry.get_state() == ResourceState::Failed {
+                return false;
+            }
+            if let Some(ref loader) = self._async_loader {
+                entry.set_state(ResourceState::Loading);
+                let sent = loader.send_request_with_priority(
+                    AsyncLoadRequest::Audio {
+                        _audio_name: audio_name.to_string(),
+                        _meta_data: entry._meta_data.clone(),
+                    },
+                    priority,
+                );
+                if !sent {
+                    entry.set_state(ResourceState::Failed);
+                }
+                return sent;
+            } else {
+                entry.set_state(ResourceState::Failed);
+            }
+        }
+        false
+    }
+
+    fn get_or_read_audio_bank_clip_names(&self, resource_name: &str, meta: &MetaData) -> Option<Vec<String>> {
+        if let Some(cached) = self._audio_bank_manifest_cache.borrow().get(resource_name) {
+            return Some(cached.clone());
+        }
+        if !meta._resource_file_path.is_file() {
+            log::error!("Audio bank file does not exist: {:?}", meta._resource_file_path);
+            return None;
+        }
+        let loaded_contents = system::load(&meta._resource_file_path);
+        match serde_json::from_reader::<_, AudioBankCreateInfo>(loaded_contents) {
+            Ok(create_info) => {
+                self._audio_bank_manifest_cache
+                    .borrow_mut()
+                    .insert(resource_name.to_string(), create_info._audio_names.clone());
+                Some(create_info._audio_names)
+            }
+            Err(err) => {
+                log::error!(
+                    "Failed to deserialize audio bank {:?}: {:?}",
+                    meta._resource_file_path,
+                    err
+                );
+                None
+            }
+        }
+    }
+
+    pub fn request_audio_bank_data(&self, resource_name: &str) -> bool {
+        self.request_audio_bank_data_with_priority(resource_name, LoadPriority::High)
+    }
+
+    pub fn request_audio_bank_data_with_priority(&self, resource_name: &str, priority: LoadPriority) -> bool {
+        let Some(bank_entry) = self._audio_bank_data_map.get(resource_name) else {
+            return false;
+        };
+        if bank_entry.is_loaded() {
+            return false;
+        }
+        let Some(clip_names) = self.get_or_read_audio_bank_clip_names(resource_name, &bank_entry._meta_data) else {
+            bank_entry.set_state(ResourceState::Failed);
+            return false;
+        };
+        let mut any_requested = false;
+        for audio_name in clip_names.iter() {
+            if self.request_audio_data_with_priority(audio_name, priority) {
+                any_requested = true;
+            }
+        }
+        any_requested
     }
 
     pub fn boost_resource_priority(&self, resource_name: &str, priority: LoadPriority) -> bool {
@@ -1016,6 +1109,33 @@ impl<'a> EngineResources<'a> {
                     Err(err) => {
                         log::error!("[ASYNC LOAD ERROR] Mesh '{}': {}", _mesh_name, err);
                         if let Some(entry) = self._mesh_data_map.get(&_mesh_name) {
+                            if !entry.is_loaded() {
+                                entry.set_state(ResourceState::Failed);
+                            }
+                        }
+                    }
+                },
+                AsyncLoadResult::Audio { _audio_name, _result } => match _result {
+                    Ok(audio_data) => {
+                        let already_loaded =
+                            self._audio_data_map.get(&_audio_name).map(|entry| entry.is_loaded()).unwrap_or(false);
+                        if !already_loaded {
+                            let created_rc = newRcRefCell(AudioData {
+                                _audio_name: audio_data._audio_name,
+                                _sound_chunk: audio_data._chunk,
+                            });
+                            if let Some(entry) = self._audio_data_map.get(&_audio_name) {
+                                entry.set_loaded_data(created_rc);
+                                if LOG_RESOURCE_LIFECYCLE {
+                                    log::info!("[ASYNC LOAD COMPLETE] Audio: {}", _audio_name);
+                                }
+                            }
+                        }
+                        processed_count += 1;
+                    }
+                    Err(err) => {
+                        log::error!("[ASYNC LOAD ERROR] Audio '{}': {}", _audio_name, err);
+                        if let Some(entry) = self._audio_data_map.get(&_audio_name) {
                             if !entry.is_loaded() {
                                 entry.set_state(ResourceState::Failed);
                             }
@@ -1525,6 +1645,7 @@ impl<'a> EngineResources<'a> {
 
     pub fn destroy_engine_resources(&mut self, renderer_context: &RendererContext) {
         log::info!("destroy_engine_resources");
+        self.shutdown_async_loader();
         let is_reload: bool = false;
         self.unload_scene_data_list(renderer_context);
         self.unload_effect_data_list();
@@ -2043,10 +2164,23 @@ impl<'a> EngineResources<'a> {
     pub fn unload_audio_data_list(&mut self) {
         self._audio_bank_data_map.clear();
         self._audio_data_map.clear();
+        self._audio_bank_manifest_cache.borrow_mut().clear();
     }
 
     pub fn has_audio_data(&self, resource_name: &str) -> bool {
         self._audio_data_map.contains_key(resource_name)
+    }
+
+    /// Non-blocking audio lookup: returns `ResourceData::Audio` if already resident, otherwise
+    /// dispatches an asynchronous decode request to the worker pool and returns `ResourceData::None`.
+    pub fn get_audio_data_async(&self, resource_name: &str) -> ResourceData {
+        if let Some(entry) = self._audio_data_map.get(resource_name) {
+            if let Some(audio_data) = entry.get_loaded_data() {
+                return ResourceData::Audio(audio_data);
+            }
+            self.request_audio_data_with_priority(resource_name, LoadPriority::High);
+        }
+        ResourceData::None
     }
 
     pub fn get_audio_data(&self, resource_name: &str) -> ResourceData {
@@ -2076,6 +2210,48 @@ impl<'a> EngineResources<'a> {
 
     pub fn has_audio_bank_data(&self, resource_name: &str) -> bool {
         self._audio_bank_data_map.contains_key(resource_name)
+    }
+
+    /// Non-blocking audio bank lookup: returns `ResourceData::AudioBank` once all constituent clips
+    /// are loaded, or schedules any missing clips on the async worker pool and returns `ResourceData::None`.
+    pub fn get_audio_bank_data_async(&self, resource_name: &str) -> ResourceData {
+        let Some(entry) = self._audio_bank_data_map.get(resource_name) else {
+            return ResourceData::None;
+        };
+        if let Some(audio_bank_data) = entry.get_loaded_data() {
+            return ResourceData::AudioBank(audio_bank_data);
+        }
+        if entry.get_state() == ResourceState::Failed {
+            return ResourceData::None;
+        }
+        let Some(clip_names) = self.get_or_read_audio_bank_clip_names(resource_name, &entry._meta_data) else {
+            entry.set_state(ResourceState::Failed);
+            return ResourceData::None;
+        };
+
+        let mut audio_data_list: Vec<RcRefCell<AudioData>> = Vec::with_capacity(clip_names.len());
+        let mut any_pending = false;
+        for audio_name in clip_names.iter() {
+            if let Some(clip_entry) = self._audio_data_map.get(audio_name) {
+                if let Some(audio_data) = clip_entry.get_loaded_data() {
+                    audio_data_list.push(audio_data);
+                } else if clip_entry.get_state() != ResourceState::Failed {
+                    self.request_audio_data_with_priority(audio_name, LoadPriority::High);
+                    any_pending = true;
+                }
+            }
+        }
+
+        if any_pending {
+            return ResourceData::None;
+        }
+
+        let created = newRcRefCell(AudioBankData {
+            _audio_bank_name: resource_name.to_string(),
+            _audio_data_list: audio_data_list,
+        });
+        entry.set_loaded_data(created.clone());
+        ResourceData::AudioBank(created)
     }
 
     pub fn get_audio_bank_data(&self, resource_name: &str) -> ResourceData {
@@ -3831,6 +4007,48 @@ impl<'a> EngineResources<'a> {
     }
 
     // MaterialInstance_data_list
+    fn resolve_active_font_texture_name(&self) -> String {
+        if crate::core::engine_service_locator::is_engine_core_valid() {
+            let ui_manager = crate::core::engine_service_locator::get_ui_manager();
+            if let Ok(active_font) = ui_manager._font_data.try_borrow() {
+                if !active_font._font_data_name.is_empty() {
+                    let candidate = format!("fonts/{}", active_font._font_data_name);
+                    if self.has_texture_data(&candidate) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        let default_font_name = if !self._font_data_map.is_empty() {
+            self.get_default_font_data().borrow()._font_data_name.clone()
+        } else {
+            String::from(DEFAULT_FONT_NAME)
+        };
+        if !default_font_name.is_empty() {
+            format!("fonts/{}", default_font_name)
+        } else {
+            format!("fonts/{}", DEFAULT_FONT_NAME)
+        }
+    }
+
+    fn apply_active_font_texture_parameter(
+        material_instance_name: &str,
+        material_parameters: &mut serde_json::Map<String, Value>,
+        has_explicit_font_param: bool,
+        active_font_texture_name: &str,
+    ) {
+        if !has_explicit_font_param
+            && (material_parameters.contains_key(TEXTURE_FONT_MATERIAL_PARAMETER_NAME)
+                || material_instance_name == DEFAULT_RENDER_FONT_MATERIAL_INSTANCE_NAME
+                || material_instance_name == DEFAULT_RENDER_UI_MATERIAL_INSTANCE_NAME)
+        {
+            material_parameters.insert(
+                String::from(TEXTURE_FONT_MATERIAL_PARAMETER_NAME),
+                Value::String(active_font_texture_name.to_string()),
+            );
+        }
+    }
+
     pub fn load_material_instance_data_list(&mut self, renderer_context: &'a RendererContext<'a>, is_reload: bool) {
         log::info!("    load_material_instance_data_list");
         self.load_material_instance_data_list_filtered(renderer_context, is_reload, None);
@@ -3920,9 +4138,12 @@ impl<'a> EngineResources<'a> {
             entries
         };
 
+        let active_font_texture_name = self.resolve_active_font_texture_name();
+
         for (material_instance_name, material_data_name, mut material_parameters, is_engine_resource) in
             material_instance_entries
         {
+            let has_explicit_font_param = material_parameters.contains_key(TEXTURE_FONT_MATERIAL_PARAMETER_NAME);
             let material_data = self.get_material_data(material_data_name.as_str()).clone();
             let default_material_parameters = &material_data.borrow()._material_parameters;
             for (key, value) in default_material_parameters.iter() {
@@ -3931,21 +4152,14 @@ impl<'a> EngineResources<'a> {
                 }
             }
 
-            // Assign default font texture only when not already bound (preserve active font across reloads)
-            if (material_instance_name == DEFAULT_RENDER_FONT_MATERIAL_INSTANCE_NAME
-                || material_instance_name == DEFAULT_RENDER_UI_MATERIAL_INSTANCE_NAME)
-                && !material_parameters.contains_key(TEXTURE_FONT_MATERIAL_PARAMETER_NAME)
-            {
-                let default_font_name = if !self._font_data_map.is_empty() {
-                    self.get_default_font_data().borrow()._font_data_name.clone()
-                } else {
-                    String::from(DEFAULT_FONT_NAME)
-                };
-                material_parameters.insert(
-                    String::from(TEXTURE_FONT_MATERIAL_PARAMETER_NAME),
-                    Value::String(format!("fonts/{}", default_font_name)),
-                );
-            }
+            // Ensure deferred UI/font material instances (e.g. `ui/items/*.matinst`) bind the active font atlas
+            // rather than keeping `render_ui.mat`'s static fallback after `UIManager::set_font_data` already ran.
+            Self::apply_active_font_texture_parameter(
+                &material_instance_name,
+                &mut material_parameters,
+                has_explicit_font_param,
+                &active_font_texture_name,
+            );
 
             let force_sync_load = is_engine_resource || (!is_reload && allowed_game_names.is_some());
 
@@ -4438,5 +4652,54 @@ mod tests {
 
         assert!(!EngineResources::should_auto_pin_texture("characters/aru"));
         assert!(!EngineResources::should_auto_pin_texture("ui/intro_image"));
+    }
+
+    #[test]
+    fn test_apply_active_font_texture_parameter_overrides_inherited_ui_font() {
+        let mut inherited_ui_params = serde_json::Map::new();
+        inherited_ui_params.insert(
+            String::from("texture_color"),
+            Value::String(String::from("ui/items/item_rock")),
+        );
+        inherited_ui_params.insert(
+            String::from(TEXTURE_FONT_MATERIAL_PARAMETER_NAME),
+            Value::String(format!("fonts/{}", DEFAULT_FONT_NAME)),
+        );
+        EngineResources::apply_active_font_texture_parameter(
+            "ui/items/item_rock",
+            &mut inherited_ui_params,
+            false,
+            "fonts/D2Coding-Regular_Korean",
+        );
+        assert_eq!(
+            inherited_ui_params.get(TEXTURE_FONT_MATERIAL_PARAMETER_NAME),
+            Some(&Value::String(String::from("fonts/D2Coding-Regular_Korean")))
+        );
+
+        let mut explicit_font_params = serde_json::Map::new();
+        explicit_font_params.insert(
+            String::from(TEXTURE_FONT_MATERIAL_PARAMETER_NAME),
+            Value::String(String::from("fonts/Pretendard-Regular_Korean")),
+        );
+        EngineResources::apply_active_font_texture_parameter(
+            "ui/items/item_rock",
+            &mut explicit_font_params,
+            true,
+            "fonts/D2Coding-Regular_Korean",
+        );
+        assert_eq!(
+            explicit_font_params.get(TEXTURE_FONT_MATERIAL_PARAMETER_NAME),
+            Some(&Value::String(String::from("fonts/Pretendard-Regular_Korean")))
+        );
+
+        let mut non_ui_params = serde_json::Map::new();
+        non_ui_params.insert(String::from("texture_base"), Value::String(String::from("props/rock")));
+        EngineResources::apply_active_font_texture_parameter(
+            "props/rock",
+            &mut non_ui_params,
+            false,
+            "fonts/D2Coding-Regular_Korean",
+        );
+        assert!(!non_ui_params.contains_key(TEXTURE_FONT_MATERIAL_PARAMETER_NAME));
     }
 }

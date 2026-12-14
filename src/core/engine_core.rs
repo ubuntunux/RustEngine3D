@@ -853,6 +853,7 @@ impl<'a> EngineCore<'a> {
 
         // destroy managers
         self.get_application_mut().terminate_application();
+        self._engine_resources.shutdown_async_loader();
         self._audio_manager.destroy_audio_manager();
         self._effect_manager.destroy_effect_manager();
         self._ui_manager.destroy_ui_manager(renderer_context.get_device());

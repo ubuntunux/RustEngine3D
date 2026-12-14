@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -5,6 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+
+static AUDIO_DECODE_MUTEX: Mutex<()> = Mutex::new(());
 
 use ash::vk;
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -32,6 +35,10 @@ pub enum AsyncLoadRequest {
         _mesh_name: String,
         _meta_data: MetaData,
     },
+    Audio {
+        _audio_name: String,
+        _meta_data: MetaData,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +63,23 @@ pub struct AsyncMeshData {
     pub _create_info: MeshDataCreateInfo,
 }
 
-#[derive(Debug, Clone)]
+pub struct AsyncAudioData {
+    pub _audio_name: String,
+    pub _chunk: sdl2::mixer::Chunk,
+}
+
+// Safety: `sdl2::mixer::Chunk` owns a heap-allocated `Mix_Chunk` decoded against the
+// immutable SDL mixer spec configured at startup. Worker threads serialize decoding via
+// `AUDIO_DECODE_MUTEX` and transfer ownership once over the mpsc channel to the main thread.
+unsafe impl Send for AsyncAudioData {}
+
+impl fmt::Debug for AsyncAudioData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncAudioData").field("_audio_name", &self._audio_name).finish()
+    }
+}
+
+#[derive(Debug)]
 pub enum AsyncLoadResult {
     Texture {
         _texture_name: String,
@@ -65,6 +88,10 @@ pub enum AsyncLoadResult {
     Mesh {
         _mesh_name: String,
         _result: Result<AsyncMeshData, String>,
+    },
+    Audio {
+        _audio_name: String,
+        _result: Result<AsyncAudioData, String>,
     },
 }
 
@@ -351,6 +378,24 @@ impl AsyncMeshData {
     }
 }
 
+impl AsyncAudioData {
+    pub fn load_from_meta(audio_name: &str, meta_data: &MetaData) -> Result<Self, String> {
+        if !meta_data._resource_file_path.is_file() {
+            return Err(format!(
+                "Audio file does not exist: {:?}",
+                meta_data._resource_file_path
+            ));
+        }
+        let _decode_guard = AUDIO_DECODE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = sdl2::mixer::Chunk::from_file(&meta_data._resource_file_path)
+            .map_err(|err| format!("Failed to load audio {:?}: {}", meta_data._resource_file_path, err))?;
+        Ok(AsyncAudioData {
+            _audio_name: audio_name.to_string(),
+            _chunk: chunk,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum LoadPriority {
@@ -465,6 +510,21 @@ impl AsyncResourceLoader {
                                         _result: load_res,
                                     }
                                 }
+                                AsyncLoadRequest::Audio {
+                                    _audio_name,
+                                    _meta_data,
+                                } => {
+                                    let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        AsyncAudioData::load_from_meta(&_audio_name, &_meta_data)
+                                    })) {
+                                        Ok(res) => res,
+                                        Err(_) => Err(format!("Worker panicked while loading audio '{}'", _audio_name)),
+                                    };
+                                    AsyncLoadResult::Audio {
+                                        _audio_name,
+                                        _result: load_res,
+                                    }
+                                }
                             };
 
                             if res_snd.send(result).is_err() {
@@ -515,6 +575,7 @@ impl AsyncResourceLoader {
             let matches = match &item._request {
                 AsyncLoadRequest::Texture { _texture_name, .. } => _texture_name == resource_name,
                 AsyncLoadRequest::Mesh { _mesh_name, .. } => _mesh_name == resource_name,
+                AsyncLoadRequest::Audio { _audio_name, .. } => _audio_name == resource_name,
             };
             if matches && item._priority < new_priority {
                 item._priority = new_priority;
@@ -628,5 +689,36 @@ mod tests {
         // Low가 마지막으로 나와야 함
         let third = heap.pop().unwrap();
         assert_eq!(third._priority, LoadPriority::Low);
+    }
+
+    #[test]
+    fn test_async_resource_loader_audio_request_runs_on_worker() {
+        let loader = AsyncResourceLoader::new(2);
+
+        let request = AsyncLoadRequest::Audio {
+            _audio_name: String::from("non_existent_shore_audio"),
+            _meta_data: MetaData::default(),
+        };
+
+        assert!(loader.send_request_with_priority(request, LoadPriority::High));
+
+        let mut received = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(1) {
+            if let Some(result) = loader.try_recv_result() {
+                match result {
+                    AsyncLoadResult::Audio { _audio_name, _result } => {
+                        assert_eq!(_audio_name, "non_existent_shore_audio");
+                        assert!(_result.is_err());
+                        received = true;
+                        break;
+                    }
+                    _ => panic!("Unexpected result type"),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(received, "Worker should process and return async audio result");
+        assert_eq!(loader.get_pending_count(), 0);
     }
 }

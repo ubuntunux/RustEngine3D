@@ -1615,6 +1615,7 @@ impl<'a> UIComponentInstance<'a> {
             self._original_text = String::from(text);
             self._text = String::from(text);
             self._changed_text = true;
+            self._changed_render_data = true;
             self.set_changed_layout(true);
         }
     }
