@@ -199,7 +199,7 @@ fn get_render_pass_data_create_infos_internal(
     opaque_depth_only: bool,
 ) -> Vec<RenderPassDataCreateInfo> {
     let depth_only_pixel_shader = if opaque_depth_only { "" } else { pixel_shader_file };
-    vec![
+    let mut create_infos = vec![
         render_object::capture_height_map::get_render_pass_data_create_info(
             renderer_data,
             RenderObjectType::Static,
@@ -269,72 +269,25 @@ fn get_render_pass_data_create_infos_internal(
             push_constant_data.clone(),
             descriptor_data_create_infos.clone(),
         ),
-        render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
-            renderer_data,
-            RenderObjectType::Static,
-            cull_mode,
-            0,
-            pipeline_data_name,
-            vertex_shader_file,
-            pixel_shader_file,
-            push_constant_data.clone(),
-            descriptor_data_create_infos.clone(),
-        ),
-        render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
-            renderer_data,
-            RenderObjectType::Static,
-            cull_mode,
-            1,
-            pipeline_data_name,
-            vertex_shader_file,
-            pixel_shader_file,
-            push_constant_data.clone(),
-            descriptor_data_create_infos.clone(),
-        ),
-        render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
-            renderer_data,
-            RenderObjectType::Static,
-            cull_mode,
-            2,
-            pipeline_data_name,
-            vertex_shader_file,
-            pixel_shader_file,
-            push_constant_data.clone(),
-            descriptor_data_create_infos.clone(),
-        ),
-        render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
-            renderer_data,
-            RenderObjectType::Static,
-            cull_mode,
-            3,
-            pipeline_data_name,
-            vertex_shader_file,
-            pixel_shader_file,
-            push_constant_data.clone(),
-            descriptor_data_create_infos.clone(),
-        ),
-        render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
-            renderer_data,
-            RenderObjectType::Static,
-            cull_mode,
-            4,
-            pipeline_data_name,
-            vertex_shader_file,
-            pixel_shader_file,
-            push_constant_data.clone(),
-            descriptor_data_create_infos.clone(),
-        ),
-        render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
-            renderer_data,
-            RenderObjectType::Static,
-            cull_mode,
-            5,
-            pipeline_data_name,
-            vertex_shader_file,
-            pixel_shader_file,
-            push_constant_data.clone(),
-            descriptor_data_create_infos.clone(),
-        ),
+    ];
+    if crate::constants::RENDER_OBJECT_FOR_LIGHT_PROBE {
+        for face in 0..6 {
+            create_infos.push(
+                render_object::render_forward_for_light_probe::get_render_pass_data_create_info(
+                    renderer_data,
+                    RenderObjectType::Static,
+                    cull_mode,
+                    face,
+                    pipeline_data_name,
+                    vertex_shader_file,
+                    pixel_shader_file,
+                    push_constant_data.clone(),
+                    descriptor_data_create_infos.clone(),
+                ),
+            );
+        }
+    }
+    create_infos.extend([
         render_object::render_shadow::get_render_pass_data_create_info(
             renderer_data,
             RenderObjectType::Static,
@@ -353,5 +306,6 @@ fn get_render_pass_data_create_infos_internal(
             push_constant_data.clone(),
             descriptor_data_create_infos.clone(),
         ),
-    ]
+    ]);
+    create_infos
 }

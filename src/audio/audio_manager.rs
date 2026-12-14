@@ -156,6 +156,7 @@ pub struct AudioManager {
     pub _bgm_audio_bank_data: Option<RcRefCell<AudioBankData>>,
     pub _bgm_audio_instance: Option<RcRefCell<AudioInstance>>,
     pub _bgm_volume: Option<f32>,
+    _pending_bgm: Option<(String, Option<f32>)>,
     pub _played_audio_names_per_frame: HashSet<String>,
     _pending_audio_plays: Vec<PendingAudioPlay>,
     pub _audio_subsystem: AudioSubsystem,
@@ -250,6 +251,7 @@ impl AudioManager {
             _bgm_audio_bank_data: None,
             _bgm_audio_instance: None,
             _bgm_volume: None,
+            _pending_bgm: None,
             _played_audio_names_per_frame: HashSet::new(),
             _pending_audio_plays: Vec::new(),
             _audio_subsystem: audio_subsystem,
@@ -806,10 +808,13 @@ impl AudioManager {
             if let Some(bgm_volume) = self._bgm_volume {
                 self.set_bgm_volume(bgm_volume);
             }
+        } else {
+            self._pending_bgm = Some((audio_data_name.to_string(), audio_volume));
         }
     }
 
     pub fn stop_bgm(&mut self) {
+        self._pending_bgm = None;
         if let Some(prev_audio_instance) = self._bgm_audio_instance.as_ref() {
             self.stop_audio_instance(prev_audio_instance);
         }
@@ -890,6 +895,21 @@ impl AudioManager {
 
     pub fn update_audio_manager(&mut self) {
         self._played_audio_names_per_frame.clear();
+
+        if let Some((bgm_name, bgm_vol)) = self._pending_bgm.clone() {
+            let audio_resource_data = get_engine_resources_mut().get_audio_bank_data_async(&bgm_name);
+            if let ResourceData::AudioBank(audio_bank_data) = audio_resource_data {
+                self.stop_bgm();
+                self._bgm_audio_bank_data = Some(audio_bank_data.clone());
+                self._bgm_audio_instance = self.play_audio_bank_data(&audio_bank_data, AudioLoop::ONCE, bgm_vol);
+                if self._bgm_volume.is_none() {
+                    self._bgm_volume = bgm_vol;
+                }
+                if let Some(bgm_volume) = self._bgm_volume {
+                    self.set_bgm_volume(bgm_volume);
+                }
+            }
+        }
 
         if !self._pending_audio_plays.is_empty() {
             let now = Instant::now();

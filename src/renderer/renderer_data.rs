@@ -978,6 +978,12 @@ impl<'a> RendererData<'a> {
         } else {
             unsafe { std::mem::transmute(0) }
         };
+        if self._debug_render_target == RenderTargetType::DynamicFontAtlas {
+            crate::core::engine_service_locator::get_ui_manager()
+                ._font_data
+                .borrow()
+                .sync_dynamic_font_atlas_render_target(self.get_renderer_context());
+        }
         log::info!(
             "Current DebugRenderTarget: {:?} mip({})",
             self._debug_render_target,
@@ -993,6 +999,12 @@ impl<'a> RendererData<'a> {
         } else {
             unsafe { std::mem::transmute(enum_to_int - 1) }
         };
+        if self._debug_render_target == RenderTargetType::DynamicFontAtlas {
+            crate::core::engine_service_locator::get_ui_manager()
+                ._font_data
+                .borrow()
+                .sync_dynamic_font_atlas_render_target(self.get_renderer_context());
+        }
         log::info!(
             "Current DebugRenderTarget: {:?} mip({})",
             self._debug_render_target,

@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-static AUDIO_DECODE_MUTEX: Mutex<()> = Mutex::new(());
+pub(crate) static AUDIO_DECODE_MUTEX: Mutex<()> = Mutex::new(());
 
 use ash::vk;
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -569,6 +569,17 @@ impl AsyncResourceLoader {
 
     pub fn boost_priority(&self, resource_name: &str, new_priority: LoadPriority) -> bool {
         let mut lock = self._queue_state.lock().unwrap();
+        let needs_boost = lock._queue.iter().any(|item| {
+            let matches = match &item._request {
+                AsyncLoadRequest::Texture { _texture_name, .. } => _texture_name == resource_name,
+                AsyncLoadRequest::Mesh { _mesh_name, .. } => _mesh_name == resource_name,
+                AsyncLoadRequest::Audio { _audio_name, .. } => _audio_name == resource_name,
+            };
+            matches && item._priority < new_priority
+        });
+        if !needs_boost {
+            return false;
+        }
         let mut found = false;
         let mut items: Vec<PrioritizedRequest> = lock._queue.drain().collect();
         for item in items.iter_mut() {

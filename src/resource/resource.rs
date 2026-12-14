@@ -694,45 +694,16 @@ impl MetaData {
         let mut meta_file_path: PathBuf = resource_file_path.clone();
         meta_file_path.set_extension(EXT_META_FILE);
 
-        if !constants::is_development() || meta_file_path.is_file() {
-            return MetaData {
-                _is_engine_resource: resource_file_path.starts_with(ENGINE_RESOURCE_PATH),
-                _meta_file_path: meta_file_path,
-                _resource_version: 0,
-                _resource_file_path: resource_file_path.clone(),
-                _resource_modify_time: SystemTime::UNIX_EPOCH,
-                _source_file_path: source_file_path.clone(),
-                _source_modify_time: SystemTime::UNIX_EPOCH,
-                _source_changed: false,
-            };
-        }
-
-        let resource_modify_time =
-            fs::metadata(&resource_file_path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-        let source_modify_time =
-            fs::metadata(&source_file_path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-
-        let meta_data = MetaData {
+        MetaData {
             _is_engine_resource: resource_file_path.starts_with(ENGINE_RESOURCE_PATH),
-            _meta_file_path: meta_file_path.clone(),
+            _meta_file_path: meta_file_path,
             _resource_version: 0,
             _resource_file_path: resource_file_path.clone(),
-            _resource_modify_time: resource_modify_time,
+            _resource_modify_time: SystemTime::UNIX_EPOCH,
             _source_file_path: source_file_path.clone(),
-            _source_modify_time: source_modify_time,
+            _source_modify_time: SystemTime::UNIX_EPOCH,
             _source_changed: false,
-        };
-
-        if let Some(parent) = meta_file_path.parent() {
-            let _ = fs::create_dir_all(parent);
         }
-        if let Ok(mut write_meta_file) = File::create(&meta_file_path) {
-            if let Ok(mut write_meta_contents) = serde_json::to_string(&meta_data) {
-                write_meta_contents = write_meta_contents.replace(",\"", ",\n\"");
-                let _ = write_meta_file.write_all(write_meta_contents.as_bytes());
-            }
-        }
-        meta_data
     }
 }
 
@@ -763,7 +734,9 @@ impl<'a> EngineResources<'a> {
             _gc_check_timer: 0.0,
             _gc_timeout_sec: DEFAULT_RESOURCE_GC_TIMEOUT_SEC,
             _callback_load_render_pass_create_infos: callback_load_render_pass_create_info,
-            _async_loader: Some(AsyncResourceLoader::new(2)),
+            _async_loader: Some(AsyncResourceLoader::new(
+                std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2),
+            )),
             _vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             _enable_budget_gc: true,
             _async_load_time_slice_ms: DEFAULT_ASYNC_LOAD_TIME_SLICE_MS,
@@ -2157,7 +2130,25 @@ impl<'a> EngineResources<'a> {
         }
 
         for bank_name in banks_to_preload {
-            let _ = self.get_audio_bank_data(&bank_name);
+            if let Some(bank_entry) = self._audio_bank_data_map.get_mut(&bank_name) {
+                bank_entry.pin();
+            }
+            let clip_names: Vec<String> =
+                if let ResourceData::AudioBank(audio_bank) = self.get_audio_bank_data(&bank_name) {
+                    audio_bank
+                        .borrow()
+                        ._audio_data_list
+                        .iter()
+                        .map(|audio_rc| audio_rc.borrow()._audio_name.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            for clip_name in clip_names {
+                if let Some(clip_entry) = self._audio_data_map.get_mut(&clip_name) {
+                    clip_entry.pin();
+                }
+            }
         }
     }
 
@@ -2187,6 +2178,8 @@ impl<'a> EngineResources<'a> {
         if let Some(entry) = self._audio_data_map.get(resource_name) {
             if let Some(audio_data) = entry.get_or_load(|audio_name, meta| {
                 if meta._resource_file_path.is_file() {
+                    let _decode_guard =
+                        crate::resource::async_loader::AUDIO_DECODE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
                     match sdl2::mixer::Chunk::from_file(&meta._resource_file_path) {
                         Ok(chunk) => Some(AudioData {
                             _audio_name: audio_name.to_string(),

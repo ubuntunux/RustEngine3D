@@ -283,9 +283,11 @@ impl FontData {
                     atlas._atlas_width,
                 );
                 let renderer_data = renderer_context.get_renderer_data();
-                if let Some(rt) = renderer_data
-                    ._render_target_data_map
-                    .get(&crate::renderer::render_target::RenderTargetType::DynamicFontAtlas)
+                if renderer_data._debug_render_target
+                    == crate::renderer::render_target::RenderTargetType::DynamicFontAtlas
+                    && let Some(rt) = renderer_data
+                        ._render_target_data_map
+                        .get(&crate::renderer::render_target::RenderTargetType::DynamicFontAtlas)
                 {
                     renderer_context.update_texture_region_r8(rt, x, y, w, h, &atlas._pixels, atlas._atlas_width);
                 }
@@ -312,16 +314,6 @@ impl FontData {
                     atlas._atlas_width,
                 );
             }
-        }
-    }
-
-    pub fn get_stroke_bias(&self) -> f32 {
-        self._dynamic_atlas.as_ref().map(|atlas| atlas.borrow().get_stroke_bias()).unwrap_or(0.0)
-    }
-
-    pub fn set_stroke_bias(&self, stroke_bias: f32) {
-        if let Some(atlas) = &self._dynamic_atlas {
-            atlas.borrow_mut().set_stroke_bias(stroke_bias);
         }
     }
 }

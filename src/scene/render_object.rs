@@ -19,19 +19,18 @@ use crate::vulkan_context::render_pass::PipelinePushConstantData;
 use nalgebra::{Matrix4, Vector3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use strum::EnumCount;
 use strum_macros::EnumCount as EnumCountMacro;
 
-static DUMMY_TRANSFORM: OnceLock<TransformObjectData> = OnceLock::new();
-
 thread_local! {
+    static DUMMY_TRANSFORM: std::cell::UnsafeCell<TransformObjectData> =
+        std::cell::UnsafeCell::new(TransformObjectData::create_transform_object_data());
     static DUMMY_ANIMATION_PLAY_INFO: std::cell::UnsafeCell<AnimationPlayInfo> =
         std::cell::UnsafeCell::new(AnimationPlayInfo::default());
 }
 
 fn get_dummy_transform() -> &'static mut TransformObjectData {
-    ptr_as_mut(DUMMY_TRANSFORM.get_or_init(TransformObjectData::create_transform_object_data))
+    DUMMY_TRANSFORM.with(|cell| unsafe { &mut *cell.get() })
 }
 
 fn get_dummy_animation_play_info() -> &'static mut AnimationPlayInfo {

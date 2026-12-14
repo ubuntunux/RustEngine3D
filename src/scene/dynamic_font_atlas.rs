@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use nalgebra::{Vector2, Vector4};
+use nalgebra::Vector2;
 use swash::scale::image::Image as SwashImage;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::shape::ShapeContext;
 use swash::zeno::Format;
 use swash::{CacheKey, FontRef};
 
-use crate::scene::font::{FontData, GlyphMetric};
+use crate::scene::font::FontData;
 
 pub const DYNAMIC_FONT_ATLAS_SIZE: u32 = 2048;
 pub const DYNAMIC_FONT_CELL_SIZE: u32 = 64;
@@ -53,7 +53,6 @@ pub struct DynamicFontAtlas {
     pub _font_cache_key: CacheKey,
     pub _atlas_width: u32,
     pub _atlas_height: u32,
-    pub _stroke_bias: f32,
     pub _pixels: Vec<u8>,
     _shelves: Vec<AtlasShelf>,
     _next_shelf_y: u32,
@@ -83,14 +82,6 @@ impl DynamicFontAtlas {
         let (font_offset, font_cache_key) =
             FontRef::from_index(&font_bytes, 0).map(|f| (f.offset, f.key)).unwrap_or_else(|| (0, CacheKey::new()));
 
-        let stroke_bias = if font_name.contains("Ubuntu") {
-            0.65
-        } else if font_name.contains("Nanum") {
-            0.35
-        } else {
-            0.15
-        };
-
         DynamicFontAtlas {
             _font_name: font_name.to_string(),
             _font_bytes: font_bytes,
@@ -98,7 +89,6 @@ impl DynamicFontAtlas {
             _font_cache_key: font_cache_key,
             _atlas_width: atlas_w,
             _atlas_height: atlas_h,
-            _stroke_bias: stroke_bias,
             _pixels: vec![0u8; (atlas_w * atlas_h) as usize],
             _shelves: Vec::with_capacity(64),
             _next_shelf_y: 0,
@@ -126,14 +116,6 @@ impl DynamicFontAtlas {
             offset: self._font_offset,
             key: self._font_cache_key,
         })
-    }
-
-    pub fn get_stroke_bias(&self) -> f32 {
-        self._stroke_bias
-    }
-
-    pub fn set_stroke_bias(&mut self, stroke_bias: f32) {
-        self._stroke_bias = stroke_bias;
     }
 
     pub fn get_generation(&self) -> u64 {
@@ -444,24 +426,6 @@ impl DynamicFontAtlas {
         self._glyph_map.get(&(ch, clamped_size)).copied()
     }
 
-    /// Legacy compatibility helper returning a normalized `GlyphMetric` at `DYNAMIC_FONT_DEFAULT_PREWARM_SIZE`.
-    pub fn get_or_create_legacy_metric(&mut self, ch: char) -> Option<GlyphMetric> {
-        let px = DYNAMIC_FONT_DEFAULT_PREWARM_SIZE;
-        let m = self.get_or_create_glyph_at_size(ch, px)?;
-        let line = self.get_line_metrics(px);
-        let inv_em = 1.0 / px as f32;
-        let x1 = m._placement_left * inv_em;
-        let y1 = (line._baseline_offset - m._placement_top) * inv_em;
-        let x2 = (m._placement_left + m._pixel_width) * inv_em;
-        let y2 = (line._baseline_offset - m._placement_top + m._pixel_height) * inv_em;
-        Some(GlyphMetric {
-            _uv_min: m._uv_min,
-            _uv_max: m._uv_max,
-            _plane_bounds: Vector4::new(x1, y1, x2, y2),
-            _advance_x: m._advance_x * inv_em,
-        })
-    }
-
     pub fn prewarm_ascii(&mut self) {
         self.prewarm_ascii_at_size(DYNAMIC_FONT_DEFAULT_PREWARM_SIZE);
     }
@@ -538,13 +502,6 @@ mod tests {
         assert!(atlas.get_glyph_metric_at_size('A', DYNAMIC_FONT_DEFAULT_PREWARM_SIZE).is_some());
         assert!(atlas.get_glyph_metric_at_size('z', DYNAMIC_FONT_DEFAULT_PREWARM_SIZE).is_some());
         assert!(atlas.get_glyph_metric_at_size('9', DYNAMIC_FONT_DEFAULT_PREWARM_SIZE).is_some());
-
-        // Check stroke bias compatibility defaults
-        assert_eq!(atlas.get_stroke_bias(), 0.15);
-        let ubuntu_atlas = DynamicFontAtlas::create_dynamic_font_atlas("UbuntuSansMono-Regular", vec![]);
-        assert_eq!(ubuntu_atlas.get_stroke_bias(), 0.65);
-        let nanum_atlas = DynamicFontAtlas::create_dynamic_font_atlas("NanumGothicCoding-Regular", vec![]);
-        assert_eq!(nanum_atlas.get_stroke_bias(), 0.35);
 
         // Monospace D2Coding: 'i' and 'W' share equal halfwidth advance
         let i_metric = atlas.get_glyph_metric_at_size('i', DYNAMIC_FONT_DEFAULT_PREWARM_SIZE).unwrap();
