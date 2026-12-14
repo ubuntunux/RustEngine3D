@@ -25,11 +25,8 @@ use crate::vulkan_context::texture::TextureData;
 use crate::vulkan_context::vulkan_context::SwapchainArray;
 
 pub const UI_RENDER_FONT_PADDING_RATIO: f32 = 0.7;
-pub const USE_DISTANCE_FIELD: bool = false;
 pub const FONT_SIZE: u32 = 80;
 pub const FONT_PADDING: u32 = 1;
-pub const KOREAN_FONT_CELL_SIZE: u32 = 64;
-pub const KOREAN_FONT_RENDER_SIZE: f32 = 48.0;
 
 #[repr(C)]
 pub struct RenderTextInfo {
@@ -266,6 +263,44 @@ impl FontData {
 
     pub fn has_glyph_metrics(&self) -> bool {
         self._dynamic_atlas.is_some() || !self._glyphs.is_empty()
+    }
+
+    pub fn sync_dynamic_font_atlas_cmd(&self, command_buffer: vk::CommandBuffer, renderer_context: &RendererContext) {
+        if let Some(atlas_cell) = &self._dynamic_atlas {
+            let mut atlas = atlas_cell.borrow_mut();
+            if let Some((x, y, w, h)) = atlas.get_dirty_rect() {
+                let texture_data = self._texture.borrow();
+                renderer_context.record_update_texture_region_r8(
+                    command_buffer,
+                    &texture_data,
+                    x,
+                    y,
+                    w,
+                    h,
+                    &atlas._pixels,
+                    atlas._atlas_width,
+                );
+                let renderer_data = renderer_context.get_renderer_data();
+                if renderer_data._debug_render_target
+                    == crate::renderer::render_target::RenderTargetType::DynamicFontAtlas
+                    && let Some(rt) = renderer_data
+                        ._render_target_data_map
+                        .get(&crate::renderer::render_target::RenderTargetType::DynamicFontAtlas)
+                {
+                    renderer_context.record_update_texture_region_r8(
+                        command_buffer,
+                        rt,
+                        x,
+                        y,
+                        w,
+                        h,
+                        &atlas._pixels,
+                        atlas._atlas_width,
+                    );
+                }
+                atlas.clear_dirty();
+            }
+        }
     }
 
     pub fn sync_dynamic_font_atlas(&self, renderer_context: &RendererContext) {
@@ -852,6 +887,7 @@ impl FontManager {
                 skip_check,
             );
             let font_data = self._ascii.borrow();
+            font_data.sync_dynamic_font_atlas_cmd(command_buffer, renderer_context);
             let framebuffer_data = engine_resources.get_framebuffer_data("render_font").borrow();
             let material_instance_data = engine_resources.get_material_instance_data("ui/render_font").borrow();
             let pipeline_binding_data = material_instance_data.get_default_pipeline_binding_data();
@@ -899,7 +935,6 @@ impl FontManager {
     }
 
     pub fn update_font_manager(&self) {
-        let renderer_context = get_renderer_context();
         let font_data = self._ascii.borrow();
         if self._show && !self._logs.is_empty() && font_data.is_dynamic() {
             let debug_size = if self._text_render_data._font_size > 0 {
@@ -912,7 +947,6 @@ impl FontManager {
                 font_data.ensure_glyphs_at_size(line, px_size);
             }
         }
-        font_data.sync_dynamic_font_atlas(renderer_context);
     }
 }
 

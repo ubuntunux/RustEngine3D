@@ -1569,13 +1569,10 @@ fn create_texture_data_inner<T: Copy>(
     }
 }
 
-fn update_texture_data_region_typed<T: Copy>(
+fn prepare_texture_region_staging_buffer<T: Copy>(
     device: &Device,
-    command_pool: vk::CommandPool,
-    command_queue: vk::Queue,
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
     debug_utils_device: &ext::debug_utils::Device,
-    texture_data: &TextureData,
     offset_x: u32,
     offset_y: u32,
     width: u32,
@@ -1583,9 +1580,9 @@ fn update_texture_data_region_typed<T: Copy>(
     data: &[T],
     row_pitch_pixels: u32,
     zero_pixel: T,
-) {
+) -> Option<buffer::BufferData> {
     if width == 0 || height == 0 || data.is_empty() {
-        return;
+        return None;
     }
 
     let sub_pixel_count = (width * height) as usize;
@@ -1629,102 +1626,202 @@ fn update_texture_data_region_typed<T: Copy>(
         device.unmap_memory(staging_buffer_data._buffer_memory);
     }
 
+    Some(staging_buffer_data)
+}
+
+unsafe fn record_texture_region_copy_commands(
+    device: &Device,
+    command_buffer: vk::CommandBuffer,
+    texture_data: &TextureData,
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    staging_buffer: vk::Buffer,
+) {
     let image_aspect = get_image_aspect_by_format(texture_data._image_format);
     let target_layout = texture_data._image_info.image_layout;
+
+    let barrier = vk::ImageMemoryBarrier {
+        s_type: vk::StructureType::IMAGE_MEMORY_BARRIER,
+        src_access_mask: vk::AccessFlags::SHADER_READ,
+        dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+        old_layout: target_layout,
+        new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+        image: texture_data._image,
+        subresource_range: vk::ImageSubresourceRange {
+            aspect_mask: image_aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        ..Default::default()
+    };
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+
+        let regions: [vk::BufferImageCopy; 1] = [vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: image_aspect,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D {
+                x: offset_x as i32,
+                y: offset_y as i32,
+                z: 0,
+            },
+            image_extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        }];
+
+        device.cmd_copy_buffer_to_image(
+            command_buffer,
+            staging_buffer,
+            texture_data._image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+
+        let barrier_back = vk::ImageMemoryBarrier {
+            s_type: vk::StructureType::IMAGE_MEMORY_BARRIER,
+            src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::SHADER_READ,
+            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            new_layout: target_layout,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image: texture_data._image,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: image_aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            ..Default::default()
+        };
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier_back],
+        );
+    }
+}
+
+fn update_texture_data_region_typed<T: Copy>(
+    device: &Device,
+    command_pool: vk::CommandPool,
+    command_queue: vk::Queue,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    debug_utils_device: &ext::debug_utils::Device,
+    texture_data: &TextureData,
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    data: &[T],
+    row_pitch_pixels: u32,
+    zero_pixel: T,
+) {
+    let Some(staging_buffer_data) = prepare_texture_region_staging_buffer(
+        device,
+        memory_properties,
+        debug_utils_device,
+        offset_x,
+        offset_y,
+        width,
+        height,
+        data,
+        row_pitch_pixels,
+        zero_pixel,
+    ) else {
+        return;
+    };
+
     run_commands_once(
         device,
         command_pool,
         command_queue,
         |device: &Device, command_buffer: vk::CommandBuffer| unsafe {
-            let barrier = vk::ImageMemoryBarrier {
-                s_type: vk::StructureType::IMAGE_MEMORY_BARRIER,
-                src_access_mask: vk::AccessFlags::SHADER_READ,
-                dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                old_layout: target_layout,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image: texture_data._image,
-                subresource_range: vk::ImageSubresourceRange {
-                    aspect_mask: image_aspect,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                ..Default::default()
-            };
-            device.cmd_pipeline_barrier(
+            record_texture_region_copy_commands(
+                device,
                 command_buffer,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-
-            let regions: [vk::BufferImageCopy; 1] = [vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: image_aspect,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: vk::Offset3D {
-                    x: offset_x as i32,
-                    y: offset_y as i32,
-                    z: 0,
-                },
-                image_extent: vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                },
-            }];
-
-            device.cmd_copy_buffer_to_image(
-                command_buffer,
+                texture_data,
+                offset_x,
+                offset_y,
+                width,
+                height,
                 staging_buffer_data._buffer,
-                texture_data._image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &regions,
-            );
-
-            let barrier_back = vk::ImageMemoryBarrier {
-                s_type: vk::StructureType::IMAGE_MEMORY_BARRIER,
-                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ,
-                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                new_layout: target_layout,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image: texture_data._image,
-                subresource_range: vk::ImageSubresourceRange {
-                    aspect_mask: image_aspect,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                ..Default::default()
-            };
-            device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier_back],
             );
         },
     );
 
     buffer::destroy_buffer_data(device, &staging_buffer_data);
+}
+
+/// Records an inline R8 sub-region upload onto an active primary command buffer (outside any render pass)
+/// and returns the staging buffer so the caller can defer its destruction until the frame fence completes.
+pub fn record_update_texture_data_region_r8(
+    device: &Device,
+    command_buffer: vk::CommandBuffer,
+    memory_properties: &vk::PhysicalDeviceMemoryProperties,
+    debug_utils_device: &ext::debug_utils::Device,
+    texture_data: &TextureData,
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    data: &[u8],
+    row_pitch_pixels: u32,
+) -> Option<buffer::BufferData> {
+    let staging_buffer_data = prepare_texture_region_staging_buffer(
+        device,
+        memory_properties,
+        debug_utils_device,
+        offset_x,
+        offset_y,
+        width,
+        height,
+        data,
+        row_pitch_pixels,
+        0u8,
+    )?;
+    unsafe {
+        record_texture_region_copy_commands(
+            device,
+            command_buffer,
+            texture_data,
+            offset_x,
+            offset_y,
+            width,
+            height,
+            staging_buffer_data._buffer,
+        );
+    }
+    Some(staging_buffer_data)
 }
 
 pub fn update_texture_data_region(

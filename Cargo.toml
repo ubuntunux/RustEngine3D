@@ -23,7 +23,6 @@ nalgebra = {version = "0.35", features = ["serde-serialize"]}
 nalgebra-glm = "0.21"
 rand = "0.10"
 regex = "1.12"
-rusttype = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sdl2 = { version = "0.38", features = ["mixer"] }
@@ -38,7 +37,7 @@ rayon = "1.10"
 rusty_dds = { version = "0.11.6", default-features = false, features = ["encode", "simd"] }
 
 [lib]
-crate-type = ["lib", "cdylib"]
+crate-type = ["lib"]
 
 [[example]]
 name = "example"

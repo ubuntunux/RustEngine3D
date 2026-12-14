@@ -128,6 +128,7 @@ pub struct RendererContext<'a> {
     pub _frame_fences: Vec<vk::Fence>,
     pub _command_pool: vk::CommandPool,
     pub _transfer_command_pool: vk::CommandPool,
+    pub _deferred_destroy_buffers: std::cell::RefCell<Vec<Vec<buffer::BufferData>>>,
     pub _command_buffers: SwapchainArray<CommandBuffer>,
     pub _render_features: RenderFeatures,
     pub _image_samplers: ImageSamplerData,
@@ -388,6 +389,9 @@ impl<'a> RendererContext<'a> {
                 _frame_fences: frame_fences,
                 _command_pool: command_pool,
                 _transfer_command_pool: transfer_command_pool,
+                _deferred_destroy_buffers: std::cell::RefCell::new(
+                    (0..constants::MAX_FRAME_COUNT).map(|_| Vec::new()).collect(),
+                ),
                 _command_buffers: command_buffers,
                 _render_features: render_features,
                 _image_samplers: ImageSamplerData::default(),
@@ -628,6 +632,42 @@ impl<'a> RendererContext<'a> {
             row_pitch_pixels,
         );
     }
+    pub fn record_update_texture_region_r8(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        texture_data: &TextureData,
+        offset_x: u32,
+        offset_y: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        row_pitch_pixels: u32,
+    ) {
+        if let Some(staging_buffer) = texture::record_update_texture_data_region_r8(
+            self.get_device(),
+            command_buffer,
+            self.get_device_memory_properties(),
+            self.get_debug_utils(),
+            texture_data,
+            offset_x,
+            offset_y,
+            width,
+            height,
+            data,
+            row_pitch_pixels,
+        ) {
+            let frame_slot = (self._frame_index as usize) % (constants::MAX_FRAME_COUNT as usize);
+            self._deferred_destroy_buffers.borrow_mut()[frame_slot].push(staging_buffer);
+        }
+    }
+    fn flush_deferred_destroy_buffers(&self, frame_index: usize) {
+        let mut slots = self._deferred_destroy_buffers.borrow_mut();
+        if let Some(buffers) = slots.get_mut(frame_index) {
+            for staging in buffers.drain(..) {
+                buffer::destroy_buffer_data(self.get_device(), &staging);
+            }
+        }
+    }
     pub fn create_geometry_buffer(
         &self,
         geometry_name: &String,
@@ -648,6 +688,9 @@ impl<'a> RendererContext<'a> {
     }
     pub fn destroy_renderer_context(&mut self) {
         self.device_wait_idle();
+        for frame_slot in 0..(constants::MAX_FRAME_COUNT as usize) {
+            self.flush_deferred_destroy_buffers(frame_slot);
+        }
         if self.get_use_ray_tracing() {
             self.destroy_ray_tracing_data();
         }
@@ -1593,6 +1636,7 @@ impl<'a> RendererContext<'a> {
             {
                 let _prof = crate::utilities::scope_profiler::cpu_profile_scope("VkFenceWait");
                 self._device.wait_for_fences(&[frame_fence], true, u64::MAX).expect("vkWaitForFences failed!");
+                self.flush_deferred_destroy_buffers(frame_index);
                 self._gpu_profiler.resolve_frame_results(&self._device, frame_index);
             }
 

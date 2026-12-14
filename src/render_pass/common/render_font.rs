@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::constants;
-use crate::scene::font::{self, FontVertexData, PushConstant_RenderFont};
+use crate::scene::font::{FontVertexData, PushConstant_RenderFont};
 use crate::utilities::system::enum_to_string;
 use crate::vulkan_context::descriptor::{DescriptorDataCreateInfo, DescriptorResourceType};
 use crate::vulkan_context::framebuffer::FramebufferDataCreateInfo;
@@ -71,11 +71,7 @@ pub fn get_render_pass_data_create_info(renderer_data: &RendererData) -> RenderP
         _pipeline_data_create_info_name: String::from("render_font"),
         _pipeline_vertex_shader_file: PathBuf::from("ui/render_font.vert"),
         _pipeline_fragment_shader_file: PathBuf::from("ui/render_font.frag"),
-        _pipeline_shader_defines: if font::USE_DISTANCE_FIELD {
-            vec![String::from("USE_DISTANCE_FIELD")]
-        } else {
-            Vec::new()
-        },
+        _pipeline_shader_defines: Vec::new(),
         _pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
         _pipeline_dynamic_states: vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR],
         _pipeline_sample_count: sample_count,
