@@ -447,128 +447,102 @@ struct PriorityQueueState {
 pub struct AsyncResourceLoader {
     _queue_state: Arc<Mutex<PriorityQueueState>>,
     _condvar: Arc<std::sync::Condvar>,
+    _audio_queue_state: Arc<Mutex<PriorityQueueState>>,
+    _audio_condvar: Arc<std::sync::Condvar>,
     pub _result_receiver: Receiver<AsyncLoadResult>,
+    pub _audio_result_receiver: Receiver<AsyncLoadResult>,
     pub _worker_handles: Vec<JoinHandle<()>>,
     pub _pending_count: Arc<AtomicUsize>,
+    pub _audio_pending_count: Arc<AtomicUsize>,
 }
 
 impl AsyncResourceLoader {
-    pub fn new(num_workers: usize) -> Self {
-        let (result_sender, result_receiver) = channel::<AsyncLoadResult>();
-        let queue_state = Arc::new(Mutex::new(PriorityQueueState::default()));
-        let condvar = Arc::new(std::sync::Condvar::new());
-        let pending_count = Arc::new(AtomicUsize::new(0));
+    fn execute_request(request: AsyncLoadRequest) -> AsyncLoadResult {
+        match request {
+            AsyncLoadRequest::Texture {
+                _texture_name,
+                _meta_data,
+            } => {
+                let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    AsyncTextureData::load_from_meta(&_texture_name, &_meta_data)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err(format!("Worker panicked while loading texture '{}'", _texture_name)),
+                };
+                AsyncLoadResult::Texture {
+                    _texture_name,
+                    _result: load_res,
+                }
+            }
+            AsyncLoadRequest::Mesh { _mesh_name, _meta_data } => {
+                let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    AsyncMeshData::load_from_meta(&_mesh_name, &_meta_data)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err(format!("Worker panicked while loading mesh '{}'", _mesh_name)),
+                };
+                AsyncLoadResult::Mesh {
+                    _mesh_name,
+                    _result: load_res,
+                }
+            }
+            AsyncLoadRequest::Audio {
+                _audio_name,
+                _meta_data,
+            } => {
+                let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    AsyncAudioData::load_from_meta(&_audio_name, &_meta_data)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => Err(format!("Worker panicked while loading audio '{}'", _audio_name)),
+                };
+                AsyncLoadResult::Audio {
+                    _audio_name,
+                    _result: load_res,
+                }
+            }
+        }
+    }
 
-        let mut worker_handles = Vec::with_capacity(num_workers);
-        for worker_id in 0..num_workers {
-            let q_state = Arc::clone(&queue_state);
-            let cvar = Arc::clone(&condvar);
-            let res_snd = result_sender.clone();
-            let handle = thread::Builder::new()
-                .name(format!("ResourceLoaderWorker-{}", worker_id))
-                .spawn(move || {
-                    loop {
-                        let request = {
-                            let mut lock = q_state.lock().unwrap();
-                            while lock._queue.is_empty() && !lock._is_shutdown {
-                                lock = cvar.wait(lock).unwrap();
-                            }
-                            if lock._is_shutdown && lock._queue.is_empty() {
-                                break;
-                            }
-                            lock._queue.pop()
-                        };
+    fn spawn_worker(
+        name: String,
+        queue_state: Arc<Mutex<PriorityQueueState>>,
+        condvar: Arc<std::sync::Condvar>,
+        result_sender: std::sync::mpsc::Sender<AsyncLoadResult>,
+    ) -> JoinHandle<()> {
+        thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                loop {
+                    let request = {
+                        let mut lock = queue_state.lock().unwrap();
+                        while lock._queue.is_empty() && !lock._is_shutdown {
+                            lock = condvar.wait(lock).unwrap();
+                        }
+                        if lock._is_shutdown && lock._queue.is_empty() {
+                            break;
+                        }
+                        lock._queue.pop()
+                    };
 
-                        if let Some(prioritized_req) = request {
-                            let result = match prioritized_req._request {
-                                AsyncLoadRequest::Texture {
-                                    _texture_name,
-                                    _meta_data,
-                                } => {
-                                    let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        AsyncTextureData::load_from_meta(&_texture_name, &_meta_data)
-                                    })) {
-                                        Ok(res) => res,
-                                        Err(_) => {
-                                            Err(format!("Worker panicked while loading texture '{}'", _texture_name))
-                                        }
-                                    };
-                                    AsyncLoadResult::Texture {
-                                        _texture_name,
-                                        _result: load_res,
-                                    }
-                                }
-                                AsyncLoadRequest::Mesh { _mesh_name, _meta_data } => {
-                                    let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        AsyncMeshData::load_from_meta(&_mesh_name, &_meta_data)
-                                    })) {
-                                        Ok(res) => res,
-                                        Err(_) => Err(format!("Worker panicked while loading mesh '{}'", _mesh_name)),
-                                    };
-                                    AsyncLoadResult::Mesh {
-                                        _mesh_name,
-                                        _result: load_res,
-                                    }
-                                }
-                                AsyncLoadRequest::Audio {
-                                    _audio_name,
-                                    _meta_data,
-                                } => {
-                                    let load_res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        AsyncAudioData::load_from_meta(&_audio_name, &_meta_data)
-                                    })) {
-                                        Ok(res) => res,
-                                        Err(_) => Err(format!("Worker panicked while loading audio '{}'", _audio_name)),
-                                    };
-                                    AsyncLoadResult::Audio {
-                                        _audio_name,
-                                        _result: load_res,
-                                    }
-                                }
-                            };
-
-                            if res_snd.send(result).is_err() {
-                                break;
-                            }
+                    if let Some(prioritized_req) = request {
+                        let result = Self::execute_request(prioritized_req._request);
+                        if result_sender.send(result).is_err() {
+                            break;
                         }
                     }
-                })
-                .expect("Failed to spawn resource loader worker thread");
-            worker_handles.push(handle);
-        }
-
-        AsyncResourceLoader {
-            _queue_state: queue_state,
-            _condvar: condvar,
-            _result_receiver: result_receiver,
-            _worker_handles: worker_handles,
-            _pending_count: pending_count,
-        }
+                }
+            })
+            .expect("Failed to spawn resource loader worker thread")
     }
 
-    pub fn send_request_with_priority(&self, request: AsyncLoadRequest, priority: LoadPriority) -> bool {
-        let mut lock = self._queue_state.lock().unwrap();
-        if lock._is_shutdown {
-            return false;
-        }
-        let seq = lock._next_sequence;
-        lock._next_sequence += 1;
-        lock._queue.push(PrioritizedRequest {
-            _priority: priority,
-            _sequence: seq,
-            _request: request,
-        });
-        self._pending_count.fetch_add(1, Ordering::SeqCst);
-        self._condvar.notify_one();
-        true
-    }
-
-    pub fn send_request(&self, request: AsyncLoadRequest) -> bool {
-        self.send_request_with_priority(request, LoadPriority::Normal)
-    }
-
-    pub fn boost_priority(&self, resource_name: &str, new_priority: LoadPriority) -> bool {
-        let mut lock = self._queue_state.lock().unwrap();
+    fn boost_queue_priority(
+        queue_state: &Mutex<PriorityQueueState>,
+        condvar: &std::sync::Condvar,
+        resource_name: &str,
+        new_priority: LoadPriority,
+    ) -> bool {
+        let mut lock = queue_state.lock().unwrap();
         let needs_boost = lock._queue.iter().any(|item| {
             let matches = match &item._request {
                 AsyncLoadRequest::Texture { _texture_name, .. } => _texture_name == resource_name,
@@ -595,12 +569,106 @@ impl AsyncResourceLoader {
         }
         lock._queue = std::collections::BinaryHeap::from(items);
         if found {
-            self._condvar.notify_all();
+            condvar.notify_all();
         }
         found
     }
 
+    pub fn new(num_workers: usize) -> Self {
+        let (result_sender, result_receiver) = channel::<AsyncLoadResult>();
+        let (audio_result_sender, audio_result_receiver) = channel::<AsyncLoadResult>();
+        let queue_state = Arc::new(Mutex::new(PriorityQueueState::default()));
+        let condvar = Arc::new(std::sync::Condvar::new());
+        let audio_queue_state = Arc::new(Mutex::new(PriorityQueueState::default()));
+        let audio_condvar = Arc::new(std::sync::Condvar::new());
+        let pending_count = Arc::new(AtomicUsize::new(0));
+        let audio_pending_count = Arc::new(AtomicUsize::new(0));
+
+        let mut worker_handles = Vec::with_capacity(num_workers + 1);
+        for worker_id in 0..num_workers {
+            worker_handles.push(Self::spawn_worker(
+                format!("ResourceLoaderWorker-{}", worker_id),
+                Arc::clone(&queue_state),
+                Arc::clone(&condvar),
+                result_sender.clone(),
+            ));
+        }
+        // Dedicated audio decode thread so audio playback is never blocked behind texture/mesh jobs
+        // and general workers never stall on `AUDIO_DECODE_MUTEX`.
+        worker_handles.push(Self::spawn_worker(
+            String::from("AudioLoaderWorker"),
+            Arc::clone(&audio_queue_state),
+            Arc::clone(&audio_condvar),
+            audio_result_sender,
+        ));
+
+        AsyncResourceLoader {
+            _queue_state: queue_state,
+            _condvar: condvar,
+            _audio_queue_state: audio_queue_state,
+            _audio_condvar: audio_condvar,
+            _result_receiver: result_receiver,
+            _audio_result_receiver: audio_result_receiver,
+            _worker_handles: worker_handles,
+            _pending_count: pending_count,
+            _audio_pending_count: audio_pending_count,
+        }
+    }
+
+    pub fn send_request_with_priority(&self, request: AsyncLoadRequest, priority: LoadPriority) -> bool {
+        let is_audio = matches!(request, AsyncLoadRequest::Audio { .. });
+        let (queue_state, condvar, counter) = if is_audio {
+            (
+                &self._audio_queue_state,
+                &self._audio_condvar,
+                &self._audio_pending_count,
+            )
+        } else {
+            (&self._queue_state, &self._condvar, &self._pending_count)
+        };
+        let mut lock = queue_state.lock().unwrap();
+        if lock._is_shutdown {
+            return false;
+        }
+        let seq = lock._next_sequence;
+        lock._next_sequence += 1;
+        lock._queue.push(PrioritizedRequest {
+            _priority: priority,
+            _sequence: seq,
+            _request: request,
+        });
+        counter.fetch_add(1, Ordering::SeqCst);
+        condvar.notify_one();
+        true
+    }
+
+    pub fn send_request(&self, request: AsyncLoadRequest) -> bool {
+        self.send_request_with_priority(request, LoadPriority::Normal)
+    }
+
+    pub fn boost_priority(&self, resource_name: &str, new_priority: LoadPriority) -> bool {
+        let boosted_main = Self::boost_queue_priority(&self._queue_state, &self._condvar, resource_name, new_priority);
+        let boosted_audio = Self::boost_queue_priority(
+            &self._audio_queue_state,
+            &self._audio_condvar,
+            resource_name,
+            new_priority,
+        );
+        boosted_main || boosted_audio
+    }
+
+    pub fn try_recv_audio_result(&self) -> Option<AsyncLoadResult> {
+        let res = self._audio_result_receiver.try_recv().ok();
+        if res.is_some() {
+            self._audio_pending_count.fetch_sub(1, Ordering::SeqCst);
+        }
+        res
+    }
+
     pub fn try_recv_result(&self) -> Option<AsyncLoadResult> {
+        if let Some(audio_res) = self.try_recv_audio_result() {
+            return Some(audio_res);
+        }
         let res = self._result_receiver.try_recv().ok();
         if res.is_some() {
             self._pending_count.fetch_sub(1, Ordering::SeqCst);
@@ -609,7 +677,7 @@ impl AsyncResourceLoader {
     }
 
     pub fn get_pending_count(&self) -> usize {
-        self._pending_count.load(Ordering::SeqCst)
+        self._pending_count.load(Ordering::SeqCst) + self._audio_pending_count.load(Ordering::SeqCst)
     }
 }
 
@@ -619,6 +687,11 @@ impl Drop for AsyncResourceLoader {
             let mut lock = self._queue_state.lock().unwrap();
             lock._is_shutdown = true;
             self._condvar.notify_all();
+        }
+        {
+            let mut lock = self._audio_queue_state.lock().unwrap();
+            lock._is_shutdown = true;
+            self._audio_condvar.notify_all();
         }
         for handle in self._worker_handles.drain(..) {
             let _ = handle.join();
@@ -730,6 +803,49 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(received, "Worker should process and return async audio result");
+        assert_eq!(loader.get_pending_count(), 0);
+    }
+
+    #[test]
+    fn test_async_resource_loader_audio_channel_is_isolated_from_textures() {
+        let loader = AsyncResourceLoader::new(1);
+
+        assert!(loader.send_request_with_priority(
+            AsyncLoadRequest::Texture {
+                _texture_name: String::from("missing_tex_0"),
+                _meta_data: MetaData::default(),
+            },
+            LoadPriority::High,
+        ));
+        assert!(loader.send_request_with_priority(
+            AsyncLoadRequest::Audio {
+                _audio_name: String::from("missing_sfx_0"),
+                _meta_data: MetaData::default(),
+            },
+            LoadPriority::Critical,
+        ));
+
+        let mut got_audio = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(1) {
+            if let Some(AsyncLoadResult::Audio { _audio_name, .. }) = loader.try_recv_audio_result() {
+                assert_eq!(_audio_name, "missing_sfx_0");
+                got_audio = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            got_audio,
+            "Dedicated audio lane should deliver audio independently of textures"
+        );
+
+        // Drain the texture result so pending count returns to 0 cleanly
+        let start = std::time::Instant::now();
+        while loader.get_pending_count() > 0 && start.elapsed() < std::time::Duration::from_secs(1) {
+            let _ = loader.try_recv_result();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(loader.get_pending_count(), 0);
     }
 }

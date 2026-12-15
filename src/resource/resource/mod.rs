@@ -589,6 +589,57 @@ impl<'a> EngineResources<'a> {
         }
     }
 
+    fn commit_async_audio_result(
+        &self,
+        audio_name: String,
+        result: Result<crate::resource::async_loader::AsyncAudioData, String>,
+    ) -> bool {
+        match result {
+            Ok(audio_data) => {
+                let already_loaded =
+                    self._audio_data_map.get(&audio_name).map(|entry| entry.is_loaded()).unwrap_or(false);
+                if !already_loaded {
+                    let created_rc = newRcRefCell(AudioData {
+                        _audio_name: audio_data._audio_name,
+                        _sound_chunk: audio_data._chunk,
+                    });
+                    if let Some(entry) = self._audio_data_map.get(&audio_name) {
+                        entry.set_loaded_data(created_rc);
+                        if LOG_RESOURCE_LIFECYCLE {
+                            log::info!("[ASYNC LOAD COMPLETE] Audio: {}", audio_name);
+                        }
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                log::error!("[ASYNC LOAD ERROR] Audio '{}': {}", audio_name, err);
+                if let Some(entry) = self._audio_data_map.get(&audio_name) {
+                    if !entry.is_loaded() {
+                        entry.set_state(ResourceState::Failed);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Commits all completed async audio decodes immediately without consuming GPU upload budget.
+    pub fn drain_ready_async_audio_results(&self) -> u32 {
+        let Some(ref loader) = self._async_loader else {
+            return 0;
+        };
+        let mut count = 0u32;
+        while let Some(result) = loader.try_recv_audio_result() {
+            if let AsyncLoadResult::Audio { _audio_name, _result } = result {
+                if self.commit_async_audio_result(_audio_name, _result) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     pub fn process_async_loading(&mut self, renderer_context: &RendererContext, max_items: usize) -> u32 {
         let time_slice_ms = self._async_load_time_slice_ms;
         self.process_async_loading_with_budget(renderer_context, max_items, time_slice_ms)
@@ -600,17 +651,21 @@ impl<'a> EngineResources<'a> {
         max_items: usize,
         time_slice_ms: f32,
     ) -> u32 {
+        let start_time = std::time::Instant::now();
+        // Drain all completed audio decodes first (CPU-only, ~1us each) so audio playback is never
+        // delayed behind Texture/Mesh GPU uploads or frame time budgets.
+        let mut processed_count = self.drain_ready_async_audio_results() as usize;
+
         let loader = match self._async_loader {
             Some(ref loader) => loader,
-            None => return 0,
+            None => return processed_count as u32,
         };
 
-        let start_time = std::time::Instant::now();
         let time_budget = std::time::Duration::from_secs_f32(time_slice_ms * 0.001);
-        let mut processed_count = 0;
+        let mut gpu_processed_count = 0usize;
 
-        while processed_count < max_items {
-            if processed_count > 0 && start_time.elapsed() >= time_budget {
+        while gpu_processed_count < max_items {
+            if gpu_processed_count > 0 && start_time.elapsed() >= time_budget {
                 break;
             }
 
@@ -656,6 +711,7 @@ impl<'a> EngineResources<'a> {
                             );
                         }
                         processed_count += 1;
+                        gpu_processed_count += 1;
                     }
                     Err(err) => {
                         log::error!("[ASYNC LOAD ERROR] Texture '{}': {}", _texture_name, err);
@@ -692,6 +748,7 @@ impl<'a> EngineResources<'a> {
                             self.notify_mesh_loaded(&_mesh_name, &created_rc);
                         }
                         processed_count += 1;
+                        gpu_processed_count += 1;
                     }
                     Err(err) => {
                         log::error!("[ASYNC LOAD ERROR] Mesh '{}': {}", _mesh_name, err);
@@ -702,33 +759,11 @@ impl<'a> EngineResources<'a> {
                         }
                     }
                 },
-                AsyncLoadResult::Audio { _audio_name, _result } => match _result {
-                    Ok(audio_data) => {
-                        let already_loaded =
-                            self._audio_data_map.get(&_audio_name).map(|entry| entry.is_loaded()).unwrap_or(false);
-                        if !already_loaded {
-                            let created_rc = newRcRefCell(AudioData {
-                                _audio_name: audio_data._audio_name,
-                                _sound_chunk: audio_data._chunk,
-                            });
-                            if let Some(entry) = self._audio_data_map.get(&_audio_name) {
-                                entry.set_loaded_data(created_rc);
-                                if LOG_RESOURCE_LIFECYCLE {
-                                    log::info!("[ASYNC LOAD COMPLETE] Audio: {}", _audio_name);
-                                }
-                            }
-                        }
+                AsyncLoadResult::Audio { _audio_name, _result } => {
+                    if self.commit_async_audio_result(_audio_name, _result) {
                         processed_count += 1;
                     }
-                    Err(err) => {
-                        log::error!("[ASYNC LOAD ERROR] Audio '{}': {}", _audio_name, err);
-                        if let Some(entry) = self._audio_data_map.get(&_audio_name) {
-                            if !entry.is_loaded() {
-                                entry.set_state(ResourceState::Failed);
-                            }
-                        }
-                    }
-                },
+                }
             }
         }
 

@@ -199,14 +199,22 @@ impl<'a> EngineResources<'a> {
         self._audio_data_map.contains_key(resource_name)
     }
 
+    pub fn is_audio_data_failed(&self, resource_name: &str) -> bool {
+        self._audio_data_map.get(resource_name).is_none_or(|entry| entry.get_state() == ResourceState::Failed)
+    }
+
     /// Non-blocking audio lookup: returns `ResourceData::Audio` if already resident, otherwise
     /// dispatches an asynchronous decode request to the worker pool and returns `ResourceData::None`.
     pub fn get_audio_data_async(&self, resource_name: &str) -> ResourceData {
+        self.get_audio_data_async_with_priority(resource_name, LoadPriority::High)
+    }
+
+    pub fn get_audio_data_async_with_priority(&self, resource_name: &str, priority: LoadPriority) -> ResourceData {
         if let Some(entry) = self._audio_data_map.get(resource_name) {
             if let Some(audio_data) = entry.get_loaded_data() {
                 return ResourceData::Audio(audio_data);
             }
-            self.request_audio_data_with_priority(resource_name, LoadPriority::High);
+            self.request_audio_data_with_priority(resource_name, priority);
         }
         ResourceData::None
     }
@@ -242,9 +250,27 @@ impl<'a> EngineResources<'a> {
         self._audio_bank_data_map.contains_key(resource_name)
     }
 
+    pub fn is_audio_bank_data_failed(&self, resource_name: &str) -> bool {
+        self._audio_bank_data_map.get(resource_name).is_none_or(|entry| entry.get_state() == ResourceState::Failed)
+    }
+
     /// Non-blocking audio bank lookup: returns `ResourceData::AudioBank` once all constituent clips
     /// are loaded, or schedules any missing clips on the async worker pool and returns `ResourceData::None`.
     pub fn get_audio_bank_data_async(&self, resource_name: &str) -> ResourceData {
+        self.get_audio_bank_data_async_with_priority(resource_name, LoadPriority::High, false)
+    }
+
+    /// Non-blocking audio bank lookup with explicit `LoadPriority`.
+    /// When `allow_partial` is `true` and at least one clip in the bank is already loaded while
+    /// remaining clips are still decoding in the background, returns a transient `AudioBankData`
+    /// containing the ready clips (without committing it to the cache until all clips finish)
+    /// so playback starts immediately instead of stalling on multi-clip banks.
+    pub fn get_audio_bank_data_async_with_priority(
+        &self,
+        resource_name: &str,
+        priority: LoadPriority,
+        allow_partial: bool,
+    ) -> ResourceData {
         let Some(entry) = self._audio_bank_data_map.get(resource_name) else {
             return ResourceData::None;
         };
@@ -266,13 +292,24 @@ impl<'a> EngineResources<'a> {
                 if let Some(audio_data) = clip_entry.get_loaded_data() {
                     audio_data_list.push(audio_data);
                 } else if clip_entry.get_state() != ResourceState::Failed {
-                    self.request_audio_data_with_priority(audio_name, LoadPriority::High);
+                    self.request_audio_data_with_priority(audio_name, priority);
                     any_pending = true;
                 }
             }
         }
 
         if any_pending {
+            if allow_partial && !audio_data_list.is_empty() {
+                return ResourceData::AudioBank(newRcRefCell(AudioBankData {
+                    _audio_bank_name: resource_name.to_string(),
+                    _audio_data_list: audio_data_list,
+                }));
+            }
+            return ResourceData::None;
+        }
+
+        if audio_data_list.is_empty() {
+            entry.set_state(ResourceState::Failed);
             return ResourceData::None;
         }
 

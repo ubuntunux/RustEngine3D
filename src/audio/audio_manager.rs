@@ -8,14 +8,15 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const PENDING_AUDIO_PLAY_TTL_MS: u64 = 500;
-const MAX_PENDING_AUDIO_PLAYS: usize = 32;
+const PENDING_AUDIO_PLAY_TTL_MS: u64 = 2500;
+const MAX_PENDING_AUDIO_PLAYS: usize = 64;
 
 use crate::constants::{
     AUDIO_3D_DEDUP_CELL_SIZE, DEFAULT_AUDIO_3D_MAX_DISTANCE, DEFAULT_AUDIO_3D_MIN_DISTANCE, DEFAULT_AUDIO_VOLUME,
     MAX_AUDIO_CHANNEL_COUNT, MAX_AUDIO_VOLUME,
 };
 use crate::core::engine_service_locator::get_engine_resources_mut;
+use crate::resource::async_loader::LoadPriority;
 use crate::resource::resource::ResourceData;
 use crate::utilities::system::{RcRefCell, newRcRefCell};
 
@@ -24,6 +25,23 @@ pub enum AudioLoop {
     ONCE,
     SOME(i32),
     LOOP,
+}
+
+impl AudioLoop {
+    fn to_sdl_loops(self) -> i32 {
+        match self {
+            AudioLoop::ONCE => 0,
+            AudioLoop::SOME(x) => 0.max(x - 1),
+            AudioLoop::LOOP => -1,
+        }
+    }
+
+    fn load_priority(self) -> LoadPriority {
+        match self {
+            AudioLoop::ONCE | AudioLoop::SOME(_) => LoadPriority::Critical,
+            AudioLoop::LOOP => LoadPriority::High,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,7 +148,7 @@ pub struct AudioBankData {
     pub _audio_data_list: Vec<RcRefCell<AudioData>>,
 }
 
-const MAX_PENDING_LOOP_PLAYS: usize = 32;
+const MAX_PENDING_LOOP_PLAYS: usize = 64;
 
 #[derive(Clone)]
 pub struct AudioInstance {
@@ -138,7 +156,7 @@ pub struct AudioInstance {
     pub _channel: Result<Channel, String>,
     pub _volume: Option<f32>,
     pub _spatial: Option<AudioSpatialData>,
-    pub _is_pending_loop: bool,
+    pub _is_pending_async: bool,
     pub _is_cancelled: bool,
 }
 
@@ -148,8 +166,7 @@ struct PendingAudioPlay {
     pub _is_unique: bool,
     pub _unique_min_interval_sec: Option<f32>,
     pub _resource_name: String,
-    pub _volume: Option<f32>,
-    pub _spatial: Option<AudioSpatialData>,
+    pub _instance: RcRefCell<AudioInstance>,
     pub _expires_at: Instant,
 }
 
@@ -157,6 +174,7 @@ struct PendingAudioPlay {
 struct PendingLoopPlay {
     pub _is_bank: bool,
     pub _is_unique: bool,
+    pub _audio_loop: AudioLoop,
     pub _resource_name: String,
     pub _instance: RcRefCell<AudioInstance>,
 }
@@ -165,6 +183,7 @@ pub struct AudioManager {
     pub _audio_instances: HashMap<i32, RcRefCell<AudioInstance>>,
     pub _unique_audio_instances: HashMap<String, RcRefCell<AudioInstance>>,
     pub _unique_audio_last_played_at: HashMap<String, Instant>,
+    pub _bgm_audio_bank_name: Option<String>,
     pub _bgm_audio_bank_data: Option<RcRefCell<AudioBankData>>,
     pub _bgm_audio_instance: Option<RcRefCell<AudioInstance>>,
     pub _bgm_volume: Option<f32>,
@@ -209,30 +228,26 @@ impl AudioInstance {
         audio_volume: Option<f32>,
         spatial: Option<AudioSpatialData>,
     ) -> RcRefCell<AudioInstance> {
-        let audio_loop = match audio_loop {
-            AudioLoop::ONCE => 0,
-            AudioLoop::SOME(x) => 0.max(x - 1),
-            AudioLoop::LOOP => -1,
-        };
+        let sdl_loops = audio_loop.to_sdl_loops();
         let chunk = &audio_data.borrow()._sound_chunk;
 
         newRcRefCell(AudioInstance {
             _audio_data: Some(audio_data.clone()),
-            _channel: Channel::all().play(chunk, audio_loop),
+            _channel: Channel::all().play(chunk, sdl_loops),
             _volume: audio_volume,
             _spatial: spatial,
-            _is_pending_loop: false,
+            _is_pending_async: false,
             _is_cancelled: false,
         })
     }
 
-    pub fn new_pending_loop(audio_volume: Option<f32>, spatial: Option<AudioSpatialData>) -> RcRefCell<AudioInstance> {
+    pub fn new_pending(audio_volume: Option<f32>, spatial: Option<AudioSpatialData>) -> RcRefCell<AudioInstance> {
         newRcRefCell(AudioInstance {
             _audio_data: None,
             _channel: Err(String::from("PendingAsyncLoad")),
             _volume: audio_volume,
             _spatial: spatial,
-            _is_pending_loop: true,
+            _is_pending_async: true,
             _is_cancelled: false,
         })
     }
@@ -274,6 +289,7 @@ impl AudioManager {
             _audio_instances: HashMap::new(),
             _unique_audio_instances: HashMap::new(),
             _unique_audio_last_played_at: HashMap::new(),
+            _bgm_audio_bank_name: None,
             _bgm_audio_bank_data: None,
             _bgm_audio_instance: None,
             _bgm_volume: None,
@@ -312,10 +328,18 @@ impl AudioManager {
         self._unique_audio_instances.clear();
         self._unique_audio_last_played_at.clear();
         self._played_audio_names_per_frame.clear();
-        self._pending_audio_plays.clear();
+        self._bgm_audio_bank_name = None;
+        self._bgm_audio_bank_data = None;
+        self._bgm_audio_instance = None;
+        self._pending_bgm = None;
+        for req in self._pending_audio_plays.drain(..) {
+            let mut inst = req._instance.borrow_mut();
+            inst._is_pending_async = false;
+            inst._is_cancelled = true;
+        }
         for req in self._pending_loop_plays.drain(..) {
             let mut inst = req._instance.borrow_mut();
-            inst._is_pending_loop = false;
+            inst._is_pending_async = false;
             inst._is_cancelled = true;
         }
     }
@@ -328,33 +352,39 @@ impl AudioManager {
         resource_name: &str,
         audio_volume: Option<f32>,
         spatial: Option<AudioSpatialData>,
-    ) {
+    ) -> Option<RcRefCell<AudioInstance>> {
+        let now = Instant::now();
+        queue.retain(|p| {
+            let inst = p._instance.borrow();
+            !inst._is_cancelled && now < p._expires_at
+        });
         if is_unique {
             // Keep only the earliest pending playback request for this unique sound key.
             if queue.iter().any(|p| p._is_unique && p._is_bank == is_bank && p._resource_name == resource_name) {
-                return;
+                return None;
             }
         } else {
             let target_key = Self::make_dedup_key(resource_name, spatial);
-            if queue
-                .iter()
-                .any(|p| p._is_bank == is_bank && Self::make_dedup_key(&p._resource_name, p._spatial) == target_key)
-            {
-                return;
+            if queue.iter().any(|p| {
+                p._is_bank == is_bank
+                    && Self::make_dedup_key(&p._resource_name, p._instance.borrow()._spatial) == target_key
+            }) {
+                return None;
             }
         }
         if queue.len() >= MAX_PENDING_AUDIO_PLAYS {
-            return;
+            return None;
         }
+        let instance = AudioInstance::new_pending(audio_volume, spatial);
         queue.push(PendingAudioPlay {
             _is_bank: is_bank,
             _is_unique: is_unique,
             _unique_min_interval_sec: unique_min_interval_sec,
             _resource_name: resource_name.to_string(),
-            _volume: audio_volume,
-            _spatial: spatial,
-            _expires_at: Instant::now() + Duration::from_millis(PENDING_AUDIO_PLAY_TTL_MS),
+            _instance: instance.clone(),
+            _expires_at: now + Duration::from_millis(PENDING_AUDIO_PLAY_TTL_MS),
         });
+        Some(instance)
     }
 
     fn enqueue_pending_oneshot(
@@ -365,7 +395,7 @@ impl AudioManager {
         resource_name: &str,
         audio_volume: Option<f32>,
         spatial: Option<AudioSpatialData>,
-    ) {
+    ) -> Option<RcRefCell<AudioInstance>> {
         Self::push_pending_oneshot_to_queue(
             &mut self._pending_audio_plays,
             is_bank,
@@ -374,24 +404,27 @@ impl AudioManager {
             resource_name,
             audio_volume,
             spatial,
-        );
+        )
     }
 
     fn push_pending_loop_to_queue(
         queue: &mut Vec<PendingLoopPlay>,
         is_bank: bool,
         is_unique: bool,
+        audio_loop: AudioLoop,
         resource_name: &str,
         audio_volume: Option<f32>,
         spatial: Option<AudioSpatialData>,
     ) -> Option<RcRefCell<AudioInstance>> {
+        queue.retain(|p| !p._instance.borrow()._is_cancelled);
         if queue.len() >= MAX_PENDING_LOOP_PLAYS {
             return None;
         }
-        let instance = AudioInstance::new_pending_loop(audio_volume, spatial);
+        let instance = AudioInstance::new_pending(audio_volume, spatial);
         queue.push(PendingLoopPlay {
             _is_bank: is_bank,
             _is_unique: is_unique,
+            _audio_loop: audio_loop,
             _resource_name: resource_name.to_string(),
             _instance: instance.clone(),
         });
@@ -402,6 +435,7 @@ impl AudioManager {
         &mut self,
         is_bank: bool,
         is_unique: bool,
+        audio_loop: AudioLoop,
         resource_name: &str,
         audio_volume: Option<f32>,
         spatial: Option<AudioSpatialData>,
@@ -410,6 +444,7 @@ impl AudioManager {
             &mut self._pending_loop_plays,
             is_bank,
             is_unique,
+            audio_loop,
             resource_name,
             audio_volume,
             spatial,
@@ -578,6 +613,31 @@ impl AudioManager {
         self.play_audio_data_internal(audio_data, audio_loop, audio_volume, Some(spatial))
     }
 
+    fn enqueue_pending_play(
+        &mut self,
+        is_bank: bool,
+        is_unique: bool,
+        unique_min_interval_sec: Option<f32>,
+        audio_loop: AudioLoop,
+        resource_name: &str,
+        audio_volume: Option<f32>,
+        spatial: Option<AudioSpatialData>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        match audio_loop {
+            AudioLoop::ONCE => self.enqueue_pending_oneshot(
+                is_bank,
+                is_unique,
+                unique_min_interval_sec,
+                resource_name,
+                audio_volume,
+                spatial,
+            ),
+            AudioLoop::LOOP | AudioLoop::SOME(_) => {
+                self.enqueue_pending_loop(is_bank, is_unique, audio_loop, resource_name, audio_volume, spatial)
+            }
+        }
+    }
+
     pub fn play_audio(
         &mut self,
         audio_name: &str,
@@ -585,15 +645,13 @@ impl AudioManager {
         audio_volume: Option<f32>,
     ) -> Option<RcRefCell<AudioInstance>> {
         let engine_resources = get_engine_resources_mut();
-        if let ResourceData::Audio(audio_data) = engine_resources.get_audio_data_async(audio_name) {
+        if let ResourceData::Audio(audio_data) =
+            engine_resources.get_audio_data_async_with_priority(audio_name, audio_loop.load_priority())
+        {
             return self.play_audio_data(&audio_data, audio_loop, audio_volume);
         }
-        if engine_resources.has_audio_data(audio_name) {
-            if audio_loop == AudioLoop::ONCE {
-                self.enqueue_pending_oneshot(false, false, None, audio_name, audio_volume, None);
-            } else if audio_loop == AudioLoop::LOOP {
-                return self.enqueue_pending_loop(false, false, audio_name, audio_volume, None);
-            }
+        if engine_resources.has_audio_data(audio_name) && !engine_resources.is_audio_data_failed(audio_name) {
+            return self.enqueue_pending_play(false, false, None, audio_loop, audio_name, audio_volume, None);
         }
         None
     }
@@ -608,7 +666,9 @@ impl AudioManager {
         max_distance: Option<f32>,
     ) -> Option<RcRefCell<AudioInstance>> {
         let engine_resources = get_engine_resources_mut();
-        if let ResourceData::Audio(audio_data) = engine_resources.get_audio_data_async(audio_name) {
+        if let ResourceData::Audio(audio_data) =
+            engine_resources.get_audio_data_async_with_priority(audio_name, audio_loop.load_priority())
+        {
             return self.play_audio_data_3d(
                 &audio_data,
                 audio_loop,
@@ -618,17 +678,13 @@ impl AudioManager {
                 max_distance,
             );
         }
-        if engine_resources.has_audio_data(audio_name) {
+        if engine_resources.has_audio_data(audio_name) && !engine_resources.is_audio_data_failed(audio_name) {
             let spatial = AudioSpatialData {
                 _world_position: *world_position,
                 _min_distance: min_distance.unwrap_or(DEFAULT_AUDIO_3D_MIN_DISTANCE),
                 _max_distance: max_distance.unwrap_or(DEFAULT_AUDIO_3D_MAX_DISTANCE),
             };
-            if audio_loop == AudioLoop::ONCE {
-                self.enqueue_pending_oneshot(false, false, None, audio_name, audio_volume, Some(spatial));
-            } else if audio_loop == AudioLoop::LOOP {
-                return self.enqueue_pending_loop(false, false, audio_name, audio_volume, Some(spatial));
-            }
+            return self.enqueue_pending_play(false, false, None, audio_loop, audio_name, audio_volume, Some(spatial));
         }
         None
     }
@@ -640,15 +696,15 @@ impl AudioManager {
         audio_volume: Option<f32>,
     ) -> Option<RcRefCell<AudioInstance>> {
         let engine_resources = get_engine_resources_mut();
-        if let ResourceData::AudioBank(audio_bank_data) = engine_resources.get_audio_bank_data_async(audio_name_bank) {
+        if let ResourceData::AudioBank(audio_bank_data) =
+            engine_resources.get_audio_bank_data_async_with_priority(audio_name_bank, audio_loop.load_priority(), true)
+        {
             return self.play_audio_bank_data(&audio_bank_data, audio_loop, audio_volume);
         }
-        if engine_resources.has_audio_bank_data(audio_name_bank) {
-            if audio_loop == AudioLoop::ONCE {
-                self.enqueue_pending_oneshot(true, false, None, audio_name_bank, audio_volume, None);
-            } else if audio_loop == AudioLoop::LOOP {
-                return self.enqueue_pending_loop(true, false, audio_name_bank, audio_volume, None);
-            }
+        if engine_resources.has_audio_bank_data(audio_name_bank)
+            && !engine_resources.is_audio_bank_data_failed(audio_name_bank)
+        {
+            return self.enqueue_pending_play(true, false, None, audio_loop, audio_name_bank, audio_volume, None);
         }
         None
     }
@@ -663,7 +719,9 @@ impl AudioManager {
         max_distance: Option<f32>,
     ) -> Option<RcRefCell<AudioInstance>> {
         let engine_resources = get_engine_resources_mut();
-        if let ResourceData::AudioBank(audio_bank_data) = engine_resources.get_audio_bank_data_async(audio_name_bank) {
+        if let ResourceData::AudioBank(audio_bank_data) =
+            engine_resources.get_audio_bank_data_async_with_priority(audio_name_bank, audio_loop.load_priority(), true)
+        {
             return self.play_audio_bank_data_3d(
                 &audio_bank_data,
                 audio_loop,
@@ -673,17 +731,23 @@ impl AudioManager {
                 max_distance,
             );
         }
-        if engine_resources.has_audio_bank_data(audio_name_bank) {
+        if engine_resources.has_audio_bank_data(audio_name_bank)
+            && !engine_resources.is_audio_bank_data_failed(audio_name_bank)
+        {
             let spatial = AudioSpatialData {
                 _world_position: *world_position,
                 _min_distance: min_distance.unwrap_or(DEFAULT_AUDIO_3D_MIN_DISTANCE),
                 _max_distance: max_distance.unwrap_or(DEFAULT_AUDIO_3D_MAX_DISTANCE),
             };
-            if audio_loop == AudioLoop::ONCE {
-                self.enqueue_pending_oneshot(true, false, None, audio_name_bank, audio_volume, Some(spatial));
-            } else if audio_loop == AudioLoop::LOOP {
-                return self.enqueue_pending_loop(true, false, audio_name_bank, audio_volume, Some(spatial));
-            }
+            return self.enqueue_pending_play(
+                true,
+                false,
+                None,
+                audio_loop,
+                audio_name_bank,
+                audio_volume,
+                Some(spatial),
+            );
         }
         None
     }
@@ -703,7 +767,9 @@ impl AudioManager {
             return None;
         }
         let engine_resources = get_engine_resources_mut();
-        if let ResourceData::AudioBank(audio_bank_data) = engine_resources.get_audio_bank_data_async(audio_name_bank) {
+        if let ResourceData::AudioBank(audio_bank_data) =
+            engine_resources.get_audio_bank_data_async_with_priority(audio_name_bank, audio_loop.load_priority(), true)
+        {
             if let Some(audio_data) = Self::pick_audio_data_from_bank(&audio_bank_data) {
                 return self.play_audio_data_with_unique(
                     &audio_data,
@@ -715,12 +781,18 @@ impl AudioManager {
             }
             return None;
         }
-        if engine_resources.has_audio_bank_data(audio_name_bank) {
-            if audio_loop == AudioLoop::ONCE {
-                self.enqueue_pending_oneshot(true, true, min_interval_sec, audio_name_bank, audio_volume, None);
-            } else if audio_loop == AudioLoop::LOOP {
-                return self.enqueue_pending_loop(true, true, audio_name_bank, audio_volume, None);
-            }
+        if engine_resources.has_audio_bank_data(audio_name_bank)
+            && !engine_resources.is_audio_bank_data_failed(audio_name_bank)
+        {
+            return self.enqueue_pending_play(
+                true,
+                true,
+                min_interval_sec,
+                audio_loop,
+                audio_name_bank,
+                audio_volume,
+                None,
+            );
         }
         None
     }
@@ -756,7 +828,9 @@ impl AudioManager {
             return None;
         }
         let engine_resources = get_engine_resources_mut();
-        if let ResourceData::AudioBank(audio_bank_data) = engine_resources.get_audio_bank_data_async(audio_name_bank) {
+        if let ResourceData::AudioBank(audio_bank_data) =
+            engine_resources.get_audio_bank_data_async_with_priority(audio_name_bank, audio_loop.load_priority(), true)
+        {
             if let Some(audio_data) = Self::pick_audio_data_from_bank(&audio_bank_data) {
                 return self.play_audio_data_with_unique(
                     &audio_data,
@@ -768,19 +842,18 @@ impl AudioManager {
             }
             return None;
         }
-        if engine_resources.has_audio_bank_data(audio_name_bank) {
-            if audio_loop == AudioLoop::ONCE {
-                self.enqueue_pending_oneshot(
-                    true,
-                    true,
-                    min_interval_sec,
-                    audio_name_bank,
-                    audio_volume,
-                    Some(spatial),
-                );
-            } else if audio_loop == AudioLoop::LOOP {
-                return self.enqueue_pending_loop(true, true, audio_name_bank, audio_volume, Some(spatial));
-            }
+        if engine_resources.has_audio_bank_data(audio_name_bank)
+            && !engine_resources.is_audio_bank_data_failed(audio_name_bank)
+        {
+            return self.enqueue_pending_play(
+                true,
+                true,
+                min_interval_sec,
+                audio_loop,
+                audio_name_bank,
+                audio_volume,
+                Some(spatial),
+            );
         }
         None
     }
@@ -888,6 +961,9 @@ impl AudioManager {
     }
 
     pub fn is_playing_bgm(&self) -> bool {
+        if self._pending_bgm.is_some() {
+            return true;
+        }
         if let Some(audio_instance) = self._bgm_audio_instance.as_ref() {
             return self.is_playing_audio_instance(audio_instance);
         }
@@ -896,10 +972,12 @@ impl AudioManager {
 
     pub fn play_bgm(&mut self, audio_data_name: &str, audio_volume: Option<f32>) {
         let engine_resources = get_engine_resources_mut();
-        let audio_resource_data = engine_resources.get_audio_bank_data_async(audio_data_name);
+        let audio_resource_data =
+            engine_resources.get_audio_bank_data_async_with_priority(audio_data_name, LoadPriority::High, true);
         if let ResourceData::AudioBank(audio_bank_data) = audio_resource_data {
             self.stop_bgm();
 
+            self._bgm_audio_bank_name = Some(audio_data_name.to_string());
             self._bgm_audio_bank_data = Some(audio_bank_data.clone());
             self._bgm_audio_instance = self.play_audio_bank_data(&audio_bank_data, AudioLoop::ONCE, audio_volume);
             if self._bgm_volume.is_none() {
@@ -908,8 +986,15 @@ impl AudioManager {
             if let Some(bgm_volume) = self._bgm_volume {
                 self.set_bgm_volume(bgm_volume);
             }
-        } else {
-            self._pending_bgm = Some((audio_data_name.to_string(), audio_volume));
+        } else if engine_resources.has_audio_bank_data(audio_data_name)
+            && !engine_resources.is_audio_bank_data_failed(audio_data_name)
+        {
+            let already_same_pending =
+                self._pending_bgm.as_ref().is_some_and(|(name, vol)| name == audio_data_name && *vol == audio_volume);
+            if !already_same_pending {
+                self.stop_bgm();
+                self._pending_bgm = Some((audio_data_name.to_string(), audio_volume));
+            }
         }
     }
 
@@ -918,6 +1003,7 @@ impl AudioManager {
         if let Some(prev_audio_instance) = self._bgm_audio_instance.as_ref() {
             self.stop_audio_instance(prev_audio_instance);
         }
+        self._bgm_audio_bank_name = None;
         self._bgm_audio_bank_data = None;
         self._bgm_audio_instance = None;
     }
@@ -966,7 +1052,7 @@ impl AudioManager {
     pub fn stop_audio_instance(&self, audio_instance: &RcRefCell<AudioInstance>) {
         let channel_to_halt = {
             let mut audio_instance_borrow = audio_instance.borrow_mut();
-            audio_instance_borrow._is_pending_loop = false;
+            audio_instance_borrow._is_pending_async = false;
             audio_instance_borrow._is_cancelled = true;
             audio_instance_borrow._channel.as_ref().ok().copied()
         };
@@ -979,7 +1065,7 @@ impl AudioManager {
 
     pub fn is_playing_audio_instance(&self, audio_instance: &RcRefCell<AudioInstance>) -> bool {
         let audio_instance_borrow = audio_instance.borrow();
-        if audio_instance_borrow._is_pending_loop && !audio_instance_borrow._is_cancelled {
+        if audio_instance_borrow._is_pending_async && !audio_instance_borrow._is_cancelled {
             return true;
         }
         if let Ok(channel) = audio_instance_borrow._channel.as_ref() {
@@ -1001,13 +1087,26 @@ impl AudioManager {
         }
     }
 
+    fn cancel_pending_instance(instance: &RcRefCell<AudioInstance>) {
+        let mut inst = instance.borrow_mut();
+        inst._is_pending_async = false;
+        inst._is_cancelled = true;
+    }
+
     pub fn update_audio_manager(&mut self) {
         self._played_audio_names_per_frame.clear();
 
+        // Commit any audio clips decoded by the dedicated AudioLoaderWorker during this frame so
+        // pending plays start immediately without waiting an extra frame.
+        get_engine_resources_mut().drain_ready_async_audio_results();
+
         if let Some((bgm_name, bgm_vol)) = self._pending_bgm.clone() {
-            let audio_resource_data = get_engine_resources_mut().get_audio_bank_data_async(&bgm_name);
+            let engine_resources = get_engine_resources_mut();
+            let audio_resource_data =
+                engine_resources.get_audio_bank_data_async_with_priority(&bgm_name, LoadPriority::High, true);
             if let ResourceData::AudioBank(audio_bank_data) = audio_resource_data {
                 self.stop_bgm();
+                self._bgm_audio_bank_name = Some(bgm_name);
                 self._bgm_audio_bank_data = Some(audio_bank_data.clone());
                 self._bgm_audio_instance = self.play_audio_bank_data(&audio_bank_data, AudioLoop::ONCE, bgm_vol);
                 if self._bgm_volume.is_none() {
@@ -1016,6 +1115,8 @@ impl AudioManager {
                 if let Some(bgm_volume) = self._bgm_volume {
                     self.set_bgm_volume(bgm_volume);
                 }
+            } else if engine_resources.is_audio_bank_data_failed(&bgm_name) {
+                self._pending_bgm = None;
             }
         }
 
@@ -1024,41 +1125,86 @@ impl AudioManager {
             let pending = std::mem::take(&mut self._pending_audio_plays);
             let mut still_pending = Vec::with_capacity(pending.len());
             for req in pending {
+                if req._instance.borrow()._is_cancelled {
+                    continue;
+                }
                 if now >= req._expires_at {
+                    Self::cancel_pending_instance(&req._instance);
                     continue;
                 }
                 let engine_resources = get_engine_resources_mut();
                 let resource = if req._is_bank {
-                    engine_resources.get_audio_bank_data_async(&req._resource_name)
+                    engine_resources.get_audio_bank_data_async_with_priority(
+                        &req._resource_name,
+                        LoadPriority::Critical,
+                        true,
+                    )
                 } else {
-                    engine_resources.get_audio_data_async(&req._resource_name)
+                    engine_resources.get_audio_data_async_with_priority(&req._resource_name, LoadPriority::Critical)
                 };
-                match resource {
-                    ResourceData::Audio(audio_data) => {
-                        let unique_key =
-                            req._is_unique.then_some((req._resource_name.as_str(), req._unique_min_interval_sec));
-                        let _ = self.play_audio_data_with_unique(
-                            &audio_data,
-                            AudioLoop::ONCE,
-                            req._volume,
-                            req._spatial,
-                            unique_key,
+                let resolved_audio = match resource {
+                    ResourceData::Audio(audio_data) => Some(audio_data),
+                    ResourceData::AudioBank(audio_bank_data) => Self::pick_audio_data_from_bank(&audio_bank_data),
+                    _ => None,
+                };
+                if let Some(audio_data) = resolved_audio {
+                    let (spatial, volume) = {
+                        let inst = req._instance.borrow();
+                        if inst._is_cancelled {
+                            continue;
+                        }
+                        (inst._spatial, inst._volume)
+                    };
+                    if let Some(spatial_data) = spatial {
+                        let attenuation = self._listener.compute_spatial_attenuation(
+                            &spatial_data._world_position,
+                            spatial_data._min_distance,
+                            spatial_data._max_distance,
                         );
-                    }
-                    ResourceData::AudioBank(audio_bank_data) => {
-                        if let Some(audio_data) = Self::pick_audio_data_from_bank(&audio_bank_data) {
-                            let unique_key =
-                                req._is_unique.then_some((req._resource_name.as_str(), req._unique_min_interval_sec));
-                            let _ = self.play_audio_data_with_unique(
-                                &audio_data,
-                                AudioLoop::ONCE,
-                                req._volume,
-                                req._spatial,
-                                unique_key,
-                            );
+                        if attenuation._is_culled {
+                            Self::cancel_pending_instance(&req._instance);
+                            continue;
                         }
                     }
-                    _ => {
+                    let allowed = if req._is_unique {
+                        self.can_play_unique_audio(&req._resource_name, req._unique_min_interval_sec)
+                    } else {
+                        let dedup_key = {
+                            let audio_name = &audio_data.borrow()._audio_name;
+                            Self::make_dedup_key(audio_name, spatial)
+                        };
+                        if self._played_audio_names_per_frame.contains(&dedup_key) {
+                            false
+                        } else {
+                            self._played_audio_names_per_frame.insert(dedup_key);
+                            true
+                        }
+                    };
+                    if !allowed {
+                        Self::cancel_pending_instance(&req._instance);
+                        continue;
+                    }
+                    {
+                        let mut inst = req._instance.borrow_mut();
+                        let chunk = &audio_data.borrow()._sound_chunk;
+                        inst._audio_data = Some(audio_data.clone());
+                        inst._channel = Channel::all().play(chunk, 0);
+                        inst._is_pending_async = false;
+                    }
+                    self.register_audio_instance(&req._instance, volume);
+                    if req._is_unique {
+                        self._unique_audio_instances.insert(req._resource_name.clone(), req._instance);
+                        self._unique_audio_last_played_at.insert(req._resource_name, Instant::now());
+                    }
+                } else {
+                    let is_failed = if req._is_bank {
+                        engine_resources.is_audio_bank_data_failed(&req._resource_name)
+                    } else {
+                        engine_resources.is_audio_data_failed(&req._resource_name)
+                    };
+                    if is_failed {
+                        Self::cancel_pending_instance(&req._instance);
+                    } else {
                         still_pending.push(req);
                     }
                 }
@@ -1073,11 +1219,12 @@ impl AudioManager {
                 if req._instance.borrow()._is_cancelled {
                     continue;
                 }
+                let priority = req._audio_loop.load_priority();
                 let engine_resources = get_engine_resources_mut();
                 let resource = if req._is_bank {
-                    engine_resources.get_audio_bank_data_async(&req._resource_name)
+                    engine_resources.get_audio_bank_data_async_with_priority(&req._resource_name, priority, true)
                 } else {
-                    engine_resources.get_audio_data_async(&req._resource_name)
+                    engine_resources.get_audio_data_async_with_priority(&req._resource_name, priority)
                 };
                 let resolved_audio = match resource {
                     ResourceData::Audio(audio_data) => Some(audio_data),
@@ -1092,8 +1239,8 @@ impl AudioManager {
                         }
                         let chunk = &audio_data.borrow()._sound_chunk;
                         inst._audio_data = Some(audio_data.clone());
-                        inst._channel = Channel::all().play(chunk, -1);
-                        inst._is_pending_loop = false;
+                        inst._channel = Channel::all().play(chunk, req._audio_loop.to_sdl_loops());
+                        inst._is_pending_async = false;
                         inst._volume
                     };
                     self.register_audio_instance(&req._instance, volume);
@@ -1101,24 +1248,40 @@ impl AudioManager {
                         self._unique_audio_instances.insert(req._resource_name, req._instance);
                     }
                 } else {
-                    still_pending.push(req);
+                    let is_failed = if req._is_bank {
+                        engine_resources.is_audio_bank_data_failed(&req._resource_name)
+                    } else {
+                        engine_resources.is_audio_data_failed(&req._resource_name)
+                    };
+                    if is_failed {
+                        Self::cancel_pending_instance(&req._instance);
+                    } else {
+                        still_pending.push(req);
+                    }
                 }
             }
             self._pending_loop_plays = still_pending;
         }
 
-        let mut is_playing_bgm: bool = false;
+        let mut is_playing_bgm_track: bool = false;
         if let Some(audio_instance_refcell) = self._bgm_audio_instance.as_ref() {
             if self.is_playing_audio_instance(audio_instance_refcell) {
-                is_playing_bgm = true;
+                is_playing_bgm_track = true;
             }
         }
 
-        if false == is_playing_bgm && self._bgm_audio_bank_data.is_some() {
-            if let Some(bgm_audio_bank_data) = self._bgm_audio_bank_data.as_ref() {
+        if !is_playing_bgm_track && self._pending_bgm.is_none() && self._bgm_audio_bank_data.is_some() {
+            if let Some(bank_name) = self._bgm_audio_bank_name.clone() {
+                if let ResourceData::AudioBank(refreshed_bank) = get_engine_resources_mut()
+                    .get_audio_bank_data_async_with_priority(&bank_name, LoadPriority::High, true)
+                {
+                    self._bgm_audio_bank_data = Some(refreshed_bank);
+                }
+            }
+            if let Some(bgm_audio_bank_data) = self._bgm_audio_bank_data.clone() {
                 let instance_volume = self._bgm_audio_instance.as_ref().and_then(|instance| instance.borrow()._volume);
                 self._bgm_audio_instance =
-                    self.play_audio_bank_data(&bgm_audio_bank_data.clone(), AudioLoop::ONCE, instance_volume);
+                    self.play_audio_bank_data(&bgm_audio_bank_data, AudioLoop::ONCE, instance_volume);
                 if let Some(bgm_volume) = self._bgm_volume {
                     self.set_bgm_volume(bgm_volume);
                 }
@@ -1228,7 +1391,7 @@ mod tests {
             _min_distance: 4.0,
             _max_distance: 18.0,
         };
-        AudioManager::push_pending_oneshot_to_queue(
+        let handle_a = AudioManager::push_pending_oneshot_to_queue(
             &mut queue,
             true,
             true,
@@ -1236,8 +1399,9 @@ mod tests {
             "eating",
             Some(0.5),
             Some(pos_a),
-        );
-        AudioManager::push_pending_oneshot_to_queue(
+        )
+        .expect("first unique pending oneshot should enqueue");
+        let dup = AudioManager::push_pending_oneshot_to_queue(
             &mut queue,
             true,
             true,
@@ -1246,13 +1410,32 @@ mod tests {
             Some(0.9),
             Some(pos_b),
         );
+        assert!(dup.is_none(), "duplicate unique oneshot should be deduplicated");
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0]._volume, Some(0.5));
-        assert_eq!(queue[0]._spatial, Some(pos_a));
+        assert!(handle_a.borrow()._is_pending_async);
+        assert_eq!(queue[0]._instance.borrow()._volume, Some(0.5));
+        assert_eq!(queue[0]._instance.borrow()._spatial, Some(pos_a));
         assert_eq!(queue[0]._unique_min_interval_sec, Some(1.0));
 
         // Non-unique sound in a different bank is kept alongside the unique entry
-        AudioManager::push_pending_oneshot_to_queue(&mut queue, true, false, None, "hit", None, Some(pos_a));
+        let hit_handle =
+            AudioManager::push_pending_oneshot_to_queue(&mut queue, true, false, None, "hit", None, Some(pos_a))
+                .expect("non-unique oneshot should enqueue");
+        assert!(hit_handle.borrow()._is_pending_async);
+        assert_eq!(queue.len(), 2);
+
+        // Cancelling a pending oneshot lets the next push purge it cleanly
+        AudioManager::cancel_pending_instance(&handle_a);
+        let re_queued = AudioManager::push_pending_oneshot_to_queue(
+            &mut queue,
+            true,
+            true,
+            Some(1.0),
+            "eating",
+            Some(0.8),
+            Some(pos_b),
+        );
+        assert!(re_queued.is_some());
         assert_eq!(queue.len(), 2);
     }
 
@@ -1283,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pending_loop_queue_tracks_handle_updates_and_cancellation() {
+    fn test_pending_loop_queue_tracks_handle_updates_cancellation_and_some_loops() {
         let mut queue: Vec<PendingLoopPlay> = Vec::new();
         let spatial = AudioSpatialData {
             _world_position: Vector3::new(1.0, 2.0, 3.0),
@@ -1294,14 +1477,34 @@ mod tests {
             &mut queue,
             true,
             false,
+            AudioLoop::LOOP,
             "campfire_loop",
             Some(0.6),
             Some(spatial),
         )
         .expect("pending loop should enqueue");
         assert_eq!(queue.len(), 1);
-        assert!(handle.borrow()._is_pending_loop);
+        assert!(handle.borrow()._is_pending_async);
         assert!(!handle.borrow()._is_cancelled);
+        assert_eq!(queue[0]._audio_loop.to_sdl_loops(), -1);
+        assert_eq!(AudioLoop::LOOP.load_priority(), LoadPriority::High);
+
+        // Finite repeat AudioLoop::SOME(n) is also queued instead of being dropped.
+        let finite_handle = AudioManager::push_pending_loop_to_queue(
+            &mut queue,
+            true,
+            false,
+            AudioLoop::SOME(99),
+            "wrap_up_the_day_music",
+            None,
+            None,
+        )
+        .expect("pending AudioLoop::SOME should enqueue");
+        assert_eq!(queue.len(), 2);
+        assert!(finite_handle.borrow()._is_pending_async);
+        assert_eq!(queue[1]._audio_loop.to_sdl_loops(), 98);
+        assert_eq!(AudioLoop::SOME(99).load_priority(), LoadPriority::Critical);
+        assert_eq!(AudioLoop::ONCE.load_priority(), LoadPriority::Critical);
 
         // Position/volume edits before decode completes mutate the shared instance handle.
         handle.borrow_mut()._volume = Some(0.8);
@@ -1314,12 +1517,20 @@ mod tests {
             Vector3::new(9.0, 2.0, 5.0)
         );
 
-        // Cancelling marks the handle so update_audio_manager drops it without playing.
-        {
-            let mut inst = handle.borrow_mut();
-            inst._is_pending_loop = false;
-            inst._is_cancelled = true;
-        }
+        // Cancelling marks the handle so update_audio_manager drops it without playing
+        // and subsequent pushes purge cancelled slots instead of leaking queue capacity.
+        AudioManager::cancel_pending_instance(&handle);
         assert!(queue[0]._instance.borrow()._is_cancelled);
+        let replacement = AudioManager::push_pending_loop_to_queue(
+            &mut queue,
+            true,
+            false,
+            AudioLoop::LOOP,
+            "shore_ambient",
+            Some(0.3),
+            None,
+        );
+        assert!(replacement.is_some());
+        assert_eq!(queue.len(), 2);
     }
 }
