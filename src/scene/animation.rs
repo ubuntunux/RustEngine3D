@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use nalgebra::{Matrix4, Quaternion, Vector3};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,15 @@ pub struct SkeletonData {
     pub _bone_index_map: HashMap<String, usize>,
     pub _bones: Vec<BoneData>,
     pub _hierarchy: Vec<*mut BoneData>,
+    pub _rest_local_transforms: Vec<SimpleTransform>,
+    pub _rest_root_height: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimationRetargetMap {
+    pub _target_to_source: Vec<Option<usize>>,
+    pub _is_identity: bool,
+    pub _root_translation_scale: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -160,6 +170,8 @@ pub struct AnimationPlayInfo {
     pub _animation_index: usize,
     pub _animation_mesh: Option<RcRefCell<MeshData>>,
     pub _animation_layers: *const AnimationLayerData,
+    pub _target_skeleton: *const SkeletonData,
+    pub _retarget: Option<Rc<AnimationRetargetMap>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -267,6 +279,8 @@ impl SkeletonData {
                 .map(|(bone_index, bone_name)| BoneData::create_bone(bone_name, bone_index, 0, &Matrix4::identity()))
                 .collect(),
             _hierarchy: Vec::new(),
+            _rest_local_transforms: Vec::new(),
+            _rest_root_height: 1.0,
         };
 
         for (bone_index, bone_name) in skeleton_data_create_info._bone_names.iter().enumerate() {
@@ -279,7 +293,35 @@ impl SkeletonData {
             std::ptr::null_mut(),
             0,
         );
+        skeleton_data.compute_rest_local_transforms();
         skeleton_data
+    }
+
+    pub fn compute_rest_local_transforms(&mut self) {
+        let bone_count = self._bones.len();
+        let rest_models: Vec<Matrix4<f32>> =
+            self._bones.iter().map(|b| b._inv_bind_matrix.try_inverse().unwrap_or_else(Matrix4::identity)).collect();
+        let inv_skel_transform = self._transform.try_inverse().unwrap_or_else(Matrix4::identity);
+
+        self._rest_local_transforms = Vec::with_capacity(bone_count);
+        let mut root_height: Option<f32> = None;
+
+        for (i, bone) in self._bones.iter().enumerate() {
+            let local_mat = if bone._parent.is_null() {
+                if root_height.is_none() {
+                    let h = rest_models[i][(1, 3)];
+                    root_height = Some(if h > 1e-4 { h } else { 1.0 });
+                }
+                inv_skel_transform * rest_models[i]
+            } else {
+                let parent_idx = ptr_as_ref(bone._parent)._index;
+                let inv_parent_model = rest_models[parent_idx].try_inverse().unwrap_or_else(Matrix4::identity);
+                inv_parent_model * rest_models[i]
+            };
+            self._rest_local_transforms.push(animation_transform_from_matrix(&local_mat));
+        }
+
+        self._rest_root_height = root_height.unwrap_or(1.0);
     }
 
     pub fn build_bone(
@@ -459,6 +501,42 @@ pub fn compute_clamped_bone_aim_delta_quaternion(
     (q_yaw * q_pitch).into_inner()
 }
 
+fn normalize_quat(q: Quaternion<f32>) -> Quaternion<f32> {
+    if q.norm_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quaternion::new(1.0, 0.0, 0.0, 0.0)
+    }
+}
+
+impl AnimationRetargetMap {
+    pub fn build(target: &SkeletonData, source: &SkeletonData) -> Self {
+        let target_to_source: Vec<Option<usize>> =
+            target._bone_names.iter().map(|name| source._bone_index_map.get(name).copied()).collect();
+
+        let root_translation_scale = (target._rest_root_height / source._rest_root_height.max(1e-4)).clamp(0.25, 4.0);
+
+        let same_order = target._bone_names == source._bone_names
+            && target._rest_local_transforms.len() == target._bone_names.len()
+            && source._rest_local_transforms.len() == source._bone_names.len();
+
+        let is_identity = same_order
+            && target._rest_local_transforms.iter().zip(source._rest_local_transforms.iter()).all(|(t_tf, s_tf)| {
+                let pos_diff = (t_tf._position - s_tf._position).norm();
+                let qt = normalize_quat(t_tf._rotation);
+                let qs = normalize_quat(s_tf._rotation);
+                let rot_diff = (qt - qs).norm().min((qt + qs).norm());
+                pos_diff <= 1e-4 && rot_diff <= 1e-4
+            });
+
+        Self {
+            _target_to_source: target_to_source,
+            _is_identity: is_identity,
+            _root_translation_scale: root_translation_scale,
+        }
+    }
+}
+
 impl AnimationBuffer {
     pub fn create_animation_buffer(bone_count: usize) -> AnimationBuffer {
         AnimationBuffer {
@@ -487,24 +565,18 @@ impl AnimationBuffer {
         let animation_data_list: &Vec<AnimationData> =
             &animation_play_info._animation_mesh.as_ref().unwrap().borrow()._animation_data_list;
         let animation_data: &AnimationData = &animation_data_list[animation_play_info._animation_index];
-        for bone_data in ptr_as_ref(animation_data._skeleton)._hierarchy.iter() {
-            let bone_index: usize = ptr_as_ref(*bone_data)._index;
-            let bone_node = &animation_data._nodes[bone_index];
-            let transform =
-                ptr_as_ref(animation_data._skeleton)._transform * animation_transforms[bone_index].to_matrix();
+        let skeleton = ptr_as_ref(animation_play_info.effective_skeleton(animation_data._skeleton));
+        for bone_data in skeleton._hierarchy.iter() {
+            let bone = ptr_as_ref(*bone_data);
+            let bone_index: usize = bone._index;
+            let transform = skeleton._transform * animation_transforms[bone_index].to_matrix();
             self._bone_model_transforms[bone_index] = transform;
-            self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
+            self._animation_buffer[bone_index] = if constants::COMBINED_INVERSE_BIND_MATRIX {
                 animation_transforms[bone_index].to_matrix()
             } else {
-                transform * ptr_as_ref(bone_node._bone)._inv_bind_matrix
+                transform * bone._inv_bind_matrix
             };
-            self.update_hierarchical_animation_transform(
-                *bone_data,
-                &transform,
-                animation_data,
-                animation_transforms,
-                sockets,
-            );
+            self.update_hierarchical_animation_transform(*bone_data, &transform, animation_transforms, sockets);
 
             // update sockets
             for (_socket_name, socket) in sockets.iter_mut() {
@@ -521,27 +593,20 @@ impl AnimationBuffer {
         &mut self,
         parent_bone: *const BoneData,
         parent_matrix: *const Matrix4<f32>,
-        animation_data: &AnimationData,
         animation_transforms: &[SimpleTransform],
         sockets: &mut HashMap<String, RcRefCell<Socket>>,
     ) {
         for bone_data in ptr_as_ref(parent_bone)._children.iter() {
-            let bone_index: usize = ptr_as_ref(*bone_data)._index;
-            let bone_node = &animation_data._nodes[bone_index];
+            let bone = ptr_as_ref(*bone_data);
+            let bone_index: usize = bone._index;
             let transform = ptr_as_ref(parent_matrix) * animation_transforms[bone_index].to_matrix();
             self._bone_model_transforms[bone_index] = transform;
-            self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
+            self._animation_buffer[bone_index] = if constants::COMBINED_INVERSE_BIND_MATRIX {
                 animation_transforms[bone_index].to_matrix()
             } else {
-                transform * ptr_as_ref(bone_node._bone)._inv_bind_matrix
+                transform * bone._inv_bind_matrix
             };
-            self.update_hierarchical_animation_transform(
-                *bone_data,
-                &transform,
-                animation_data,
-                animation_transforms,
-                sockets,
-            );
+            self.update_hierarchical_animation_transform(*bone_data, &transform, animation_transforms, sockets);
 
             // update sockets
             for (_socket_name, socket) in sockets.iter_mut() {
@@ -623,7 +688,7 @@ impl AnimationBuffer {
         let Some(animation_data) = anim_mesh._animation_data_list.get(animation_play_info._animation_index) else {
             return;
         };
-        let skeleton = ptr_as_ref(animation_data._skeleton);
+        let skeleton = ptr_as_ref(animation_play_info.effective_skeleton(animation_data._skeleton));
         if self._bone_model_transforms.len() != self._animation_buffer.len() {
             return;
         }
@@ -687,14 +752,13 @@ impl AnimationBuffer {
                 let parent_idx = ptr_as_ref(bone_data._parent)._index;
                 self._bone_model_transforms[parent_idx]
             };
-            let bone_node = &animation_data._nodes[bone_index];
             let local_mat = working_transforms[bone_index].to_matrix();
             let new_model = parent_model * local_mat;
             self._bone_model_transforms[bone_index] = new_model;
-            self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
+            self._animation_buffer[bone_index] = if constants::COMBINED_INVERSE_BIND_MATRIX {
                 local_mat
             } else {
-                new_model * ptr_as_ref(bone_node._bone)._inv_bind_matrix
+                new_model * bone_data._inv_bind_matrix
             };
 
             for (_socket_name, socket) in sockets.iter_mut() {
@@ -708,7 +772,6 @@ impl AnimationBuffer {
             self.update_hierarchical_animation_transform(
                 bone_data as *const BoneData,
                 &new_model,
-                animation_data,
                 working_transforms,
                 sockets,
             );
@@ -750,7 +813,7 @@ impl AnimationBuffer {
         let Some(animation_data) = anim_mesh._animation_data_list.get(animation_play_info._animation_index) else {
             return;
         };
-        let skeleton = ptr_as_ref(animation_data._skeleton);
+        let skeleton = ptr_as_ref(animation_play_info.effective_skeleton(animation_data._skeleton));
         if self._bone_model_transforms.len() != self._animation_buffer.len() {
             return;
         }
@@ -831,12 +894,11 @@ impl AnimationBuffer {
                 }
             };
 
-            let bone_node = &animation_data._nodes[bone_index];
             self._bone_model_transforms[bone_index] = new_model;
-            self._animation_buffer[bone_index] = if bone_node._combined_inv_bind_matrix {
+            self._animation_buffer[bone_index] = if constants::COMBINED_INVERSE_BIND_MATRIX {
                 local_mat
             } else {
-                new_model * ptr_as_ref(bone_node._bone)._inv_bind_matrix
+                new_model * bone_data._inv_bind_matrix
             };
 
             for (_socket_name, socket) in sockets.iter_mut() {
@@ -850,7 +912,6 @@ impl AnimationBuffer {
             self.update_hierarchical_animation_transform(
                 bone_data as *const BoneData,
                 &new_model,
-                animation_data,
                 working_transforms,
                 sockets,
             );
@@ -931,6 +992,8 @@ impl Default for AnimationPlayInfo {
             _animation_index: 0,
             _animation_mesh: None,
             _animation_layers: std::ptr::null(),
+            _target_skeleton: std::ptr::null(),
+            _retarget: None,
         }
     }
 }
@@ -939,6 +1002,7 @@ impl AnimationPlayInfo {
     pub fn create_animation_play_info(
         animation_layer: AnimationLayer,
         mesh_data: Option<RcRefCell<MeshData>>,
+        target_skeleton: *const SkeletonData,
         bone_count: usize,
     ) -> AnimationPlayInfo {
         AnimationPlayInfo {
@@ -946,7 +1010,70 @@ impl AnimationPlayInfo {
             _animation_transforms: vec![SimpleTransform::default(); bone_count],
             _last_animation_transforms: vec![SimpleTransform::default(); bone_count],
             _animation_mesh: mesh_data,
+            _target_skeleton: target_skeleton,
             ..Default::default()
+        }
+    }
+
+    pub fn effective_skeleton(&self, fallback: *const SkeletonData) -> *const SkeletonData {
+        if !self._target_skeleton.is_null() {
+            self._target_skeleton
+        } else {
+            fallback
+        }
+    }
+
+    pub fn evaluate_into(&mut self) {
+        let Some(anim_mesh_rc) = self._animation_mesh.as_ref() else {
+            return;
+        };
+        let anim_mesh = anim_mesh_rc.borrow();
+        let Some(animation_data) = anim_mesh._animation_data_list.get(self._animation_index) else {
+            return;
+        };
+
+        if let Some(retarget) = self._retarget.as_ref()
+            && !self._target_skeleton.is_null()
+        {
+            let target_skel = ptr_as_ref(self._target_skeleton);
+            let source_skel = ptr_as_ref(animation_data._skeleton);
+            for t in 0..target_skel._bones.len() {
+                let t_rest = target_skel._rest_local_transforms.get(t).cloned().unwrap_or_default();
+                let out_tf = if let Some(Some(s)) = retarget._target_to_source.get(t).copied() {
+                    if let Some(bone_node) = animation_data._nodes.get(s) {
+                        let s_anim = bone_node.calc_animation_transform(self._animation_frame);
+                        let s_rest = source_skel._rest_local_transforms.get(s).cloned().unwrap_or_default();
+                        let qt_rest = normalize_quat(t_rest._rotation);
+                        let qs_rest_inv = normalize_quat(s_rest._rotation).conjugate();
+                        let qs_anim = normalize_quat(s_anim._rotation);
+                        let rot = normalize_quat(qt_rest * qs_rest_inv * qs_anim);
+                        let pos = if target_skel._bones[t]._parent.is_null() {
+                            t_rest._position + (s_anim._position - s_rest._position) * retarget._root_translation_scale
+                        } else {
+                            t_rest._position
+                        };
+                        SimpleTransform {
+                            _position: pos,
+                            _rotation: rot,
+                            _scale: s_anim._scale,
+                        }
+                    } else {
+                        t_rest
+                    }
+                } else {
+                    t_rest
+                };
+                if t < self._animation_transforms.len() {
+                    self._animation_transforms[t] = out_tf;
+                }
+            }
+        } else {
+            for bone_node in animation_data._nodes.iter() {
+                let bone_index = ptr_as_ref(bone_node._bone)._index;
+                if bone_index < self._animation_transforms.len() {
+                    self._animation_transforms[bone_index] = bone_node.calc_animation_transform(self._animation_frame);
+                }
+            }
         }
     }
 
@@ -1049,7 +1176,8 @@ impl AnimationPlayInfo {
             return;
         }
         let mesh_data = self._animation_mesh.as_ref().unwrap().borrow();
-        let skeleton_data = &mesh_data._skeleton_data_list[self._animation_index];
+        let fallback_skel = &mesh_data._skeleton_data_list[self._animation_index] as *const SkeletonData;
+        let skeleton_data = ptr_as_ref(self.effective_skeleton(fallback_skel));
         let is_empty_layer = additive_animation_play_info._animation_layers.is_null()
             || ptr_as_ref(additive_animation_play_info._animation_layers)._bone_blend_map.is_empty();
 
@@ -1057,10 +1185,12 @@ impl AnimationPlayInfo {
             for (bone_index, additive_animation_transform) in
                 additive_animation_play_info._animation_transforms.iter().enumerate()
             {
-                self._animation_transforms[bone_index] = self._animation_transforms[bone_index].lerp(
-                    additive_animation_transform,
-                    additive_animation_play_info._animation_fade_out_ratio,
-                );
+                if bone_index < self._animation_transforms.len() {
+                    self._animation_transforms[bone_index] = self._animation_transforms[bone_index].lerp(
+                        additive_animation_transform,
+                        additive_animation_play_info._animation_fade_out_ratio,
+                    );
+                }
             }
         } else {
             for (bone_name, blend_ratio) in
@@ -1068,16 +1198,36 @@ impl AnimationPlayInfo {
             {
                 if 0.0 < *blend_ratio {
                     if let Some(bone_index) = skeleton_data._bone_index_map.get(bone_name) {
-                        let additive_animation_transform =
-                            &additive_animation_play_info._animation_transforms[*bone_index];
-                        self._animation_transforms[*bone_index] = self._animation_transforms[*bone_index].lerp(
-                            additive_animation_transform,
-                            *blend_ratio * additive_animation_play_info._animation_fade_out_ratio,
-                        );
+                        if *bone_index < additive_animation_play_info._animation_transforms.len()
+                            && *bone_index < self._animation_transforms.len()
+                        {
+                            let additive_animation_transform =
+                                &additive_animation_play_info._animation_transforms[*bone_index];
+                            self._animation_transforms[*bone_index] = self._animation_transforms[*bone_index].lerp(
+                                additive_animation_transform,
+                                *blend_ratio * additive_animation_play_info._animation_fade_out_ratio,
+                            );
+                        }
                     }
                 }
             }
         }
+    }
+
+    pub fn rebuild_retarget_map(&mut self) {
+        self._retarget = if let (Some(target_skel), Some(anim_mesh_rc)) =
+            (unsafe { self._target_skeleton.as_ref() }, self._animation_mesh.as_ref())
+        {
+            let anim_mesh = anim_mesh_rc.borrow();
+            if let Some(source_skel) = anim_mesh._skeleton_data_list.get(self._animation_index) {
+                let map = AnimationRetargetMap::build(target_skel, source_skel);
+                if map._is_identity { None } else { Some(Rc::new(map)) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     }
 
     pub fn set_animation_play_info(
@@ -1087,6 +1237,7 @@ impl AnimationPlayInfo {
         enable_blend_animatioin: bool,
     ) {
         self._animation_mesh = Some(animation_mesh.clone());
+        self.rebuild_retarget_map();
         self._animation_speed = animation_args._animation_speed;
         self._animation_loop = animation_args._animation_loop;
         self._animation_blend_time = if enable_blend_animatioin {
@@ -1260,6 +1411,8 @@ mod tests {
             _bone_index_map: HashMap::from([(String::from("Spine"), 0), (String::from("Head"), 1)]),
             _bones: vec![spine_bone, head_bone],
             _hierarchy: Vec::new(),
+            _rest_local_transforms: Vec::new(),
+            _rest_root_height: 1.0,
         };
         let mesh_rc = newRcRefCell(MeshData {
             _name: String::from("test_skel_mesh"),
@@ -1384,6 +1537,333 @@ mod tests {
             head_fwd.x > 0.85,
             "Head aim toward +X was wiped out by ancestor transform override: head_fwd={:?}",
             head_fwd
+        );
+    }
+
+    fn build_synthetic_3bone_mesh(
+        names: [&str; 3],
+        hip_height: f32,
+        spine_len: f32,
+        head_len: f32,
+        spine_rot_z_rad: f32,
+    ) -> RcRefCell<MeshData> {
+        use crate::scene::bounding_box::BoundingBox;
+        use crate::utilities::system::newRcRefCell;
+
+        let m_root = Matrix4::new_translation(&Vector3::new(0.0, hip_height, 0.0));
+        let r_spine = Matrix4::from_axis_angle(&Vector3::z_axis(), spine_rot_z_rad);
+        let m_spine = m_root * Matrix4::new_translation(&Vector3::new(0.0, spine_len, 0.0)) * r_spine;
+        let m_head = m_spine * Matrix4::new_translation(&Vector3::new(0.0, head_len, 0.0));
+
+        let mut hierarchy = SkeletonHierarchyTree::default();
+        let mut spine_tree = SkeletonHierarchyTree::default();
+        let head_tree = SkeletonHierarchyTree::default();
+        spine_tree._children.insert(String::from(names[2]), head_tree);
+        let mut root_tree = SkeletonHierarchyTree::default();
+        root_tree._children.insert(String::from(names[1]), spine_tree);
+        hierarchy._children.insert(String::from(names[0]), root_tree);
+
+        let skel_info = SkeletonDataCreateInfo {
+            _name: String::from("Armature"),
+            _transform: Matrix4::identity(),
+            _hierarchy: hierarchy,
+            _bone_names: names.iter().map(|s| String::from(*s)).collect(),
+            _inv_bind_matrices: vec![
+                m_root.try_inverse().unwrap(),
+                m_spine.try_inverse().unwrap(),
+                m_head.try_inverse().unwrap(),
+            ],
+        };
+        let skel = SkeletonData::create_skeleton_data(0, &skel_info);
+        newRcRefCell(MeshData {
+            _name: String::from("synthetic"),
+            _bound_box: BoundingBox::default(),
+            _skeleton_data_list: vec![skel],
+            _animation_data_list: Vec::new(),
+            _geometry_data_list: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn test_retarget_identity_map_detection() {
+        let a = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 1.0, 0.5, 0.4, 0.0);
+        let b = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 1.0, 0.5, 0.4, 0.0);
+        let c = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 0.6, 0.3, 0.25, 0.0);
+
+        let map_ab =
+            AnimationRetargetMap::build(&a.borrow()._skeleton_data_list[0], &b.borrow()._skeleton_data_list[0]);
+        assert!(map_ab._is_identity);
+        assert!((map_ab._root_translation_scale - 1.0).abs() < 1e-4);
+
+        let map_ac =
+            AnimationRetargetMap::build(&c.borrow()._skeleton_data_list[0], &a.borrow()._skeleton_data_list[0]);
+        assert!(!map_ac._is_identity);
+        assert!((map_ac._root_translation_scale - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_retarget_ibm_to_rest_local_round_trip() {
+        let m = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 1.2, 0.55, 0.35, 0.35);
+        let skel = &m.borrow()._skeleton_data_list[0];
+        assert!((skel._rest_root_height - 1.2).abs() < 1e-4);
+        assert!((skel._rest_local_transforms[0]._position - Vector3::new(0.0, 1.2, 0.0)).norm() < 1e-4);
+        assert!((skel._rest_local_transforms[1]._position - Vector3::new(0.0, 0.55, 0.0)).norm() < 1e-4);
+        assert!((skel._rest_local_transforms[2]._position - Vector3::new(0.0, 0.35, 0.0)).norm() < 1e-4);
+
+        let reconstructed_spine =
+            skel._rest_local_transforms[0].to_matrix() * skel._rest_local_transforms[1].to_matrix();
+        let expected_spine = skel._bones[1]._inv_bind_matrix.try_inverse().unwrap();
+        assert!((reconstructed_spine - expected_spine).norm() < 1e-4);
+    }
+
+    #[test]
+    fn test_retarget_equal_rest_rotations_preserve_target_bone_lengths() {
+        let target_rc = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 0.5, 0.25, 0.20, 0.0);
+        let donor_rc = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 1.0, 0.50, 0.40, 0.0);
+
+        let rot_y = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::y_axis(), 0.5).into_inner();
+        {
+            let mut donor_mut = donor_rc.borrow_mut();
+            let skel_ptr = &donor_mut._skeleton_data_list[0] as *const SkeletonData;
+            let nodes = vec![
+                AnimationNodeData {
+                    _name: String::from("Hips"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Hips"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 1.2, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[0],
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("Spine"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Spine"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 0.50, 0.0)],
+                    _rotations: vec![rot_y],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[1],
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("Head"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Head"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 0.40, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[2],
+                    _frame_count: 1,
+                },
+            ];
+            donor_mut._animation_data_list.push(AnimationData {
+                _name: String::from("walk"),
+                _index: 0,
+                _skeleton: skel_ptr,
+                _frame_count: 1,
+                _frame_times: vec![0.0],
+                _animation_length: 1.0,
+                _nodes: nodes,
+                _root_node: std::ptr::null(),
+            });
+        }
+
+        let target_skel_ptr = &target_rc.borrow()._skeleton_data_list[0] as *const SkeletonData;
+        let mut play_info =
+            AnimationPlayInfo::create_animation_play_info(AnimationLayer::BaseLayer, None, target_skel_ptr, 3);
+        play_info.set_animation_play_info(&donor_rc, &AnimationPlayArgs::default(), false);
+        assert!(play_info._retarget.is_some());
+
+        play_info.evaluate_into();
+
+        // Root translation delta (+0.2Y on 1.0m donor) scales by 0.5 -> 0.5 + 0.1 = 0.6
+        assert!((play_info._animation_transforms[0]._position - Vector3::new(0.0, 0.6, 0.0)).norm() < 1e-4);
+        // Non-root bones keep target's own rest bone lengths (0.25 and 0.20), not donor's (0.50 and 0.40)
+        assert!((play_info._animation_transforms[1]._position - Vector3::new(0.0, 0.25, 0.0)).norm() < 1e-4);
+        assert!((play_info._animation_transforms[2]._position - Vector3::new(0.0, 0.20, 0.0)).norm() < 1e-4);
+        // Rotation is copied accurately
+        let r_diff = (play_info._animation_transforms[1]._rotation - rot_y)
+            .norm()
+            .min((play_info._animation_transforms[1]._rotation + rot_y).norm());
+        assert!(r_diff < 1e-4);
+    }
+
+    #[test]
+    fn test_retarget_reordered_and_missing_source_bones() {
+        let target_rc = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 0.8, 0.4, 0.3, 0.0);
+        let donor_rc = build_synthetic_3bone_mesh(["Head", "Hips", "ExtraBone"], 1.0, 0.5, 0.4, 0.0);
+
+        let rot_head = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 0.4).into_inner();
+        {
+            let mut donor_mut = donor_rc.borrow_mut();
+            let skel_ptr = &donor_mut._skeleton_data_list[0] as *const SkeletonData;
+            let nodes = vec![
+                AnimationNodeData {
+                    _name: String::from("Head"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Head"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 0.5, 0.0)],
+                    _rotations: vec![rot_head],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[0],
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("Hips"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Hips"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 1.0, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[1],
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("ExtraBone"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("ExtraBone"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 0.4, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[2],
+                    _frame_count: 1,
+                },
+            ];
+            donor_mut._animation_data_list.push(AnimationData {
+                _name: String::from("partial"),
+                _index: 0,
+                _skeleton: skel_ptr,
+                _frame_count: 1,
+                _frame_times: vec![0.0],
+                _animation_length: 1.0,
+                _nodes: nodes,
+                _root_node: std::ptr::null(),
+            });
+        }
+
+        let target_skel_ptr = &target_rc.borrow()._skeleton_data_list[0] as *const SkeletonData;
+        let mut play_info =
+            AnimationPlayInfo::create_animation_play_info(AnimationLayer::BaseLayer, None, target_skel_ptr, 3);
+        play_info.set_animation_play_info(&donor_rc, &AnimationPlayArgs::default(), false);
+        let retarget = play_info._retarget.as_ref().expect("retarget map expected");
+        assert_eq!(retarget._target_to_source, vec![Some(1), None, Some(0)]);
+
+        play_info.evaluate_into();
+
+        // Missing "Spine" (index 1) stays at its target rest local transform
+        let spine_rest = &target_rc.borrow()._skeleton_data_list[0]._rest_local_transforms[1];
+        assert!((play_info._animation_transforms[1]._position - spine_rest._position).norm() < 1e-4);
+        assert!((play_info._animation_transforms[1]._rotation - spine_rest._rotation).norm() < 1e-4);
+        // Reordered "Head" (target 2 <- source 0) receives rot_head while keeping target rest length 0.3
+        assert!((play_info._animation_transforms[2]._position - Vector3::new(0.0, 0.3, 0.0)).norm() < 1e-4);
+        let head_diff = (play_info._animation_transforms[2]._rotation - rot_head)
+            .norm()
+            .min((play_info._animation_transforms[2]._rotation + rot_head).norm());
+        assert!(head_diff < 1e-4);
+    }
+
+    #[test]
+    fn test_retarget_root_translation_scaled_by_height_ratio() {
+        let target_rc = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 1.5, 0.75, 0.6, 0.0);
+        let donor_rc = build_synthetic_3bone_mesh(["Hips", "Spine", "Head"], 1.0, 0.50, 0.4, 0.0);
+
+        {
+            let mut donor_mut = donor_rc.borrow_mut();
+            let skel_ptr = &donor_mut._skeleton_data_list[0] as *const SkeletonData;
+            let nodes = vec![
+                AnimationNodeData {
+                    _name: String::from("Hips"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Hips"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.2, 0.8, -0.4)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[0],
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("Spine"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Spine"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 0.5, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[1],
+                    _frame_count: 1,
+                },
+                AnimationNodeData {
+                    _name: String::from("Head"),
+                    _combined_inv_bind_matrix: false,
+                    _target: String::from("Head"),
+                    _frame_times: vec![0.0],
+                    _locations: vec![Vector3::new(0.0, 0.4, 0.0)],
+                    _rotations: vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)],
+                    _scales: vec![Vector3::new(1.0, 1.0, 1.0)],
+                    _interpolations: vec![String::from("LINEAR")],
+                    _in_tangents: Vec::new(),
+                    _out_tangents: Vec::new(),
+                    _bone: &donor_mut._skeleton_data_list[0]._bones[2],
+                    _frame_count: 1,
+                },
+            ];
+            donor_mut._animation_data_list.push(AnimationData {
+                _name: String::from("crouch"),
+                _index: 0,
+                _skeleton: skel_ptr,
+                _frame_count: 1,
+                _frame_times: vec![0.0],
+                _animation_length: 1.0,
+                _nodes: nodes,
+                _root_node: std::ptr::null(),
+            });
+        }
+
+        let target_skel_ptr = &target_rc.borrow()._skeleton_data_list[0] as *const SkeletonData;
+        let mut play_info =
+            AnimationPlayInfo::create_animation_play_info(AnimationLayer::BaseLayer, None, target_skel_ptr, 3);
+        play_info.set_animation_play_info(&donor_rc, &AnimationPlayArgs::default(), false);
+        play_info.evaluate_into();
+
+        // Donor moved (+0.2, -0.2, -0.4) from (0, 1.0, 0). Scaled by 1.5 -> (0.3, 1.5 - 0.3, -0.6) = (0.3, 1.2, -0.6).
+        let expected_hips = Vector3::new(0.3, 1.2, -0.6);
+        assert!(
+            (play_info._animation_transforms[0]._position - expected_hips).norm() < 1e-4,
+            "expected {:?}, got {:?}",
+            expected_hips,
+            play_info._animation_transforms[0]._position
         );
     }
 }

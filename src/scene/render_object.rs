@@ -2,8 +2,8 @@ use crate::core::engine_service_locator::get_scene_manager;
 use crate::ecs::entity::{EntityId, INVALID_ENTITY_ID};
 use crate::renderer::push_constants::PushConstantParameter;
 use crate::scene::animation::{
-    AnimationBuffer, AnimationData, AnimationLayerData, AnimationPlayArgs, AnimationPlayInfo,
-    AnimationPlayInfoSaveData, BoneAimOverride, BoneTransformOverride, INVALID_BONE_INDEX,
+    AnimationBuffer, AnimationLayerData, AnimationPlayArgs, AnimationPlayInfo, AnimationPlayInfoSaveData,
+    BoneAimOverride, BoneTransformOverride, INVALID_BONE_INDEX,
 };
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::collision::{CollisionData, CollisionType};
@@ -546,7 +546,7 @@ impl<'a> RenderObjectData<'a> {
                 match pending_anim {
                     Some((anim_mesh, anim_args)) => {
                         let anim_bone_count = anim_mesh.borrow().get_bone_count();
-                        if anim_bone_count > 0 && anim_bone_count == self._bone_count {
+                        if anim_bone_count > 0 {
                             self.set_animation(&anim_mesh, &anim_args, layer);
                         } else {
                             self._pending_animations[layer_idx] = Some(Some((anim_mesh, anim_args)));
@@ -572,6 +572,8 @@ impl<'a> RenderObjectData<'a> {
         }
 
         if self._bone_count != bone_count || self._animation_buffer.is_none() || self._animation_play_infos.is_empty() {
+            let target_skeleton =
+                self._mesh_data.borrow()._skeleton_data_list.first().map_or(std::ptr::null(), |skel| skel as *const _);
             self._animation_play_infos.clear();
             let base_layer_index = AnimationLayer::BaseLayer as usize;
             for i in 0..AnimationLayer::COUNT {
@@ -583,6 +585,7 @@ impl<'a> RenderObjectData<'a> {
                 self._animation_play_infos.push(AnimationPlayInfo::create_animation_play_info(
                     unsafe { std::mem::transmute(i as i32) },
                     mesh_data,
+                    target_skeleton,
                     bone_count,
                 ));
             }
@@ -833,7 +836,7 @@ impl<'a> RenderObjectData<'a> {
         }
 
         let anim_bone_count = animation_mesh.borrow().get_bone_count();
-        if anim_bone_count == 0 || anim_bone_count != self._bone_count {
+        if anim_bone_count == 0 {
             self._pending_animations[index] = Some(Some((animation_mesh.clone(), animation_args.clone())));
             return;
         }
@@ -926,11 +929,8 @@ impl<'a> RenderObjectData<'a> {
 
     pub fn get_bone_world_transform(&self, bone_name: &str) -> Option<Matrix4<f32>> {
         let animation_buffer = self._animation_buffer.as_ref()?;
-        let base_animation = self._animation_play_infos.get(AnimationLayer::BaseLayer as usize)?;
-        let anim_mesh_rc = base_animation._animation_mesh.as_ref()?;
-        let anim_mesh = anim_mesh_rc.borrow();
-        let animation_data = anim_mesh._animation_data_list.get(base_animation._animation_index)?;
-        let skeleton = ptr_as_ref(animation_data._skeleton);
+        let mesh_borrow = self._mesh_data.borrow();
+        let skeleton = mesh_borrow._skeleton_data_list.first()?;
         let &bone_index = skeleton._bone_index_map.get(bone_name)?;
         let bone_model = animation_buffer._bone_model_transforms.get(bone_index)?;
         Some(self._final_transform * bone_model)
@@ -993,15 +993,7 @@ impl<'a> RenderObjectData<'a> {
 
                 for animation_play_info in self._animation_play_infos.iter_mut() {
                     if animation_play_info.is_valid() {
-                        // update animation nodes
-                        let animation_data_list: &Vec<AnimationData> =
-                            &(*animation_play_info)._animation_mesh.as_ref().unwrap().borrow()._animation_data_list;
-                        let animation_data = &animation_data_list[animation_play_info._animation_index];
-                        for bone_node in animation_data._nodes.iter() {
-                            let bone_index = ptr_as_ref(bone_node._bone)._index;
-                            animation_play_info._animation_transforms[bone_index] =
-                                bone_node.calc_animation_transform(animation_play_info._animation_frame);
-                        }
+                        animation_play_info.evaluate_into();
 
                         // blend last animation
                         if animation_play_info._animation_blend_ratio < 1.0 {
