@@ -42,6 +42,7 @@ pub struct SkeletonData {
 #[derive(Clone, Debug)]
 pub struct AnimationRetargetMap {
     pub _target_to_source: Vec<Option<usize>>,
+    pub _rest_delta_rotations: Vec<Quaternion<f32>>,
     pub _is_identity: bool,
     pub _root_translation_scale: f32,
 }
@@ -529,8 +530,28 @@ impl AnimationRetargetMap {
                 pos_diff <= 1e-4 && rot_diff <= 1e-4
             });
 
+        let rest_delta_rotations: Vec<Quaternion<f32>> = target_to_source
+            .iter()
+            .enumerate()
+            .map(|(t, src_opt)| {
+                if let Some(s) = src_opt
+                    && let (Some(t_tf), Some(s_tf)) = (
+                        target._rest_local_transforms.get(t),
+                        source._rest_local_transforms.get(*s),
+                    )
+                {
+                    let qt_rest = normalize_quat(t_tf._rotation);
+                    let qs_rest_inv = normalize_quat(s_tf._rotation).conjugate();
+                    normalize_quat(qt_rest * qs_rest_inv)
+                } else {
+                    Quaternion::new(1.0, 0.0, 0.0, 0.0)
+                }
+            })
+            .collect();
+
         Self {
             _target_to_source: target_to_source,
+            _rest_delta_rotations: rest_delta_rotations,
             _is_identity: is_identity,
             _root_translation_scale: root_translation_scale,
         }
@@ -1043,10 +1064,13 @@ impl AnimationPlayInfo {
                     if let Some(bone_node) = animation_data._nodes.get(s) {
                         let s_anim = bone_node.calc_animation_transform(self._animation_frame);
                         let s_rest = source_skel._rest_local_transforms.get(s).cloned().unwrap_or_default();
-                        let qt_rest = normalize_quat(t_rest._rotation);
-                        let qs_rest_inv = normalize_quat(s_rest._rotation).conjugate();
                         let qs_anim = normalize_quat(s_anim._rotation);
-                        let rot = normalize_quat(qt_rest * qs_rest_inv * qs_anim);
+                        let rest_delta = retarget
+                            ._rest_delta_rotations
+                            .get(t)
+                            .copied()
+                            .unwrap_or_else(|| Quaternion::new(1.0, 0.0, 0.0, 0.0));
+                        let rot = normalize_quat(rest_delta * qs_anim);
                         let pos = if target_skel._bones[t]._parent.is_null() {
                             t_rest._position + (s_anim._position - s_rest._position) * retarget._root_translation_scale
                         } else {
@@ -1593,11 +1617,13 @@ mod tests {
         let map_ab =
             AnimationRetargetMap::build(&a.borrow()._skeleton_data_list[0], &b.borrow()._skeleton_data_list[0]);
         assert!(map_ab._is_identity);
+        assert_eq!(map_ab._rest_delta_rotations.len(), 3);
         assert!((map_ab._root_translation_scale - 1.0).abs() < 1e-4);
 
         let map_ac =
             AnimationRetargetMap::build(&c.borrow()._skeleton_data_list[0], &a.borrow()._skeleton_data_list[0]);
         assert!(!map_ac._is_identity);
+        assert_eq!(map_ac._rest_delta_rotations.len(), 3);
         assert!((map_ac._root_translation_scale - 0.6).abs() < 1e-4);
     }
 
@@ -1772,6 +1798,7 @@ mod tests {
         play_info.set_animation_play_info(&donor_rc, &AnimationPlayArgs::default(), false);
         let retarget = play_info._retarget.as_ref().expect("retarget map expected");
         assert_eq!(retarget._target_to_source, vec![Some(1), None, Some(0)]);
+        assert_eq!(retarget._rest_delta_rotations.len(), 3);
 
         play_info.evaluate_into();
 
