@@ -8,6 +8,8 @@ pub type CollisionMask = u32;
 
 pub const COLLISION_LAYER_NONE: CollisionLayer = 0;
 pub const COLLISION_LAYER_DEFAULT: CollisionLayer = 1 << 0;
+pub const COLLISION_LAYER_CAMERA_ONLY: CollisionLayer = 1 << 1;
+pub const COLLISION_LAYER_CAMERA_MASK: CollisionMask = COLLISION_LAYER_DEFAULT | COLLISION_LAYER_CAMERA_ONLY;
 pub const COLLISION_LAYER_ALL: CollisionMask = u32::MAX;
 
 #[repr(i32)]
@@ -160,10 +162,14 @@ impl CollisionData {
     }
 
     pub fn collide_ray(&self, origin: &Vector3<f32>, dir: &Vector3<f32>) -> Option<f32> {
+        self.collide_ray_expanded(origin, dir, 0.0)
+    }
+
+    pub fn collide_ray_expanded(&self, origin: &Vector3<f32>, dir: &Vector3<f32>, expand: f32) -> Option<f32> {
         match self._collision_type {
-            CollisionType::BOX => self.collide_box_with_ray(origin, dir),
-            CollisionType::CYLINDER => self.collide_cylinder_with_ray(origin, dir),
-            CollisionType::SPHERE => self.collide_sphere_with_ray(origin, dir),
+            CollisionType::BOX => self.collide_box_with_ray_expanded(origin, dir, expand),
+            CollisionType::CYLINDER => self.collide_cylinder_with_ray_expanded(origin, dir, expand),
+            CollisionType::SPHERE => self.collide_sphere_with_ray_expanded(origin, dir, expand),
             CollisionType::NONE => None,
         }
     }
@@ -174,16 +180,36 @@ impl CollisionData {
         dir: &Vector3<f32>,
         layer_mask: CollisionMask,
     ) -> Option<f32> {
+        self.collide_ray_expanded_with_mask(origin, dir, 0.0, layer_mask)
+    }
+
+    pub fn collide_ray_expanded_with_mask(
+        &self,
+        origin: &Vector3<f32>,
+        dir: &Vector3<f32>,
+        expand: f32,
+        layer_mask: CollisionMask,
+    ) -> Option<f32> {
         if !self.matches_layer_mask(layer_mask) {
             return None;
         }
-        self.collide_ray(origin, dir)
+        self.collide_ray_expanded(origin, dir, expand)
     }
 
     pub fn collide_sphere_with_ray(&self, origin: &Vector3<f32>, dir: &Vector3<f32>) -> Option<f32> {
-        let rx = self._bounding_box._extents.x;
-        let ry = self._bounding_box._extents.y;
-        let rz = self._bounding_box._extents.z;
+        self.collide_sphere_with_ray_expanded(origin, dir, 0.0)
+    }
+
+    pub fn collide_sphere_with_ray_expanded(
+        &self,
+        origin: &Vector3<f32>,
+        dir: &Vector3<f32>,
+        expand: f32,
+    ) -> Option<f32> {
+        let pad = expand.max(0.0);
+        let rx = self._bounding_box._extents.x + pad;
+        let ry = self._bounding_box._extents.y + pad;
+        let rz = self._bounding_box._extents.z + pad;
         if rx <= 1e-6 || ry <= 1e-6 || rz <= 1e-6 {
             return None;
         }
@@ -218,9 +244,19 @@ impl CollisionData {
     }
 
     pub fn collide_cylinder_with_ray(&self, origin: &Vector3<f32>, dir: &Vector3<f32>) -> Option<f32> {
-        let rx = self._bounding_box._extents.x;
-        let ry = self._bounding_box._extents.y;
-        let rz = self._bounding_box._extents.z;
+        self.collide_cylinder_with_ray_expanded(origin, dir, 0.0)
+    }
+
+    pub fn collide_cylinder_with_ray_expanded(
+        &self,
+        origin: &Vector3<f32>,
+        dir: &Vector3<f32>,
+        expand: f32,
+    ) -> Option<f32> {
+        let pad = expand.max(0.0);
+        let rx = self._bounding_box._extents.x + pad;
+        let ry = self._bounding_box._extents.y + pad;
+        let rz = self._bounding_box._extents.z + pad;
         if rx <= 1e-6 || ry <= 1e-6 || rz <= 1e-6 {
             return None;
         }
@@ -275,6 +311,11 @@ impl CollisionData {
     }
 
     pub fn collide_box_with_ray(&self, origin: &Vector3<f32>, dir: &Vector3<f32>) -> Option<f32> {
+        self.collide_box_with_ray_expanded(origin, dir, 0.0)
+    }
+
+    pub fn collide_box_with_ray_expanded(&self, origin: &Vector3<f32>, dir: &Vector3<f32>, expand: f32) -> Option<f32> {
+        let pad = expand.max(0.0);
         let to_origin = origin - self._bounding_box._center;
         let mut t_min = 0.0f32;
         let mut t_max = f32::MAX;
@@ -285,9 +326,9 @@ impl CollisionData {
             self._bounding_box._orientation.column(2),
         ];
         let extents = [
-            self._bounding_box._extents.x,
-            self._bounding_box._extents.y,
-            self._bounding_box._extents.z,
+            self._bounding_box._extents.x + pad,
+            self._bounding_box._extents.y + pad,
+            self._bounding_box._extents.z + pad,
         ];
 
         for i in 0..3 {
@@ -716,5 +757,114 @@ mod tests {
         let parsed: CollisionCreateInfo = serde_json::from_str(json).expect("legacy json should deserialize");
         assert_eq!(parsed._collision_layer, COLLISION_LAYER_DEFAULT);
         assert_eq!(parsed._collision_mask, COLLISION_LAYER_ALL);
+    }
+
+    #[test]
+    fn test_raycast_expanded_shapes_and_camera_layer() {
+        let expand = 0.25;
+
+        // Rotated BOX
+        let mut box_col = CollisionData::create_collision(&CollisionCreateInfo {
+            _collision_type: CollisionType::BOX,
+            _location: Vector3::new(0.0, 0.0, 5.0),
+            _extents: Vector3::new(1.0, 1.0, 1.0),
+            _collision_layer: COLLISION_LAYER_CAMERA_ONLY,
+            _collision_mask: COLLISION_LAYER_CAMERA_ONLY,
+        });
+        let rot_y = Matrix4::new_rotation(Vector3::new(0.0, std::f32::consts::FRAC_PI_4, 0.0));
+        let local_box = BoundingBox::create_bounding_box(&Vector3::new(-1.0, -1.0, -1.0), &Vector3::new(1.0, 1.0, 1.0));
+        box_col._bounding_box.update_oriented_bounding_box(
+            &local_box,
+            &(Matrix4::new_translation(&Vector3::new(0.0, 0.0, 5.0)) * rot_y),
+        );
+
+        let unexpanded_box = box_col.collide_ray(&Vector3::zeros(), &Vector3::new(0.0, 0.0, 1.0)).expect("box hit");
+        let expanded_box = box_col
+            .collide_ray_expanded(&Vector3::zeros(), &Vector3::new(0.0, 0.0, 1.0), expand)
+            .expect("expanded box hit");
+        // Diagonal normal is 45 deg, so expanding both X/Z slabs pulls hit closer by sqrt(2) * expand
+        let expected_box = unexpanded_box - expand * std::f32::consts::SQRT_2;
+        assert!((expanded_box - expected_box).abs() < 1e-3);
+
+        // Origin within expand of box face returns Some(0.0), while parallel unexpanded ray returns None
+        let near_box = CollisionData::create_collision(&CollisionCreateInfo {
+            _collision_type: CollisionType::BOX,
+            _location: Vector3::new(1.15, 0.0, 5.0),
+            _extents: Vector3::new(1.0, 1.0, 1.0),
+            ..Default::default()
+        });
+        let parallel_origin = Vector3::new(0.0, 0.0, 5.0);
+        let parallel_dir = Vector3::new(0.0, 0.0, 1.0);
+        assert_eq!(
+            near_box.collide_ray_expanded(&parallel_origin, &parallel_dir, expand),
+            Some(0.0)
+        );
+        assert_eq!(near_box.collide_ray(&parallel_origin, &parallel_dir), None);
+
+        // Layer filtering: camera-only excluded from default mask, included in camera mask
+        assert!(
+            box_col
+                .collide_ray_expanded_with_mask(
+                    &Vector3::zeros(),
+                    &Vector3::new(0.0, 0.0, 1.0),
+                    expand,
+                    COLLISION_LAYER_DEFAULT,
+                )
+                .is_none()
+        );
+        assert!(
+            box_col
+                .collide_ray_expanded_with_mask(
+                    &Vector3::zeros(),
+                    &Vector3::new(0.0, 0.0, 1.0),
+                    expand,
+                    COLLISION_LAYER_CAMERA_MASK,
+                )
+                .is_some()
+        );
+
+        // Rotated CYLINDER
+        let mut cyl_col = CollisionData::create_collision(&CollisionCreateInfo {
+            _collision_type: CollisionType::CYLINDER,
+            _location: Vector3::new(0.0, 2.0, 6.0),
+            _extents: Vector3::new(1.0, 2.0, 1.0),
+            ..Default::default()
+        });
+        let rot_z_90 = Matrix4::new_rotation(Vector3::new(0.0, 0.0, std::f32::consts::FRAC_PI_2));
+        let cyl_local = BoundingBox::create_bounding_box(&Vector3::new(-1.0, -2.0, -1.0), &Vector3::new(1.0, 2.0, 1.0));
+        cyl_col._bounding_box.update_oriented_bounding_box(
+            &cyl_local,
+            &(Matrix4::new_translation(&Vector3::new(0.0, 2.0, 6.0)) * rot_z_90),
+        );
+        let cyl_hit = cyl_col
+            .collide_ray_expanded(&Vector3::new(1.5, 2.0, 0.0), &Vector3::new(0.0, 0.0, 1.0), expand)
+            .expect("expanded cyl hit");
+        assert!((cyl_hit - (5.0 - expand)).abs() < 1e-3);
+        assert_eq!(
+            cyl_col.collide_ray_expanded(&Vector3::new(1.5, 2.0, 4.85), &Vector3::new(0.0, 0.0, 1.0), expand),
+            Some(0.0)
+        );
+
+        // Rotated SPHERE (ellipsoid)
+        let mut sphere_col = CollisionData::create_collision(&CollisionCreateInfo {
+            _collision_type: CollisionType::SPHERE,
+            _location: Vector3::new(0.0, 0.0, 5.0),
+            _extents: Vector3::new(1.0, 2.0, 1.0),
+            ..Default::default()
+        });
+        let rot_x_90 = Matrix4::new_rotation(Vector3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
+        let sph_local = BoundingBox::create_bounding_box(&Vector3::new(-1.0, -2.0, -1.0), &Vector3::new(1.0, 2.0, 1.0));
+        sphere_col._bounding_box.update_oriented_bounding_box(
+            &sph_local,
+            &(Matrix4::new_translation(&Vector3::new(0.0, 0.0, 5.0)) * rot_x_90),
+        );
+        let sph_hit = sphere_col
+            .collide_ray_expanded(&Vector3::zeros(), &Vector3::new(0.0, 0.0, 1.0), expand)
+            .expect("expanded sphere hit");
+        assert!((sph_hit - (3.0 - expand)).abs() < 1e-3);
+        assert_eq!(
+            sphere_col.collide_ray_expanded(&Vector3::new(0.0, 0.0, 2.85), &Vector3::new(0.0, 0.0, 1.0), expand),
+            Some(0.0)
+        );
     }
 }

@@ -14,7 +14,7 @@ use crate::renderer::renderer_data::RenderObjectType;
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::camera::{CameraCreateInfo, CameraObjectData};
 use crate::scene::capture_height_map::{CaptureHeightMap, CaptureHeightMapState};
-use crate::scene::collision::{COLLISION_LAYER_ALL, CollisionMask, CollisionType};
+use crate::scene::collision::{COLLISION_LAYER_DEFAULT, CollisionMask, CollisionType};
 use crate::scene::height_map::HeightMapData;
 use crate::scene::light::{
     DirectionalLight, DirectionalLightCreateInfo, LightData, LocalLightProbe, LocalLightProbeCreateInfo,
@@ -510,7 +510,7 @@ impl<'a> SceneManager<'a> {
         self._local_light_probe_map.remove(&object_id);
     }
     pub fn collect_collision_objects(&self, bound_min: &Vector3<f32>, bound_max: &Vector3<f32>) -> RenderObjectMap<'a> {
-        self.collect_collision_objects_with_mask(bound_min, bound_max, COLLISION_LAYER_ALL)
+        self.collect_collision_objects_with_mask(bound_min, bound_max, COLLISION_LAYER_DEFAULT)
     }
     pub fn collect_collision_objects_with_mask(
         &self,
@@ -636,7 +636,7 @@ impl<'a> SceneManager<'a> {
         let is_dynamic_update_object: bool = false;
 
         match render_object_create_info._scene_object_type {
-            SceneObjectType::Default | SceneObjectType::Collision => {
+            SceneObjectType::Default | SceneObjectType::Collision | SceneObjectType::CameraCollision => {
                 custom_collision_type = None;
             }
             SceneObjectType::NoCollision | SceneObjectType::Terrain => {

@@ -10,6 +10,10 @@ void main() {
         tangent_normal
     );
 
+#if (RenderMode_Forward == RenderMode) && defined(FORWARD_SHADING_UNLIT_EMISSIVE)
+    vec3 emissive_color = base_color.xyz * (1.0 + decode_emissive_intensity(material.z));
+    outColor = vec4(emissive_color, base_color.w);
+#else
 #if (RenderMode_Forward == RenderMode)
     if(base_color.w < 0.05)
     {
@@ -124,5 +128,6 @@ void main() {
         float rev_z = clamp(1.0 - dist / light_radius, 0.0, 1.0);
         gl_FragDepth = rev_z;
     #endif
+#endif
 #endif
 }

@@ -494,8 +494,26 @@ pub fn compute_clamped_bone_aim_delta_quaternion(
     let raw_yaw = (fwd_sign * d.x).atan2(fwd_comp);
     let raw_pitch = (-fwd_sign * d.y).atan2(horiz.max(1e-6));
 
-    let yaw = raw_yaw.clamp(-max_yaw_rad.abs(), max_yaw_rad.abs()) * w;
-    let pitch = raw_pitch.clamp(-max_pitch_rad.abs(), max_pitch_rad.abs()) * w;
+    // Smoothly attenuate bone aim in the back hemisphere so targets crossing behind the head
+    // never snap across the atan2 ±π branch cut.
+    const BACK_FADE_START_RAD: f32 = 95.0_f32.to_radians();
+    const BACK_FADE_END_RAD: f32 = 135.0_f32.to_radians();
+    let abs_yaw = raw_yaw.abs();
+    let back_fade = if abs_yaw <= BACK_FADE_START_RAD {
+        1.0
+    } else if abs_yaw >= BACK_FADE_END_RAD {
+        0.0
+    } else {
+        let t = (BACK_FADE_END_RAD - abs_yaw) / (BACK_FADE_END_RAD - BACK_FADE_START_RAD);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let eff_w = w * back_fade;
+    if eff_w <= 1e-5 {
+        return Quaternion::new(1.0, 0.0, 0.0, 0.0);
+    }
+
+    let yaw = raw_yaw.clamp(-max_yaw_rad.abs(), max_yaw_rad.abs()) * eff_w;
+    let pitch = raw_pitch.clamp(-max_pitch_rad.abs(), max_pitch_rad.abs()) * eff_w;
 
     let q_yaw = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
     let q_pitch = nalgebra::UnitQuaternion::from_axis_angle(&Vector3::x_axis(), pitch);
@@ -1399,6 +1417,40 @@ mod tests {
         let q_zero = compute_clamped_bone_aim_delta_quaternion(&target_dir, &fwd, 0.0, 1.2, 1.2);
         let aimed_zero = apply(&q_zero, &fwd);
         assert!((aimed_zero - fwd).norm() < 1e-5);
+    }
+
+    #[test]
+    fn test_compute_clamped_bone_aim_delta_quaternion_no_behind_flip() {
+        let fwd = Vector3::new(0.0, 0.0, -1.0);
+        let apply = |q: &Quaternion<f32>, v: &Vector3<f32>| -> Vector3<f32> {
+            let m = math::quaternion_to_matrix(q);
+            let r = m * Vector4::new(v.x, v.y, v.z, 0.0);
+            Vector3::new(r.x, r.y, r.z)
+        };
+
+        // Targets on opposite sides of the rear ±180° branch cut must both smoothly yield neutral forward.
+        let behind_right = Vector3::new(0.01, 0.0, 0.999).normalize();
+        let behind_left = Vector3::new(-0.01, 0.0, 0.999).normalize();
+        let q_r = compute_clamped_bone_aim_delta_quaternion(&behind_right, &fwd, 1.0, 0.8, 0.5);
+        let q_l = compute_clamped_bone_aim_delta_quaternion(&behind_left, &fwd, 1.0, 0.8, 0.5);
+        assert!((apply(&q_r, &fwd) - fwd).norm() < 1e-5);
+        assert!((apply(&q_l, &fwd) - fwd).norm() < 1e-5);
+
+        // Monotonic smooth fade from 95° down to 0° at 135°.
+        let mut prev_yaw = f32::INFINITY;
+        for deg in [95.0_f32, 105.0, 115.0, 125.0, 135.0] {
+            let rad = deg.to_radians();
+            let dir = Vector3::new(rad.sin(), 0.0, -rad.cos());
+            let q = compute_clamped_bone_aim_delta_quaternion(&dir, &fwd, 1.0, 0.8, 0.5);
+            let aimed = apply(&q, &fwd);
+            let yaw = aimed.x.atan2(-aimed.z).abs();
+            assert!(
+                yaw <= prev_yaw + 1e-4,
+                "expected monotonic fade at {deg}°: yaw={yaw} > prev={prev_yaw}"
+            );
+            prev_yaw = yaw;
+        }
+        assert!(prev_yaw < 1e-4, "expected zero yaw at 135°, got {prev_yaw}");
     }
 
     #[test]

@@ -1336,6 +1336,95 @@ float GetSceneShadowLength(
 }
 
 
+vec3 ComputeTransmittanceToPoint(
+    const in AtmosphereParameters atmosphere,
+    const in sampler2D transmittance_texture,
+    vec3 camera,
+    const in vec3 point
+)
+{
+    vec3 delta = point - camera;
+    float seg_len = length(delta);
+    if (seg_len < 1e-5)
+    {
+        return vec3(1.0);
+    }
+    vec3 view_ray = delta / seg_len;
+    float r = length(camera);
+    float rmu = dot(camera, view_ray);
+    float disc = rmu * rmu - r * r + atmosphere.top_radius * atmosphere.top_radius;
+    if (disc < 0.0)
+    {
+        return vec3(1.0);
+    }
+    float distance_to_top_atmosphere_boundary = -rmu - sqrt(disc);
+    if (distance_to_top_atmosphere_boundary > 0.0)
+    {
+        camera = camera + view_ray * distance_to_top_atmosphere_boundary;
+        r = atmosphere.top_radius;
+        rmu += distance_to_top_atmosphere_boundary;
+    }
+    else if (r > atmosphere.top_radius)
+    {
+        return vec3(1.0);
+    }
+
+    float mu = rmu / r;
+    float d = dot(point - camera, view_ray);
+    if (d <= 0.0)
+    {
+        return vec3(1.0);
+    }
+    bool ray_r_mu_intersects_ground = RayIntersectsGround(atmosphere, r, mu);
+    return GetTransmittance(atmosphere, transmittance_texture, r, mu, d, ray_r_mu_intersects_ground);
+}
+
+
+void GetSceneIrradiance(
+    const in AtmosphereParameters atmosphere,
+    const in ATMOSPHERE_CONSTANTS atmosphere_constants,
+    const in sampler2D transmittance_texture,
+    const in sampler2D irradiance_texture,
+    float scene_linear_depth,
+    const in vec3 camera_position,
+    const in vec3 eye_direction,
+    const in vec3 sun_direction,
+    const in vec3 normal,
+    const bool doLambertianReflectance,
+    out vec3 sun_irradiance,
+    out vec3 sky_irradiance
+)
+{
+    vec3 relative_camera_pos = camera_position.xyz * ATMOSPHERE_RATIO;
+    vec3 relative_point = relative_camera_pos + eye_direction * scene_linear_depth * ATMOSPHERE_RATIO;
+
+    // Avoid brightening
+    relative_camera_pos.y = max(0.0, relative_camera_pos.y);
+    relative_point.y = max(0.0, relative_point.y);
+
+    sun_irradiance = GetSunAndSkyIrradiance(
+        atmosphere,
+        atmosphere_constants,
+        transmittance_texture,
+        irradiance_texture,
+        relative_point.xyz - atmosphere_constants.earth_center,
+        normal,
+        sun_direction,
+        doLambertianReflectance,
+        sky_irradiance
+    );
+
+    vec3 transmittance = ComputeTransmittanceToPoint(
+        atmosphere,
+        transmittance_texture,
+        relative_camera_pos - atmosphere_constants.earth_center,
+        relative_point.xyz - atmosphere_constants.earth_center
+    );
+    sun_irradiance *= transmittance;
+    sky_irradiance *= transmittance;
+}
+
+
 void GetSceneRadiance(
     const in AtmosphereParameters atmosphere,
     const in ATMOSPHERE_CONSTANTS atmosphere_constants,

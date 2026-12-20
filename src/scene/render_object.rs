@@ -6,7 +6,7 @@ use crate::scene::animation::{
     BoneAimOverride, BoneTransformOverride, INVALID_BONE_INDEX,
 };
 use crate::scene::bounding_box::BoundingBox;
-use crate::scene::collision::{CollisionData, CollisionType};
+use crate::scene::collision::{COLLISION_LAYER_CAMERA_ONLY, CollisionData, CollisionType};
 use crate::scene::material_instance::MaterialInstanceData;
 use crate::scene::mesh::MeshData;
 use crate::scene::model::ModelData;
@@ -51,6 +51,7 @@ pub enum SceneObjectType {
     Collision,
     NoCollision,
     Terrain,
+    CameraCollision,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -174,7 +175,10 @@ impl<'a> RenderObjectData<'a> {
             _scene_object_type: render_object_create_data._scene_object_type,
             _object_id: object_id,
             _is_ready: model_data_ref.is_ready(),
-            _is_visible: render_object_create_data._scene_object_type != SceneObjectType::Collision,
+            _is_visible: !matches!(
+                render_object_create_data._scene_object_type,
+                SceneObjectType::Collision | SceneObjectType::CameraCollision
+            ),
             _is_render_camera: model_data_ref.is_render_camera(),
             _is_render_shadow: !render_object_create_data._is_translucent && model_data_ref.is_render_shadow(),
             _is_render_height_map: !render_object_create_data._is_translucent
@@ -210,6 +214,10 @@ impl<'a> RenderObjectData<'a> {
 
         if let Some(collision_type) = custom_collision_type {
             render_object_data.set_collision_type(collision_type);
+        }
+        if render_object_create_data._scene_object_type == SceneObjectType::CameraCollision {
+            render_object_data._collision.set_collision_layer(COLLISION_LAYER_CAMERA_ONLY);
+            render_object_data._collision.set_collision_mask(COLLISION_LAYER_CAMERA_ONLY);
         }
 
         log::debug!("create_render_object_data: {}", render_object_name);
@@ -1134,6 +1142,14 @@ mod tests {
         assert!(make_obj(SceneObjectType::Default).is_render_scene_top_view());
         assert!(!make_obj(SceneObjectType::NoCollision).is_render_scene_top_view());
         assert!(!make_obj(SceneObjectType::Collision).is_render_scene_top_view());
+        let cam_col_obj = make_obj(SceneObjectType::CameraCollision);
+        assert!(!cam_col_obj._is_visible);
+        assert!(!cam_col_obj.is_render_scene_top_view());
+        assert_eq!(
+            cam_col_obj._collision.get_collision_layer(),
+            COLLISION_LAYER_CAMERA_ONLY
+        );
+        assert_eq!(cam_col_obj._collision.get_collision_mask(), COLLISION_LAYER_CAMERA_ONLY);
 
         // Translucent render objects automatically disable shadow & height-map passes
         let translucent_info = RenderObjectCreateInfo {

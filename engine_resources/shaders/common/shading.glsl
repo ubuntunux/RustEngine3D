@@ -1031,18 +1031,15 @@ vec4 surface_shading(
     const float NoH = clamp(dot(N, H), 0.001, 1.0);
     const float VoH = clamp(dot(H, V), 0.001, 1.0);
 
-    // Atmosphere
+    // Atmosphere (skip unused 3D in-scattering LUT lookups)
     const bool doLambertianReflectance = false;
-    vec3 scene_in_scatter = vec3(0.0);
     vec3 scene_sun_irradiance = vec3(1.0);
     vec3 scene_sky_irradiance = vec3(0.0);
-    GetSceneRadiance(
+    GetSceneIrradiance(
         ATMOSPHERE,
         atmosphere_constants,
         transmittance_texture,
         irradiance_texture,
-        scattering_texture,
-        single_mie_scattering_texture,
         scene_linear_depth,
         view_constants.CAMERA_POSITION.xyz,
         -V,
@@ -1050,8 +1047,7 @@ vec4 surface_shading(
         N,
         doLambertianReflectance,
         scene_sun_irradiance,
-        scene_sky_irradiance,
-        scene_in_scatter
+        scene_sky_irradiance
     );
 
     vec3 result = vec3(0.0, 0.0, 0.0);
@@ -1063,7 +1059,9 @@ vec4 surface_shading(
     vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
     vec3 specular_light = vec3(0.0, 0.0, 0.0);
 
-    if(!IS_COMBINED_SHADOW && ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderShadow) != 0u)) {
+    // Physical direct sun visibility: zero in complete shadow or below horizon
+    float sun_horizon_fade = smoothstep(0.0, 0.05, L.y);
+    if(!IS_COMBINED_SHADOW && (sun_horizon_fade > 0.0) && ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderShadow) != 0u)) {
         if ((EFFECTIVE_RENDER_OPTION & RenderOption_RenderPCSS) != 0u)
         {
             shadow_factor *= get_shadow_factor_pcss_csm(
@@ -1092,8 +1090,6 @@ vec4 surface_shading(
         }
     }
 
-    // Physical direct sun visibility: zero in complete shadow or below horizon
-    float sun_horizon_fade = smoothstep(0.0, 0.05, L.y);
     shadow_factor = saturate(shadow_factor) * sun_horizon_fade;
 
     vec3 unshadowed_sun_color = light_color * scene_sun_irradiance * sun_horizon_fade;

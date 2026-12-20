@@ -183,9 +183,12 @@ void main() {
 
     const vec3 world_position = relative_pos.xyz + view_constants.CAMERA_POSITION;
     const float pixel_linear_depth = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, device_depth);
-    float shadow_factor = 1.0;
+    const vec3 sun_dir = normalize(-light_data.LIGHT_DIRECTION);
+    const bool sun_above_horizon = (sun_dir.y > 0.0);
+    float shadow_factor = sun_above_horizon ? 1.0 : 0.0;
     const bool enable_shadow = ((SPEC_RENDER_OPTION & RenderOption_RenderShadow) != 0u)
-        && (light_data.CSM_CASCADE_COUNT_ACTIVE > 0);
+        && (light_data.CSM_CASCADE_COUNT_ACTIVE > 0)
+        && sun_above_horizon;
     if (enable_shadow)
     {
         if ((SPEC_RENDER_OPTION & RenderOption_RenderPCSS) != 0u)

@@ -66,7 +66,7 @@ pub fn get_render_pass_data_create_info(
             _attachment_store_operation: vk::AttachmentStoreOp::STORE,
             _attachment_initial_layout: vk::ImageLayout::GENERAL,
             _attachment_final_layout: vk::ImageLayout::GENERAL,
-            _attachment_reference_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            _attachment_reference_layout: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             ..Default::default()
         });
     }
@@ -85,8 +85,7 @@ pub fn get_render_pass_data_create_info(
             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_READ
             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
         dependency_flags: vk::DependencyFlags::BY_REGION,
     }];
 
