@@ -165,6 +165,10 @@ impl HeightMapData {
         self._dead_zone
     }
 
+    pub fn get_bounding_box(&self) -> &BoundingBox {
+        &self._bounding_box
+    }
+
     pub fn initialize_height_map_data(
         &mut self,
         bounding_box: &BoundingBox,
@@ -623,5 +627,15 @@ mod tests {
         hm.clear_top_view_height_map_data();
         assert!(!hm.is_top_view_initialized());
         assert!(!hm.is_under_top_view_cover(&under_roof, 1.2));
+    }
+
+    #[test]
+    fn test_get_bounding_box_matches_initialized_bounds() {
+        let mut hm = HeightMapData::default();
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-12.0, -2.0, -8.0), &Vector3::new(24.0, 14.0, 32.0));
+        let raw = vec![0.25_f32; 4 * 4];
+        hm.initialize_height_map_data(&bbox, 4, 4, &Vec::new(), &raw, -5.0);
+        assert_eq!(hm.get_bounding_box()._min, bbox._min);
+        assert_eq!(hm.get_bounding_box()._max, bbox._max);
     }
 }
