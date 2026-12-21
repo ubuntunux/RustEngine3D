@@ -261,6 +261,7 @@ pub enum RenderOption {
     RenderVolumetricFog = 1 << 19,
     RenderPointLightDPSM = 1 << 21,
     RenderOceanCaustics = 1 << 22,
+    RenderRetroPixelArt = 1 << 23,
     ALL = 0xffffffff,
 }
 

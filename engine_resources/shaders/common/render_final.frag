@@ -192,7 +192,7 @@ vec3 ApplyDepthOfField(vec2 texCoord, vec3 sharpColor, float dof_intensity)
 }
 
 // Screen-Space Radial God Rays (Sun & Night Moon Light Shafts) occluded by SceneDepth
-vec3 ComputeGodRays(vec2 texCoord)
+vec3 ComputeGodRays(vec2 texCoord, ivec2 noiseCoord)
 {
     // Fade out atmospheric shafts in upper atmosphere / outer space
     float cam_alt_fade = 1.0 - smoothstep(8000.0, 35000.0, max(view_constants.CAMERA_POSITION.y, 0.0));
@@ -253,7 +253,7 @@ vec3 ComputeGodRays(vec2 texCoord)
     const float DENSITY = 0.92;
     const float DECAY = 0.945;
     vec2 step_uv = (delta_to_light * DENSITY) / float(SHAFT_SAMPLES);
-    float jitter = interleaved_gradient_noise(ivec2(gl_FragCoord.xy));
+    float jitter = interleaved_gradient_noise(noiseCoord);
     vec2 sample_uv = texCoord + step_uv * jitter;
 
     bool is_foreground = (textureLod(textureSceneDepth, texCoord, 0.0).x > 0.00001);
@@ -491,10 +491,313 @@ float vignetting(vec2 uv, float inner_value, float outter_value)
     return mix(inner_value, outter_value, f * f);
 }
 
+const float RETRO_PIXEL_TARGET_HEIGHT = 500.0;
+const float RETRO_PALETTE_STEPS = 31.0;
+
+// Symmetric 4x4 Bayer threshold in [-0.5, 0.5) indexed on the virtual pixel grid (zero brightness bias)
+float RetroBayer4x4(ivec2 vpx)
+{
+    const int BAYER_4X4[16] = int[16](
+         0,  8,  2, 10,
+        12,  4, 14,  6,
+         3, 11,  1,  9,
+        15,  7, 13,  5
+    );
+    int idx = ((vpx.y & 3) << 2) | (vpx.x & 3);
+    return (float(BAYER_4X4[idx]) + 0.5) * (1.0 / 16.0) - 0.5;
+}
+
+// Center-anchored, depth-guided intra-block pooling using TAA jitter-compensated SceneDepth/SceneNormal
+// PostProcessedColor is already unjittered by render_taa.frag, while G-Buffer depth/normal remain jittered by +JITTER_OFFSET * 0.5
+vec3 SampleRetroPixelBlock(
+    vec2 q_uv,
+    vec2 virtual_step_uv,
+    float rcas_sharpness,
+    out float out_raw_depth,
+    out vec4 out_normal_rgba
+)
+{
+    vec2 jitter_uv = view_constants.JITTER_OFFSET * 0.5;
+    vec2 inv_color_size = 1.0 / max(vec2(textureSize(textureColor, 0)), vec2(1.0));
+    vec2 inv_gbuf_size = 1.0 / max(vec2(textureSize(textureSceneDepth, 0)), vec2(1.0));
+    vec2 min_color_uv = 0.5 * inv_color_size;
+    vec2 max_color_uv = 1.0 - min_color_uv;
+    vec2 min_gbuf_uv = 0.5 * inv_gbuf_size;
+    vec2 max_gbuf_uv = 1.0 - min_gbuf_uv;
+
+    const vec2 block_offsets[5] = vec2[5](
+        vec2( 0.0,   0.0),
+        vec2(-0.25, -0.25),
+        vec2( 0.25, -0.25),
+        vec2(-0.25,  0.25),
+        vec2( 0.25,  0.25)
+    );
+
+    // Anchor depth and normal strictly to the center tap so thin foliage/grass cards never dilate into blobs
+    vec2 center_gbuf_uv = clamp(q_uv + jitter_uv, min_gbuf_uv, max_gbuf_uv);
+    float center_raw_depth = textureLod(textureSceneDepth, center_gbuf_uv, 0.0).x;
+    float ref_linear = (center_raw_depth > 0.0)
+        ? device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, center_raw_depth)
+        : 0.0;
+    float max_depth_delta = max(0.05 * ref_linear, 0.10);
+    float block_sharpness = rcas_sharpness * 0.25;
+
+    vec3 sum_color = vec3(0.0);
+    float weight_sum = 0.0;
+    for (int i = 0; i < 5; ++i)
+    {
+        vec2 offset_uv = block_offsets[i] * virtual_step_uv;
+        vec2 tap_color_uv = clamp(q_uv + offset_uv, min_color_uv, max_color_uv);
+        vec2 tap_gbuf_uv = clamp(q_uv + offset_uv + jitter_uv, min_gbuf_uv, max_gbuf_uv);
+        float d = (i == 0) ? center_raw_depth : textureLod(textureSceneDepth, tap_gbuf_uv, 0.0).x;
+        bool match = false;
+        if (center_raw_depth <= 0.0)
+        {
+            match = (d <= 0.0);
+        }
+        else if (d > 0.0)
+        {
+            float tap_linear = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, d);
+            match = (abs(tap_linear - ref_linear) <= max_depth_delta);
+        }
+        if (match)
+        {
+            float w = (i == 0) ? 2.0 : 1.0;
+            sum_color += SampleRCAS(tap_color_uv, block_sharpness) * w;
+            weight_sum += w;
+        }
+    }
+
+    out_raw_depth = max(center_raw_depth, 0.0);
+    out_normal_rgba = textureLod(textureSceneNormal, center_gbuf_uv, 0.0);
+    if (weight_sum > 0.0)
+    {
+        return sum_color / weight_sum;
+    }
+    return SampleRCAS(clamp(q_uv, min_color_uv, max_color_uv), block_sharpness);
+}
+
+// 16-bit SNES/GBA color shaping, clean tonal banding with subtle Bayer 4x4 dithering, and BGR555 palette snap
+vec3 QuantizeRetro16BitColor(vec3 ldr_linear, ivec2 virtual_px, bool is_sky, float hdr_luma)
+{
+    vec3 srgb = pow(saturate(ldr_linear), vec3(1.0 / 2.2));
+
+    // Gentle S-curve contrast and warm highlight / soft umber shadow split
+    srgb = mix(srgb, srgb * srgb * (3.0 - 2.0 * srgb), 0.06);
+    float srgb_luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 palette_tint = mix(vec3(0.95, 0.90, 0.96), vec3(1.03, 1.01, 0.96), srgb_luma);
+    srgb = mix(srgb, saturate(srgb * palette_tint), 0.12);
+
+    // Clean 16-bit vibrancy boost while protecting bright highlights from clipping
+    float sat = mix(1.14, 1.02, smoothstep(0.70, 1.0, srgb_luma));
+    srgb = saturate(srgb_luma + sat * (srgb - srgb_luma));
+    srgb_luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+
+    // Restrained perceptual luminance banding bridged by subtle virtual-grid 4x4 Bayer dithering
+    float bayer = RetroBayer4x4(virtual_px);
+    float band_count = is_sky ? 22.0 : 16.0;
+    float dither_amp = is_sky ? 0.42 : 0.34;
+    float banded_luma = floor(clamp(srgb_luma * band_count + bayer * dither_amp, 0.0, band_count) + 0.5) / band_count;
+    float emissive_keep = 1.0 - smoothstep(1.05, 1.85, hdr_luma);
+    float luma_scale = clamp(banded_luma / max(srgb_luma, 0.025), 0.65, 1.35);
+    srgb = mix(srgb, saturate(srgb * luma_scale), 0.45 * emissive_keep);
+
+    // True 15-bit BGR555 discrete RGB palette quantization (32 levels/channel)
+    vec3 dithered = clamp(srgb + bayer * (0.26 / RETRO_PALETTE_STEPS), vec3(0.0), vec3(1.0));
+    return floor(dithered * RETRO_PALETTE_STEPS + 0.5) / RETRO_PALETTE_STEPS;
+}
+
+// Readability-first 1-virtual-pixel selective outline ("sel-out") with separated character/foliage/terrain rules
+vec3 ApplyRetroPixelOutline(
+    vec3 srgb,
+    vec2 q_uv,
+    vec2 virtual_step_uv,
+    float center_raw,
+    vec4 center_normal_rgba,
+    float hdr_luma
+)
+{
+    if (center_raw <= 0.0 || hdr_luma > 1.45)
+    {
+        return srgb;
+    }
+
+    float center_linear = device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, center_raw);
+    float sil_dist_fade = 1.0 - smoothstep(26.0, 65.0, center_linear);
+    float crease_dist_fade = 1.0 - smoothstep(12.0, 30.0, center_linear);
+    float emissive_fade = 1.0 - smoothstep(0.90, 1.45, hdr_luma);
+    if (sil_dist_fade <= 0.005 || emissive_fade <= 0.005)
+    {
+        return srgb;
+    }
+
+    vec2 jitter_uv = view_constants.JITTER_OFFSET * 0.5;
+    vec2 inv_gbuf_size = 1.0 / max(vec2(textureSize(textureSceneDepth, 0)), vec2(1.0));
+    vec2 min_gbuf_uv = 0.5 * inv_gbuf_size;
+    vec2 max_gbuf_uv = 1.0 - min_gbuf_uv;
+
+    vec2 uvL = clamp(q_uv + vec2(-virtual_step_uv.x, 0.0) + jitter_uv, min_gbuf_uv, max_gbuf_uv);
+    vec2 uvR = clamp(q_uv + vec2( virtual_step_uv.x, 0.0) + jitter_uv, min_gbuf_uv, max_gbuf_uv);
+    vec2 uvU = clamp(q_uv + vec2(0.0, -virtual_step_uv.y) + jitter_uv, min_gbuf_uv, max_gbuf_uv);
+    vec2 uvD = clamp(q_uv + vec2(0.0,  virtual_step_uv.y) + jitter_uv, min_gbuf_uv, max_gbuf_uv);
+
+    float dL = textureLod(textureSceneDepth, uvL, 0.0).x;
+    float dR = textureLod(textureSceneDepth, uvR, 0.0).x;
+    float dU = textureLod(textureSceneDepth, uvU, 0.0).x;
+    float dD = textureLod(textureSceneDepth, uvD, 0.0).x;
+
+    float sky_fallback = max(center_linear * 4.0, center_linear + 60.0);
+    float linL = (dL > 0.0) ? device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, dL) : sky_fallback;
+    float linR = (dR > 0.0) ? device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, dR) : sky_fallback;
+    float linU = (dU > 0.0) ? device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, dU) : sky_fallback;
+    float linD = (dD > 0.0) ? device_depth_to_linear_depth(view_constants.NEAR_FAR.x, view_constants.NEAR_FAR.y, dD) : sky_fallback;
+
+    // Plane-slope-compensated one-sided foreground depth jump: outline draws inside the closer object only
+    float jumpL = (linL - center_linear) - max(center_linear - linR, 0.0);
+    float jumpR = (linR - center_linear) - max(center_linear - linL, 0.0);
+    float jumpU = (linU - center_linear) - max(center_linear - linD, 0.0);
+    float jumpD = (linD - center_linear) - max(center_linear - linU, 0.0);
+    float rel_jump = max(max(jumpL, jumpR), max(jumpU, jumpD)) / max(center_linear, 0.70);
+
+    uint shading_model = decode_shading_model(center_normal_rgba.w);
+    bool is_character = (shading_model == ShadingModel_Character);
+    bool is_foliage = (shading_model == ShadingModel_Foliage);
+
+    float sil_edge = 0.0;
+    float sil_ink = 0.0;
+    float crease_ink_scale = 0.0;
+    if (is_character)
+    {
+        sil_edge = smoothstep(0.085, 0.13, rel_jump);
+        sil_ink = 0.80;
+        crease_ink_scale = 0.30;
+    }
+    else if (is_foliage)
+    {
+        // Foliage gets outer silhouette only against major depth gaps so pine needles and grass stay clean
+        sil_edge = smoothstep(0.24, 0.42, rel_jump);
+        sil_ink = 0.50;
+        crease_ink_scale = 0.0;
+    }
+    else
+    {
+        sil_edge = smoothstep(0.14, 0.24, rel_jump);
+        sil_ink = 0.68;
+        crease_ink_scale = 0.34;
+    }
+
+    float crease_ink = 0.0;
+    if (crease_ink_scale > 0.0 && crease_dist_fade > 0.005)
+    {
+        vec3 nC = safe_normalize(center_normal_rgba.xyz * 2.0 - 1.0);
+        vec3 nR = safe_normalize(textureLod(textureSceneNormal, uvR, 0.0).xyz * 2.0 - 1.0);
+        vec3 nD = safe_normalize(textureLod(textureSceneNormal, uvD, 0.0).xyz * 2.0 - 1.0);
+        float max_same_plane_delta = 0.075 * max(center_linear, 0.8);
+        float sameR = (dR > 0.0) ? step(abs(linR - center_linear), max_same_plane_delta) : 0.0;
+        float sameD = (dD > 0.0) ? step(abs(linD - center_linear), max_same_plane_delta) : 0.0;
+        float crease_diff = max((1.0 - dot(nC, nR)) * sameR, (1.0 - dot(nC, nD)) * sameD);
+        float crease_edge = is_character
+            ? smoothstep(0.56, 0.78, crease_diff)
+            : smoothstep(0.55, 0.78, crease_diff);
+        crease_ink = crease_edge * crease_dist_fade * crease_ink_scale;
+    }
+
+    float ink_strength = saturate(max(sil_edge * sil_dist_fade * sil_ink, crease_ink) * emissive_fade);
+    vec3 ink_color = srgb * vec3(0.36, 0.30, 0.30) + vec3(0.025, 0.02, 0.022);
+    vec3 inked = mix(srgb, ink_color, ink_strength);
+    return floor(clamp(inked, vec3(0.0), vec3(1.0)) * RETRO_PALETTE_STEPS + 0.5) / RETRO_PALETTE_STEPS;
+}
+
 void main()
 {
     const vec2 texCoord = vs_output.texCoord;
     const uint render_option = SPEC_RENDER_OPTION;
+    const bool is_retro_pixel_art = (render_option & RenderOption_RenderRetroPixelArt) != 0u;
+
+    if (is_retro_pixel_art)
+    {
+        vec2 screen_size = max(vec2(textureSize(textureColor, 0)), vec2(1.0));
+        float pixel_scale = (screen_size.y >= 640.0)
+            ? max(2.0, floor(screen_size.y / RETRO_PIXEL_TARGET_HEIGHT + 0.5))
+            : 1.0;
+        vec2 virtual_grid = max(screen_size / pixel_scale, vec2(1.0));
+        ivec2 virtual_px = ivec2(floor(gl_FragCoord.xy / pixel_scale));
+        vec2 q_uv = clamp((vec2(virtual_px) + 0.5) / virtual_grid, vec2(0.0), vec2(1.0));
+        vec2 virtual_step_uv = pixel_scale / screen_size;
+
+        // 1. Jitter-compensated, depth-guided virtual pixel block pooling
+        float retro_raw_depth = 0.0;
+        vec4 retro_normal_rgba = vec4(0.5, 0.5, 1.0, 0.0);
+        vec3 hdr_color = SampleRetroPixelBlock(
+            q_uv,
+            virtual_step_uv,
+            pushConstant._rcas_sharpness,
+            retro_raw_depth,
+            retro_normal_rgba
+        );
+
+        // 2. Bloom (attenuated to preserve crisp pixel edges; DoF intentionally skipped in pixel-art mode)
+        if ((render_option & RenderOption_RenderBloom) != 0u && scene_constants.BLOOM_INTENSITY > 0.001)
+        {
+            const float bloom_intensity = 0.11 * 0.65 * max(scene_constants.BLOOM_INTENSITY, 0.0);
+            const float bloom_weight[5] = float[] (0.20, 0.22, 0.22, 0.20, 0.16);
+            vec3 bloom = vec3(0.0);
+            bloom += SampleBloomTent(q_uv, 0.0) * bloom_weight[0];
+            bloom += SampleBloomTent(q_uv, 1.0) * bloom_weight[1];
+            bloom += SampleBloomTent(q_uv, 2.0) * bloom_weight[2];
+            bloom += SampleBloomTent(q_uv, 3.0) * bloom_weight[3];
+            bloom += SampleBloomTent(q_uv, 4.0) * bloom_weight[4];
+            hdr_color += bloom * bloom_intensity;
+        }
+
+        // 3. God Rays quantized to the virtual pixel grid
+        if ((render_option & RenderOption_RenderGodRays) != 0u && scene_constants.GOD_RAYS_INTENSITY > 0.001)
+        {
+            hdr_color += ComputeGodRays(q_uv, virtual_px) * max(scene_constants.GOD_RAYS_INTENSITY, 0.0);
+        }
+
+        // 4. Auto-Exposure + Tone Mapping + Color Grading LUT
+        float exposure = pushConstant._exposure > 0.0 ? pushConstant._exposure : 0.90;
+        if ((render_option & RenderOption_RenderAutoExposure) != 0u)
+        {
+            exposure *= ComputeAutoExposureMultiplier();
+        }
+        float hdr_luma = get_luminance(hdr_color * exposure);
+
+        vec3 ldr_linear;
+#ifdef FORCE_TONEMAP_MODE
+    #if FORCE_TONEMAP_MODE == 1
+        ldr_linear = ACESFilmicTonemap(hdr_color, exposure);
+    #else
+        ldr_linear = AgXTonemap(hdr_color, exposure);
+    #endif
+#else
+        if (pushConstant._tone_mapping_mode == TONEMAP_MODE_ACES_FILMIC)
+        {
+            ldr_linear = ACESFilmicTonemap(hdr_color, exposure);
+        }
+        else
+        {
+            ldr_linear = AgXTonemap(hdr_color, exposure);
+        }
+#endif
+        ldr_linear = ApplyColorGradingLUT(ldr_linear, pushConstant._color_grading_strength);
+
+        // 5. 16-bit palette cel-banding, Bayer dithering, and 1-virtual-pixel selective outline
+        vec3 retro_srgb = QuantizeRetro16BitColor(ldr_linear, virtual_px, retro_raw_depth <= 0.0, hdr_luma);
+        retro_srgb = ApplyRetroPixelOutline(
+            retro_srgb,
+            q_uv,
+            virtual_step_uv,
+            retro_raw_depth,
+            retro_normal_rgba,
+            hdr_luma
+        );
+
+        vec3 out_linear = pow(saturate(retro_srgb), vec3(2.2)) * vignetting(q_uv, 1.0, 0.88);
+        outColor = vec4(out_linear, 1.0);
+        return;
+    }
 
     // 1. AMD RCAS Sharpening on TAAU output
     vec3 hdr_color = SampleRCAS(texCoord, pushConstant._rcas_sharpness);
@@ -522,7 +825,7 @@ void main()
     // 4. God Rays (Screen-Space Radial Light Shafts)
     if ((render_option & RenderOption_RenderGodRays) != 0u && scene_constants.GOD_RAYS_INTENSITY > 0.001)
     {
-        hdr_color += ComputeGodRays(texCoord) * max(scene_constants.GOD_RAYS_INTENSITY, 0.0);
+        hdr_color += ComputeGodRays(texCoord, ivec2(gl_FragCoord.xy)) * max(scene_constants.GOD_RAYS_INTENSITY, 0.0);
     }
 
     // 5. Auto-Exposure (Eye Adaptation) + Tone Mapping

@@ -21,7 +21,8 @@ const RENDER_FINAL_SPECIALIZATION_MASK: u32 = (RenderOption::RenderDepthOfField 
     | (RenderOption::RenderBloom as u32)
     | (RenderOption::RenderGodRays as u32)
     | (RenderOption::RenderAutoExposure as u32)
-    | (RenderOption::RenderStylizedOutline as u32);
+    | (RenderOption::RenderStylizedOutline as u32)
+    | (RenderOption::RenderRetroPixelArt as u32);
 
 pub const SEMANTIC_TEXTURE_COLOR_GRADING_LUT: &str = "TEXTURE_COLOR_GRADING_LUT";
 
