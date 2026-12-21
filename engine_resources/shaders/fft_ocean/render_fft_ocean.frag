@@ -142,6 +142,46 @@ void main()
         }
     }
 
+    // Procedural raindrop surface ripples during rainfall (two staggered world-XZ cell layers)
+    if (!isUnderWater && scene_constants.RAIN_INTENSITY > 0.01 && dist < 55.0)
+    {
+        float rain_weight = saturate(scene_constants.RAIN_INTENSITY) * smoothstep(55.0, 10.0, dist);
+        vec2 rain_slopes = vec2(0.0);
+        float rain_ring_crest = 0.0;
+        const float cell_sizes[2] = float[2](0.70, 1.15);
+        const float speeds[2] = float[2](1.35, 0.95);
+        const vec2 offsets[2] = vec2[2](vec2(0.0, 0.0), vec2(17.3, 31.7));
+
+        for (int layer = 0; layer < 2; ++layer)
+        {
+            vec2 p = uv / cell_sizes[layer] + offsets[layer];
+            vec2 cell = floor(p);
+            vec2 f = fract(p);
+            float h1 = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
+            float h2 = fract(sin(dot(cell, vec2(269.5, 183.3))) * 43758.5453);
+            float h3 = fract(sin(dot(cell, vec2(419.2, 371.9))) * 43758.5453);
+            vec2 drop_center = mix(vec2(0.2), vec2(0.8), vec2(h1, h2));
+            float t = fract(scene_constants.TIME * speeds[layer] + h3);
+            float ring_radius = t * 0.42;
+            vec2 delta = f - drop_center;
+            float d = length(delta);
+            if (d > 1e-4)
+            {
+                float dr = d - ring_radius;
+                float sigma = mix(0.035, 0.065, t);
+                float env = exp(-(dr * dr) / (2.0 * sigma * sigma));
+                float fade = smoothstep(0.0, 0.08, t) * pow(1.0 - t, 1.4);
+                float phase = dr * 48.0;
+                float amp = env * fade;
+                rain_slopes += (delta / d) * (-sin(phase) * amp * 0.24);
+                float crest = pow(saturate(cos(phase) * 0.5 + 0.5), 3.0) * amp;
+                rain_ring_crest = max(rain_ring_crest, crest);
+            }
+        }
+        slopes += rain_slopes * rain_weight;
+        ripple_foam_mask = max(ripple_foam_mask, rain_ring_crest * 0.18 * rain_weight);
+    }
+
     const vec3 V_raw = -eye_vector;
     // Mirror V vertically when viewing the underside of the ocean so lighting, Fresnel, and sky reflections match above-water
     const vec3 V = isUnderWater ? vec3(V_raw.x, abs(V_raw.y), V_raw.z) : V_raw;

@@ -1087,6 +1087,28 @@ impl AudioManager {
         }
     }
 
+    fn update_instance_spatial_field(
+        audio_instance: &RcRefCell<AudioInstance>,
+        spatial: Option<AudioSpatialData>,
+    ) -> (Result<Channel, String>, Option<f32>) {
+        let mut audio_instance_borrow = audio_instance.borrow_mut();
+        audio_instance_borrow._spatial = spatial;
+        (audio_instance_borrow._channel.clone(), audio_instance_borrow._volume)
+    }
+
+    pub fn set_audio_instance_spatial(
+        &self,
+        audio_instance: &RcRefCell<AudioInstance>,
+        spatial: Option<AudioSpatialData>,
+    ) {
+        let (channel_result, volume) = Self::update_instance_spatial_field(audio_instance, spatial);
+        if let Ok(channel) = channel_result
+            && self.is_owned_channel(channel, audio_instance)
+        {
+            self.apply_channel_volume_and_spatial(channel, volume, spatial);
+        }
+    }
+
     fn cancel_pending_instance(instance: &RcRefCell<AudioInstance>) {
         let mut inst = instance.borrow_mut();
         inst._is_pending_async = false;
@@ -1532,5 +1554,28 @@ mod tests {
         );
         assert!(replacement.is_some());
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn test_set_audio_instance_spatial_updates_and_clears() {
+        let initial = AudioSpatialData {
+            _world_position: Vector3::new(1.0, 0.0, 2.0),
+            _min_distance: 2.0,
+            _max_distance: 12.0,
+        };
+        let instance = AudioInstance::new_pending(Some(0.5), Some(initial));
+        assert_eq!(instance.borrow()._spatial, Some(initial));
+
+        let updated = AudioSpatialData {
+            _world_position: Vector3::new(-4.0, 1.5, 6.0),
+            _min_distance: 3.0,
+            _max_distance: 18.0,
+        };
+        let (_ch, vol) = AudioManager::update_instance_spatial_field(&instance, Some(updated));
+        assert_eq!(vol, Some(0.5));
+        assert_eq!(instance.borrow()._spatial, Some(updated));
+
+        AudioManager::update_instance_spatial_field(&instance, None);
+        assert_eq!(instance.borrow()._spatial, None);
     }
 }
