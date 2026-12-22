@@ -19,6 +19,25 @@ pub const MAX_DYNAMIC_GLYPHS: usize = 16384;
 const SHELF_HEIGHT_TOLERANCE: u32 = 8;
 const MIN_SHELF_HEIGHT: u32 = 8;
 const MAX_LINE_HEIGHT_RATIO: f32 = 1.25;
+const THIN_FONT_VISUAL_SCALE: f32 = 1.10;
+const THIN_FONT_BITMAP_EMBOLDEN_X: f32 = 0.80;
+const THIN_FONT_BITMAP_EMBOLDEN_Y: f32 = 0.50;
+const THIN_FONT_ADVANCE_PADDING_RATIO: f32 = 0.035;
+const THIN_FONT_ALPHA_GAMMA: f32 = 0.72;
+
+fn build_alpha_lut(gamma: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = if i == 0 {
+            0
+        } else if i == 255 {
+            255
+        } else {
+            ((i as f32 / 255.0).powf(gamma) * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+    }
+    lut
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RasterizedGlyphMetric {
@@ -62,6 +81,12 @@ pub struct DynamicFontAtlas {
     _scale_context: ScaleContext,
     _shape_context: ShapeContext,
     _scratch_image: SwashImage,
+    _visual_scale: f32,
+    _bitmap_embolden_x: f32,
+    _bitmap_embolden_y: f32,
+    _advance_padding_ratio: f32,
+    _alpha_gamma: f32,
+    _alpha_lut: [u8; 256],
     pub _generation: u64,
     pub _is_dirty: bool,
     pub _dirty_min_x: u32,
@@ -82,6 +107,21 @@ impl DynamicFontAtlas {
         let (font_offset, font_cache_key) =
             FontRef::from_index(&font_bytes, 0).map(|f| (f.offset, f.key)).unwrap_or_else(|| (0, CacheKey::new()));
 
+        let is_thin_handwritten = font_name.contains("PoorStory");
+        let (visual_scale, bitmap_embolden_x, bitmap_embolden_y, advance_padding_ratio, alpha_gamma) =
+            if is_thin_handwritten {
+                (
+                    THIN_FONT_VISUAL_SCALE,
+                    THIN_FONT_BITMAP_EMBOLDEN_X,
+                    THIN_FONT_BITMAP_EMBOLDEN_Y,
+                    THIN_FONT_ADVANCE_PADDING_RATIO,
+                    THIN_FONT_ALPHA_GAMMA,
+                )
+            } else {
+                (1.0, 0.0, 0.0, 0.0, 1.0)
+            };
+        let alpha_lut = build_alpha_lut(alpha_gamma);
+
         DynamicFontAtlas {
             _font_name: font_name.to_string(),
             _font_bytes: font_bytes,
@@ -98,6 +138,12 @@ impl DynamicFontAtlas {
             _scale_context: ScaleContext::new(),
             _shape_context: ShapeContext::new(),
             _scratch_image: SwashImage::new(),
+            _visual_scale: visual_scale,
+            _bitmap_embolden_x: bitmap_embolden_x,
+            _bitmap_embolden_y: bitmap_embolden_y,
+            _advance_padding_ratio: advance_padding_ratio,
+            _alpha_gamma: alpha_gamma,
+            _alpha_lut: alpha_lut,
             _generation: 1,
             _is_dirty: true,
             _dirty_min_x: 0,
@@ -116,6 +162,10 @@ impl DynamicFontAtlas {
             offset: self._font_offset,
             key: self._font_cache_key,
         })
+    }
+
+    fn effective_size_f(&self, clamped_size: u16) -> f32 {
+        (clamped_size as f32) * self._visual_scale
     }
 
     pub fn get_generation(&self) -> u64 {
@@ -137,7 +187,7 @@ impl DynamicFontAtlas {
             return cached;
         }
 
-        let size_f = clamped_size as f32;
+        let size_f = self.effective_size_f(clamped_size);
         let metrics = if let Some(font) = self.font_ref() {
             let m = font.metrics(&[]).scale(size_f);
             let ascent = m.ascent.max(size_f * 0.7);
@@ -175,9 +225,10 @@ impl DynamicFontAtlas {
             return 0.0;
         }
 
-        let clamped_size = px_size.clamp(DYNAMIC_FONT_MIN_PIXEL_SIZE, DYNAMIC_FONT_MAX_PIXEL_SIZE) as f32;
+        let clamped_size = px_size.clamp(DYNAMIC_FONT_MIN_PIXEL_SIZE, DYNAMIC_FONT_MAX_PIXEL_SIZE);
+        let size_f = self.effective_size_f(clamped_size);
         if let Some(&kern_em) = self._kern_cache.get(&(prev_ch, ch)) {
-            return kern_em * clamped_size;
+            return kern_em * size_f;
         }
 
         let kern_em = if !self._font_bytes.is_empty() {
@@ -223,7 +274,7 @@ impl DynamicFontAtlas {
         };
 
         self._kern_cache.insert((prev_ch, ch), kern_em);
-        kern_em * clamped_size
+        kern_em * size_f
     }
 
     fn allocate_rect(&mut self, padded_w: u32, padded_h: u32) -> Option<(u32, u32)> {
@@ -303,7 +354,7 @@ impl DynamicFontAtlas {
             offset: self._font_offset,
             key: self._font_cache_key,
         };
-        let size_f = clamped_size as f32;
+        let size_f = self.effective_size_f(clamped_size);
         let glyph_id = font.charmap().map(ch);
         let raw_advance = font.glyph_metrics(&[]).scale(size_f).advance_width(glyph_id);
         let fallback_advance = if FontData::is_fullwidth(ch) {
@@ -311,10 +362,15 @@ impl DynamicFontAtlas {
         } else {
             size_f * 0.5
         };
-        let advance_x = if raw_advance > 0.0 {
+        let base_advance = if raw_advance > 0.0 {
             raw_advance
         } else {
             fallback_advance
+        };
+        let advance_x = if ch == ' ' || ch.is_whitespace() || self._advance_padding_ratio <= 0.0 {
+            base_advance
+        } else {
+            base_advance + size_f * self._advance_padding_ratio
         };
 
         if ch == ' ' || ch.is_whitespace() {
@@ -355,8 +411,11 @@ impl DynamicFontAtlas {
             return Some(metric);
         }
 
-        let gw = self._scratch_image.placement.width;
-        let gh = self._scratch_image.placement.height;
+        let src_w = self._scratch_image.placement.width;
+        let src_h = self._scratch_image.placement.height;
+        let use_bitmap_embolden = self._bitmap_embolden_x > 0.0 || self._bitmap_embolden_y > 0.0;
+        let gw = if use_bitmap_embolden { src_w + 1 } else { src_w };
+        let gh = if use_bitmap_embolden { src_h + 1 } else { src_h };
         let p_left = self._scratch_image.placement.left as f32;
         let p_top = self._scratch_image.placement.top as f32;
 
@@ -393,13 +452,63 @@ impl DynamicFontAtlas {
         let gw_usize = gw as usize;
         let gh_usize = gh as usize;
 
-        for row in 0..gh_usize {
-            let dst_start = (gy + row) * atlas_w + gx;
-            let src_start = row * gw_usize;
-            let src_end = src_start + gw_usize;
-            if src_end <= self._scratch_image.data.len() && dst_start + gw_usize <= self._pixels.len() {
-                self._pixels[dst_start..dst_start + gw_usize]
-                    .copy_from_slice(&self._scratch_image.data[src_start..src_end]);
+        let use_alpha_lut = self._alpha_gamma < 0.999;
+        if use_bitmap_embolden {
+            let src_w_usize = src_w as usize;
+            let src_h_usize = src_h as usize;
+            let emb_x = self._bitmap_embolden_x / 255.0;
+            let emb_y = self._bitmap_embolden_y / 255.0;
+            let mut horiz = vec![0u8; gw_usize * gh_usize];
+            for y in 0..src_h_usize {
+                for x in 0..gw_usize {
+                    let c = if x < src_w_usize {
+                        self._scratch_image.data.get(y * src_w_usize + x).copied().unwrap_or(0) as f32
+                    } else {
+                        0.0
+                    };
+                    let l = if x > 0 && x - 1 < src_w_usize {
+                        self._scratch_image.data.get(y * src_w_usize + (x - 1)).copied().unwrap_or(0) as f32
+                    } else {
+                        0.0
+                    };
+                    let h = c + (255.0 - c) * (l * emb_x);
+                    horiz[y * gw_usize + x] = h.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            for y in 0..gh_usize {
+                let dst_start = (gy + y) * atlas_w + gx;
+                if dst_start + gw_usize > self._pixels.len() {
+                    continue;
+                }
+                for x in 0..gw_usize {
+                    let c = horiz[y * gw_usize + x] as f32;
+                    let u = if y > 0 {
+                        horiz[(y - 1) * gw_usize + x] as f32
+                    } else {
+                        0.0
+                    };
+                    let v = (c + (255.0 - c) * (u * emb_y)).round().clamp(0.0, 255.0) as u8;
+                    self._pixels[dst_start + x] = if use_alpha_lut { self._alpha_lut[v as usize] } else { v };
+                }
+            }
+        } else {
+            for row in 0..gh_usize {
+                let dst_start = (gy + row) * atlas_w + gx;
+                let src_start = row * gw_usize;
+                let src_end = src_start + gw_usize;
+                if src_end <= self._scratch_image.data.len() && dst_start + gw_usize <= self._pixels.len() {
+                    if use_alpha_lut {
+                        for (dst, &src) in self._pixels[dst_start..dst_start + gw_usize]
+                            .iter_mut()
+                            .zip(&self._scratch_image.data[src_start..src_end])
+                        {
+                            *dst = self._alpha_lut[src as usize];
+                        }
+                    } else {
+                        self._pixels[dst_start..dst_start + gw_usize]
+                            .copy_from_slice(&self._scratch_image.data[src_start..src_end]);
+                    }
+                }
             }
         }
 
@@ -653,6 +762,67 @@ mod tests {
                 for x in (x0 - 1)..=(x1) {
                     assert_eq!(atlas._pixels[((y0 - 1) * w + x) as usize], 0);
                     assert_eq!(atlas._pixels[(y1 * w + x) as usize], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_poorstory_embolden_and_visual_scale_increase_ink_mass() {
+        let root = resolve_root();
+        let poor_path = root.join("resources/externals/fonts/PoorStory-Regular.ttf");
+        if !poor_path.exists() {
+            return;
+        }
+        let font_bytes = std::fs::read(&poor_path).expect("Failed to read PoorStory-Regular.ttf");
+        let mut enhanced = DynamicFontAtlas::create_dynamic_font_atlas("PoorStory-Regular_Korean", font_bytes.clone());
+        let mut baseline = DynamicFontAtlas::create_dynamic_font_atlas("NeutralBaseline", font_bytes);
+
+        let glyph_alpha_sum = |atlas: &mut DynamicFontAtlas, ch: char, px: u16| -> u64 {
+            let m = atlas.get_or_create_glyph_at_size(ch, px).expect("glyph must exist");
+            let w = atlas._atlas_width;
+            let h = atlas._atlas_height;
+            let x0 = (m._uv_min.x * w as f32).round() as usize;
+            let y0 = (m._uv_min.y * h as f32).round() as usize;
+            let x1 = (m._uv_max.x * w as f32).round() as usize;
+            let y1 = (m._uv_max.y * h as f32).round() as usize;
+            let mut sum = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += atlas._pixels[y * w as usize + x] as u64;
+                }
+            }
+            sum
+        };
+
+        assert_eq!(baseline._alpha_lut[128], 128);
+        assert!(enhanced._alpha_lut[128] > 128);
+        let test_chars = [
+            '가', '본', '콘', '서', '몬', '워', '톤', '허', '에', '지', '한', '글', 'A', 'g', '8',
+        ];
+        for &px in &[16u16, 20u16] {
+            for &ch in &test_chars {
+                let enh_mass = glyph_alpha_sum(&mut enhanced, ch, px);
+                let base_mass = glyph_alpha_sum(&mut baseline, ch, px);
+                assert!(
+                    enh_mass > base_mass,
+                    "glyph '{ch}' at {px}px should have higher ink mass: enhanced={enh_mass}, baseline={base_mass}"
+                );
+                let m = enhanced.get_or_create_glyph_at_size(ch, px).expect("glyph must exist");
+                let w = enhanced._atlas_width;
+                let h = enhanced._atlas_height;
+                let x0 = (m._uv_min.x * w as f32).round() as u32;
+                let y0 = (m._uv_min.y * h as f32).round() as u32;
+                let x1 = (m._uv_max.x * w as f32).round() as u32;
+                let y1 = (m._uv_max.y * h as f32).round() as u32;
+                assert!(x0 >= 1 && y0 >= 1 && x1 < w && y1 < h);
+                for y in (y0 - 1)..=y1 {
+                    assert_eq!(enhanced._pixels[(y * w + (x0 - 1)) as usize], 0);
+                    assert_eq!(enhanced._pixels[(y * w + x1) as usize], 0);
+                }
+                for x in (x0 - 1)..=x1 {
+                    assert_eq!(enhanced._pixels[((y0 - 1) * w + x) as usize], 0);
+                    assert_eq!(enhanced._pixels[(y1 * w + x) as usize], 0);
                 }
             }
         }

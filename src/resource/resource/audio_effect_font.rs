@@ -456,7 +456,17 @@ impl<'a> EngineResources<'a> {
             if font_source_file.to_string_lossy().contains("Bold") {
                 continue;
             }
-            let is_korean_source = font_source_file.to_string_lossy().contains("Coding")
+            if !font_source_file.exists() {
+                continue;
+            }
+            let font_bytes =
+                std::fs::read(&font_source_file).unwrap_or_else(|_| system::load(&font_source_file).into_inner());
+
+            let has_hangul_glyph = swash::FontRef::from_index(&font_bytes, 0)
+                .map(|font_ref| font_ref.charmap().map('\u{AC00}') != 0)
+                .unwrap_or(false);
+            let is_korean_source = has_hangul_glyph
+                || font_source_file.to_string_lossy().contains("Coding")
                 || font_source_file.to_string_lossy().contains("Nanum")
                 || font_source_file.to_string_lossy().contains("D2")
                 || font_source_file.to_string_lossy().contains("Pretendard");
@@ -465,12 +475,6 @@ impl<'a> EngineResources<'a> {
             let font_name = get_unique_resource_name(&self._font_data_map, &font_source_directory, &font_source_file);
             let font_data_name = format!("{}_{}", font_name, block_key);
             let font_texture_name = format!("fonts/{}_{}", font_name, block_key);
-
-            if !font_source_file.exists() {
-                continue;
-            }
-            let font_bytes =
-                std::fs::read(&font_source_file).unwrap_or_else(|_| system::load(&font_source_file).into_inner());
 
             if !self.has_texture_data(&font_texture_name) {
                 let texture_create_info: TextureCreateInfo<u8> = TextureCreateInfo {
