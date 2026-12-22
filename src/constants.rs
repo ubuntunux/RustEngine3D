@@ -145,6 +145,7 @@ pub struct EngineConfig {
     pub _render_bound_box: bool,
     pub _max_emitter_count: i32,
     pub _max_particle_count: i32,
+    pub _disable_cursor_grab: bool,
 }
 
 impl Default for EngineConfig {
@@ -196,6 +197,7 @@ impl Default for EngineConfig {
             _render_bound_box: false,
             _max_emitter_count: 1024,
             _max_particle_count: 262144,
+            _disable_cursor_grab: false,
         }
     }
 }
@@ -278,6 +280,14 @@ pub fn is_enable_dynamic_target_fps() -> bool {
 
 pub fn set_enable_dynamic_target_fps(value: bool) {
     get_engine_config_mut()._enable_dynamic_target_fps = value;
+}
+
+pub fn is_disable_cursor_grab() -> bool {
+    get_engine_config()._disable_cursor_grab
+}
+
+pub fn set_disable_cursor_grab(value: bool) {
+    get_engine_config_mut()._disable_cursor_grab = value;
 }
 
 pub fn get_max_emitter_count() -> i32 {

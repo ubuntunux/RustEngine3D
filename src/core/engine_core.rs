@@ -128,6 +128,11 @@ fn compute_centered_window_pos(monitor: &MonitorHandle, resolution: Vector2<u32>
 }
 
 fn apply_window_cursor_grab(window: &Window, is_grab_mode: bool) {
+    if constants::is_disable_cursor_grab() {
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        window.set_cursor_visible(true);
+        return;
+    }
     if is_grab_mode {
         // Reset cached grab state first so X11/Wayland re-grabs reliably after fullscreen/monitor transitions.
         let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -1053,6 +1058,9 @@ impl<'a> EngineCore<'a> {
 
         // update application event
         self.get_application_mut().update_event();
+        if self.get_application().will_terminate_application() {
+            return;
+        }
 
         // If window is minimized or zero-sized, skip swapchain recreation and rendering.
         let is_window_minimized = self._is_minimized || self.get_window().is_minimized().unwrap_or(false);
@@ -1732,7 +1740,7 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
             }
             WindowEvent::Focused(focused) => {
                 engine_core.get_application_mut().focused(focused);
-                if focused == false {
+                if !focused && !constants::is_disable_cursor_grab() {
                     engine_core.clear_key_hold();
                 }
             }

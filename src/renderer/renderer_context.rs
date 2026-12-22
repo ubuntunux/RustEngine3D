@@ -96,6 +96,30 @@ pub fn get_debug_message_level(
     }
 }
 
+pub struct PendingScreenshotRequest {
+    pub _path: std::path::PathBuf,
+    pub _result_tx: std::sync::mpsc::Sender<Result<(u32, u32), String>>,
+}
+
+pub fn convert_swapchain_pixels_to_rgba(raw_bytes: &mut [u8], format: vk::Format) -> Result<(), String> {
+    match format {
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {
+            for px in raw_bytes.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            Ok(())
+        }
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+            for px in raw_bytes.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            Ok(())
+        }
+        _ => Err(format!("Unsupported swapchain format for screenshot: {:?}", format)),
+    }
+}
+
 pub struct RendererContext<'a> {
     _is_first_rendering: bool,
     _elapsed_frame: u64,
@@ -138,6 +162,7 @@ pub struct RendererContext<'a> {
     pub _ray_tracing_properties: vk::PhysicalDeviceRayTracingPropertiesNV<'a>,
     pub _ray_tracing_test_data: RayTracingData<'a>,
     pub _renderer_data: Box<RendererData<'a>>,
+    pub _pending_screenshot: Option<PendingScreenshotRequest>,
 }
 
 impl<'a> RendererContext<'a> {
@@ -401,6 +426,7 @@ impl<'a> RendererContext<'a> {
                 _ray_tracing_properties: ray_tracing_properties,
                 _ray_tracing_test_data: RayTracingData::create_ray_tracing_data(),
                 _renderer_data: renderer_data,
+                _pending_screenshot: None,
             })
         }
     }
@@ -688,6 +714,9 @@ impl<'a> RendererContext<'a> {
     }
     pub fn destroy_renderer_context(&mut self) {
         self.device_wait_idle();
+        if let Some(req) = self._pending_screenshot.take() {
+            let _ = req._result_tx.send(Err("Renderer context destroyed before screenshot capture".to_string()));
+        }
         for frame_slot in 0..(constants::MAX_FRAME_COUNT as usize) {
             self.flush_deferred_destroy_buffers(frame_slot);
         }
@@ -1672,6 +1701,9 @@ impl<'a> RendererContext<'a> {
                 log::debug!("acquire_next_image returned SUBOPTIMAL_KHR");
             }
 
+            let mut active_screenshot: Option<(PendingScreenshotRequest, buffer::BufferData, u32, u32, vk::Format)> =
+                None;
+
             let present_result: vk::Result = if (swapchain_index as usize) < self._command_buffers.len() {
                 // Begin command buffer
                 let command_buffer = self._command_buffers[swapchain_index as usize];
@@ -1707,6 +1739,128 @@ impl<'a> RendererContext<'a> {
                         elapsed_frame,
                     );
 
+                    if let Some(req) = self._pending_screenshot.take() {
+                        let extent = self._swapchain_data._swapchain_extent;
+                        if !self._swapchain_data._supports_transfer_src {
+                            let _ = req._result_tx.send(Err("Swapchain does not support TRANSFER_SRC".to_string()));
+                        } else if extent.width == 0 || extent.height == 0 {
+                            let _ = req._result_tx.send(Err("Swapchain extent is zero".to_string()));
+                        } else if (swapchain_index as usize) >= self._swapchain_data._swapchain_images.len() {
+                            let _ = req._result_tx.send(Err("Swapchain index out of bounds".to_string()));
+                        } else {
+                            let width = extent.width;
+                            let height = extent.height;
+                            let byte_size = (width as u64) * (height as u64) * 4;
+                            let staging_buffer = buffer::create_buffer_data(
+                                &self._device,
+                                &self._device_memory_properties,
+                                self.get_debug_utils(),
+                                "screenshot_readback_staging",
+                                byte_size,
+                                vk::BufferUsageFlags::TRANSFER_DST,
+                                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                            );
+                            let swapchain_image = self._swapchain_data._swapchain_images[swapchain_index as usize];
+                            let subresource_range = vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            };
+                            let to_transfer_barrier = vk::ImageMemoryBarrier {
+                                src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                                old_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                                image: swapchain_image,
+                                subresource_range,
+                                ..Default::default()
+                            };
+                            let copy_region = vk::BufferImageCopy {
+                                buffer_offset: 0,
+                                buffer_row_length: 0,
+                                buffer_image_height: 0,
+                                image_subresource: vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                },
+                                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                                image_extent: vk::Extent3D {
+                                    width,
+                                    height,
+                                    depth: 1,
+                                },
+                            };
+                            let to_present_barrier = vk::ImageMemoryBarrier {
+                                src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                                dst_access_mask: vk::AccessFlags::empty(),
+                                old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                                image: swapchain_image,
+                                subresource_range,
+                                ..Default::default()
+                            };
+                            let buffer_barrier = vk::BufferMemoryBarrier {
+                                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                                dst_access_mask: vk::AccessFlags::HOST_READ,
+                                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                                buffer: staging_buffer._buffer,
+                                offset: 0,
+                                size: vk::WHOLE_SIZE,
+                                ..Default::default()
+                            };
+                            self._device.cmd_pipeline_barrier(
+                                command_buffer,
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[to_transfer_barrier],
+                            );
+                            self._device.cmd_copy_image_to_buffer(
+                                command_buffer,
+                                swapchain_image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                staging_buffer._buffer,
+                                &[copy_region],
+                            );
+                            self._device.cmd_pipeline_barrier(
+                                command_buffer,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &[to_present_barrier],
+                            );
+                            self._device.cmd_pipeline_barrier(
+                                command_buffer,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::HOST,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[buffer_barrier],
+                                &[],
+                            );
+                            active_screenshot = Some((
+                                req,
+                                staging_buffer,
+                                width,
+                                height,
+                                self._swapchain_data._swapchain_image_format,
+                            ));
+                        }
+                    }
+
                     self._gpu_profiler.end_frame(&self._device, command_buffer, frame_index);
 
                     // End command buffer
@@ -1729,6 +1883,35 @@ impl<'a> RendererContext<'a> {
                     )
                 };
                 time_data._acc_present_time += time_data.get_current_time() - present_time;
+
+                if let Some((req, staging_buffer, width, height, format)) = active_screenshot.take() {
+                    let wait_res = self._device.wait_for_fences(&[frame_fence], true, u64::MAX);
+                    let result = if let Err(err) = wait_res {
+                        Err(format!("wait_for_fences failed during screenshot: {:?}", err))
+                    } else {
+                        let byte_len = (width as usize) * (height as usize) * 4;
+                        let mut raw_bytes = vec![0u8; byte_len];
+                        buffer::read_buffer_data(&self._device, &staging_buffer, 0, &mut raw_bytes);
+                        if let Err(err) = convert_swapchain_pixels_to_rgba(&mut raw_bytes, format) {
+                            Err(err)
+                        } else {
+                            if let Some(parent) = req._path.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                            }
+                            match image::RgbaImage::from_raw(width, height, raw_bytes) {
+                                Some(img) => img
+                                    .save(&req._path)
+                                    .map(|_| (width, height))
+                                    .map_err(|err| format!("Failed to save screenshot PNG: {}", err)),
+                                None => Err("Failed to construct RgbaImage from swapchain pixels".to_string()),
+                            }
+                        }
+                    };
+                    buffer::destroy_buffer_data(&self._device, &staging_buffer);
+                    let _ = req._result_tx.send(result);
+                }
 
                 match present_swapchain_result {
                     Ok(is_swapchain_suboptimal) => {
@@ -1854,5 +2037,43 @@ impl<'a> RendererContext<'a> {
 
     pub fn destroy_uniform_buffers(&self) {
         get_renderer_data_mut().destroy_uniform_buffers(self.get_device());
+    }
+
+    pub fn request_screenshot(
+        &mut self,
+        path: std::path::PathBuf,
+        result_tx: std::sync::mpsc::Sender<Result<(u32, u32), String>>,
+    ) {
+        if let Some(prev) = self._pending_screenshot.replace(PendingScreenshotRequest {
+            _path: path,
+            _result_tx: result_tx,
+        }) {
+            let _ = prev._result_tx.send(Err("Replaced by newer screenshot request".to_string()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    #[test]
+    fn test_convert_swapchain_pixels_to_rgba_bgra() {
+        let mut pixels = vec![10u8, 20, 30, 128, 40, 50, 60, 0];
+        assert!(convert_swapchain_pixels_to_rgba(&mut pixels, vk::Format::B8G8R8A8_SRGB).is_ok());
+        assert_eq!(pixels, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn test_convert_swapchain_pixels_to_rgba_rgba() {
+        let mut pixels = vec![10u8, 20, 30, 12];
+        assert!(convert_swapchain_pixels_to_rgba(&mut pixels, vk::Format::R8G8B8A8_UNORM).is_ok());
+        assert_eq!(pixels, vec![10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn test_convert_swapchain_pixels_to_rgba_unsupported() {
+        let mut pixels = vec![0u8; 4];
+        assert!(convert_swapchain_pixels_to_rgba(&mut pixels, vk::Format::R16G16B16A16_SFLOAT).is_err());
     }
 }

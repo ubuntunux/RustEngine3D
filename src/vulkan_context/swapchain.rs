@@ -23,6 +23,7 @@ pub struct SwapchainData {
     pub _swapchain_images: SwapchainArray<vk::Image>,
     pub _swapchain_image_views: SwapchainArray<vk::ImageView>,
     pub _swapchain_extent: vk::Extent2D,
+    pub _supports_transfer_src: bool,
 }
 
 impl SwapchainData {
@@ -172,13 +173,21 @@ pub fn create_swapchain_data(
         swapchain_support_details._capabilities.current_transform
     };
 
+    let supports_transfer_src =
+        swapchain_support_details._capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let image_usage = if supports_transfer_src {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+    } else {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+    };
+
     let mut swapchain_create_info = vk::SwapchainCreateInfoKHR {
         surface,
         min_image_count: image_count,
         image_color_space: surface_format.color_space,
         image_format: surface_format.format,
         image_extent,
-        image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        image_usage,
         image_array_layers: 1,
         pre_transform,
         composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
@@ -229,6 +238,7 @@ pub fn create_swapchain_data(
             _swapchain_image_format: surface_format.format,
             _swapchain_image_views: swapchain_image_views,
             _swapchain_extent: image_extent,
+            _supports_transfer_src: supports_transfer_src,
         }
     }
 }
