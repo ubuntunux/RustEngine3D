@@ -37,10 +37,17 @@ pub struct BoneCapsuleSpec {
     pub _twist_limit_rad: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct RagdollFollowerSpec {
+    pub _bone_name: String,
+    pub _driver_bone_name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RagdollHitboxProfile {
     pub _root_bone_name: String,
     pub _capsules: Vec<BoneCapsuleSpec>,
+    pub _followers: Vec<RagdollFollowerSpec>,
     pub _total_mass_kg: f32,
     pub _enabled: bool,
 }
@@ -370,6 +377,7 @@ fn build_humanoid_mixamo_profile(skeleton: &SkeletonData, rest_models: &[Matrix4
         _enabled: !capsules.is_empty(),
         _total_mass_kg: 0.0,
         _capsules: capsules,
+        _followers: Vec::new(),
     };
     let estimated_mass = (DEFAULT_CHARACTER_REFERENCE_MASS_KG * (h_scale / 0.95).powf(2.4)).clamp(25.0, 220.0);
     profile.apply_total_mass_kg(estimated_mass);
@@ -516,6 +524,12 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
             HitZone::Tail => 5.0,
             HitZone::Limb => 7.0,
         };
+        let (swing_limit, twist_limit) = match zone {
+            HitZone::Torso => (0.45, 0.25),
+            HitZone::Head => (0.55, 0.30),
+            HitZone::Limb => (0.75, 0.35),
+            HitZone::Tail => (0.65, 0.35),
+        };
         let end_pos = find_first_child_model_pos(skeleton, &rest_models, idx);
         capsules.push(make_capsule_spec_from_segment(
             &bone._name,
@@ -525,9 +539,84 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
             r,
             mass,
             zone,
-            0.85,
-            0.45,
+            swing_limit,
+            twist_limit,
         ));
+    }
+
+    // Bind skipped armature ancestors (e.g. ground `root`) and detached sibling IK branches
+    // (e.g. `*Foot.*` under `root`) rigidly to their nearest simulated descendant bone so
+    // skinned vertices never tear back toward the upright object transform.
+    let mut followers: Vec<RagdollFollowerSpec> = Vec::new();
+    let simulated_set: std::collections::HashSet<usize> =
+        capsules.iter().filter_map(|c| skeleton._bone_index_map.get(&c._bone_name).copied()).collect();
+    let mut root_ancestors: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut cur_anc = skeleton._bones[root_idx]._parent;
+    while !cur_anc.is_null() {
+        let anc_ref = ptr_as_ref(cur_anc);
+        root_ancestors.insert(anc_ref._index);
+        cur_anc = anc_ref._parent;
+    }
+    if !root_ancestors.is_empty() {
+        let mut root_descendants: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        root_descendants.insert(root_idx);
+        for bone in &skeleton._bones {
+            let mut cur = bone._parent;
+            while !cur.is_null() {
+                let p_ref = ptr_as_ref(cur);
+                if p_ref._index == root_idx {
+                    root_descendants.insert(bone._index);
+                    break;
+                }
+                cur = p_ref._parent;
+            }
+        }
+        let mut anc_list: Vec<usize> = root_ancestors.iter().copied().collect();
+        anc_list.sort_unstable();
+        for anc_idx in anc_list {
+            followers.push(RagdollFollowerSpec {
+                _bone_name: skeleton._bones[anc_idx]._name.clone(),
+                _driver_bone_name: root_name.clone(),
+            });
+        }
+        for bone in &skeleton._bones {
+            if root_descendants.contains(&bone._index) || root_ancestors.contains(&bone._index) {
+                continue;
+            }
+            let is_top_detached = bone._parent.is_null() || root_ancestors.contains(&ptr_as_ref(bone._parent)._index);
+            if !is_top_detached {
+                continue;
+            }
+            let b_pos = Vector3::new(
+                rest_models[bone._index][(0, 3)],
+                rest_models[bone._index][(1, 3)],
+                rest_models[bone._index][(2, 3)],
+            );
+            let mut nearest_desc_idx = root_idx;
+            let mut best_dist_sq = f32::MAX;
+            for &d_idx in &root_descendants {
+                let dm = &rest_models[d_idx];
+                let d_pos = Vector3::new(dm[(0, 3)], dm[(1, 3)], dm[(2, 3)]);
+                let dist_sq = (d_pos - b_pos).norm_squared();
+                if dist_sq < best_dist_sq {
+                    best_dist_sq = dist_sq;
+                    nearest_desc_idx = d_idx;
+                }
+            }
+            let mut driver_idx = nearest_desc_idx;
+            while !simulated_set.contains(&driver_idx) {
+                let p = skeleton._bones[driver_idx]._parent;
+                if p.is_null() {
+                    driver_idx = root_idx;
+                    break;
+                }
+                driver_idx = ptr_as_ref(p)._index;
+            }
+            followers.push(RagdollFollowerSpec {
+                _bone_name: bone._name.clone(),
+                _driver_bone_name: skeleton._bones[driver_idx]._name.clone(),
+            });
+        }
     }
 
     let mut profile = RagdollHitboxProfile {
@@ -535,6 +624,7 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
         _enabled: !capsules.is_empty(),
         _total_mass_kg: 0.0,
         _capsules: capsules,
+        _followers: followers,
     };
     let size_ratio = (diag / REFERENCE_CREATURE_DIAG_M).clamp(0.35, 8.0);
     let estimated_mass = (DEFAULT_CHARACTER_REFERENCE_MASS_KG * size_ratio.powf(2.2))
@@ -854,6 +944,8 @@ mod tests {
             "Head".to_string(),
             "Tail1".to_string(),
             "BackLeg.L".to_string(),
+            "BackLowLeg.L".to_string(),
+            "BackLowLeg.L_end".to_string(),
         ];
         let positions = [
             Vector3::new(0.0, 0.0, 0.0),   // root (ground origin)
@@ -862,11 +954,23 @@ mod tests {
             Vector3::new(0.0, 1.5, 1.2),   // Head
             Vector3::new(0.0, 1.3, -1.0),  // Tail1
             Vector3::new(0.4, 1.1, -0.6),  // BackLeg.L
+            Vector3::new(0.4, 0.5, -0.6),  // BackLowLeg.L
+            Vector3::new(0.4, 0.03, -0.8), // BackLowLeg.L_end
         ];
         let inv_binds: Vec<Matrix4<f32>> = positions.iter().map(|p| Matrix4::new_translation(&(-p))).collect();
         let make_leaf = |k: &str| (k.to_string(), SkeletonHierarchyTree::default());
+        let back_low_leg = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("BackLowLeg.L_end")]),
+        };
+        let back_leg = SkeletonHierarchyTree {
+            _children: HashMap::from([("BackLowLeg.L".to_string(), back_low_leg)]),
+        };
         let body = SkeletonHierarchyTree {
-            _children: HashMap::from([make_leaf("Head"), make_leaf("Tail1"), make_leaf("BackLeg.L")]),
+            _children: HashMap::from([
+                make_leaf("Head"),
+                make_leaf("Tail1"),
+                ("BackLeg.L".to_string(), back_leg),
+            ]),
         };
         let root = SkeletonHierarchyTree {
             _children: HashMap::from([make_leaf("BackFoot.L"), ("Body".to_string(), body)]),
@@ -893,5 +997,15 @@ mod tests {
                 cap._bone_name
             );
         }
+        assert!(
+            profile._followers.iter().any(|f| f._bone_name == "root" && f._driver_bone_name == "Body"),
+            "ground root should follow Body, got {:?}",
+            profile._followers
+        );
+        assert!(
+            profile._followers.iter().any(|f| f._bone_name == "BackFoot.L" && f._driver_bone_name == "BackLowLeg.L"),
+            "BackFoot.L should follow BackLowLeg.L, got {:?}",
+            profile._followers
+        );
     }
 }

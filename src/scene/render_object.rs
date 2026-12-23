@@ -120,6 +120,7 @@ pub struct RenderObjectData<'a> {
     pub _bone_count: usize,
     pub _bone_aim_overrides: Vec<BoneAimOverride>,
     pub _bone_transform_overrides: Vec<BoneTransformOverride>,
+    pub _pause_animation_playback: bool,
     pub _attached_socket: Option<RcRefCell<Socket>>,
     pub _world_bound_expand_points: Vec<(Vector3<f32>, f32)>,
     pub _reset_prev_animation_buffer: bool,
@@ -211,6 +212,7 @@ impl<'a> RenderObjectData<'a> {
             _bone_count: 0,
             _bone_aim_overrides: Vec::new(),
             _bone_transform_overrides: Vec::new(),
+            _pause_animation_playback: false,
             _attached_socket: None,
             _world_bound_expand_points: Vec::new(),
             _reset_prev_animation_buffer: false,
@@ -962,6 +964,10 @@ impl<'a> RenderObjectData<'a> {
         self._bone_transform_overrides.clear();
     }
 
+    pub fn set_pause_animation_playback(&mut self, paused: bool) {
+        self._pause_animation_playback = paused;
+    }
+
     pub fn set_attached_socket(&mut self, socket: Option<RcRefCell<Socket>>) {
         self._attached_socket = socket;
     }
@@ -1047,9 +1053,11 @@ impl<'a> RenderObjectData<'a> {
 
         if self.has_animation() {
             let mut updated = false;
-            for animation_play_info in self._animation_play_infos.iter_mut() {
-                if animation_play_info.is_valid() {
-                    updated |= animation_play_info.update_animation_frame_time(delta_time);
+            if !self._pause_animation_playback {
+                for animation_play_info in self._animation_play_infos.iter_mut() {
+                    if animation_play_info.is_valid() {
+                        updated |= animation_play_info.update_animation_frame_time(delta_time);
+                    }
                 }
             }
 

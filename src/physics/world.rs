@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use nalgebra::Vector3;
+use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use rapier3d::parry::query::{DefaultQueryDispatcher, ShapeCastOptions};
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::{
@@ -23,7 +23,7 @@ use crate::physics::ragdoll::{
     BoneCapsuleSpec, BoneInitialVelocity, RagdollHitboxProfile, RagdollImpulseParams, RagdollPoseSnapshot,
     build_bone_override_from_capsule_pose, compute_capsule_scale_ratio, compute_capsule_world_pose_lh,
 };
-use crate::scene::animation::SkeletonData;
+use crate::scene::animation::{BoneOverrideSpace, BoneTransformOverride, SkeletonData};
 use crate::scene::bounding_box::BoundingBox;
 use crate::scene::collision::{
     COLLISION_LAYER_ALL, COLLISION_LAYER_DEFAULT, COLLISION_LAYER_PROJECTILE, COLLISION_LAYER_RAGDOLL, CollisionData,
@@ -96,10 +96,18 @@ pub struct RagdollBoneBody {
     pub _collider_handle: ColliderHandle,
 }
 
+pub struct RagdollFollowerBody {
+    pub _bone_name: String,
+    pub _driver_body_idx: usize,
+    pub _rel_pos_lh: Vector3<f32>,
+    pub _rel_rot_lh: Quaternion<f32>,
+}
+
 pub struct RagdollInstance {
     pub _id: u64,
     pub _root_bone_name: String,
     pub _bones: Vec<RagdollBoneBody>,
+    pub _followers: Vec<RagdollFollowerBody>,
     pub _joints: Vec<ImpulseJointHandle>,
     pub _elapsed_sec: f32,
     pub _low_speed_timer_sec: f32,
@@ -472,13 +480,14 @@ impl PhysicsWorld {
         if entry._is_frozen {
             return entry._frozen_snapshot.clone();
         }
-        let mut overrides = Vec::with_capacity(entry._bones.len());
+        let mut overrides = Vec::with_capacity(entry._bones.len() + entry._followers.len());
+        let mut driver_poses: Vec<Option<(Vector3<f32>, Quaternion<f32>)>> = vec![None; entry._bones.len()];
         let mut root_pos = Vector3::zeros();
         let mut found_root = false;
         let mut bounds_min = Vector3::new(f32::MAX, f32::MAX, f32::MAX);
         let mut bounds_max = Vector3::new(f32::MIN, f32::MIN, f32::MIN);
 
-        for bone in &entry._bones {
+        for (body_idx, bone) in entry._bones.iter().enumerate() {
             let Some(rb) = self._rigid_body_set.get(bone._body_handle) else {
                 continue;
             };
@@ -491,6 +500,9 @@ impl PhysicsWorld {
             bounds_max = bounds_max.sup(&(cap_pos_lh + Vector3::new(r_pad, r_pad, r_pad)));
 
             let ov = build_bone_override_from_capsule_pose(&bone._spec, &cap_pos_lh, &cap_rot_lh, &bone._bone_scale);
+            if let (Some(bp), Some(br)) = (ov._position, ov._rotation) {
+                driver_poses[body_idx] = Some((bp, br));
+            }
             if bone._spec._bone_name == entry._root_bone_name {
                 if let Some(p) = ov._position {
                     root_pos = p;
@@ -498,6 +510,28 @@ impl PhysicsWorld {
                 }
             }
             overrides.push(ov);
+        }
+
+        for follower in &entry._followers {
+            let Some(Some((driver_pos, driver_rot))) = driver_poses.get(follower._driver_body_idx) else {
+                continue;
+            };
+            let uq_driver = UnitQuaternion::from_quaternion(driver_rot.normalize());
+            let f_pos = *driver_pos + uq_driver * follower._rel_pos_lh;
+            let f_rot = (*driver_rot * follower._rel_rot_lh).normalize();
+            if !is_finite_vec3(&f_pos) {
+                continue;
+            }
+            bounds_min = bounds_min.inf(&f_pos);
+            bounds_max = bounds_max.sup(&f_pos);
+            overrides.push(BoneTransformOverride {
+                _bone_name: follower._bone_name.clone(),
+                _space: BoneOverrideSpace::World,
+                _position: Some(f_pos),
+                _rotation: Some(f_rot),
+                _scale: None,
+                _weight: 1.0,
+            });
         }
 
         if overrides.is_empty() {
@@ -782,12 +816,46 @@ impl PhysicsWorld {
             rb.set_angvel(clamped_ang, true);
         }
 
+        let mut followers: Vec<RagdollFollowerBody> = Vec::with_capacity(profile._followers.len());
+        for f_spec in &profile._followers {
+            let Some(&driver_body_idx) = name_to_body_idx.get(&f_spec._driver_bone_name) else {
+                continue;
+            };
+            let Some(&driver_bone_idx) = skeleton._bone_index_map.get(&f_spec._driver_bone_name) else {
+                continue;
+            };
+            let Some(&follower_bone_idx) = skeleton._bone_index_map.get(&f_spec._bone_name) else {
+                continue;
+            };
+            let (Some(driver_model), Some(follower_model)) = (
+                bone_model_transforms.get(driver_bone_idx),
+                bone_model_transforms.get(follower_bone_idx),
+            ) else {
+                continue;
+            };
+            let (driver_pos, driver_rot, _) = decompose_lh_matrix(&(object_world_transform * driver_model));
+            let (follower_pos, follower_rot, _) = decompose_lh_matrix(&(object_world_transform * follower_model));
+            if !is_finite_vec3(&driver_pos) || !is_finite_vec3(&follower_pos) {
+                continue;
+            }
+            let uq_driver_inv = UnitQuaternion::from_quaternion(driver_rot.normalize()).inverse();
+            let rel_pos_lh = uq_driver_inv * (follower_pos - driver_pos);
+            let rel_rot_lh = (*uq_driver_inv.quaternion() * follower_rot.normalize()).normalize();
+            followers.push(RagdollFollowerBody {
+                _bone_name: f_spec._bone_name.clone(),
+                _driver_body_idx: driver_body_idx,
+                _rel_pos_lh: rel_pos_lh,
+                _rel_rot_lh: rel_rot_lh,
+            });
+        }
+
         self._ragdolls.insert(
             ragdoll_id,
             RagdollInstance {
                 _id: ragdoll_id,
                 _root_bone_name: profile._root_bone_name.clone(),
                 _bones: bone_bodies,
+                _followers: followers,
                 _joints: joints,
                 _elapsed_sec: 0.0,
                 _low_speed_timer_sec: 0.0,
@@ -2194,5 +2262,109 @@ mod tests {
             heavy_dist < light_dist * 0.35,
             "1200kg ragdoll must travel <0.35x of 70kg ragdoll: light={light_dist:.2}m heavy={heavy_dist:.2}m"
         );
+    }
+
+    #[test]
+    fn test_ragdoll_follower_bone_stays_locked_to_driver_during_tumble() {
+        use crate::physics::ragdoll::build_ragdoll_hitbox_profile;
+        use crate::scene::animation::{SkeletonDataCreateInfo, SkeletonHierarchyTree};
+        use nalgebra::Matrix4;
+
+        let names = vec![
+            "root".to_string(),
+            "BackFoot.L".to_string(),
+            "Body".to_string(),
+            "Head".to_string(),
+            "Tail1".to_string(),
+            "BackLeg.L".to_string(),
+            "BackLowLeg.L".to_string(),
+            "BackLowLeg.L_end".to_string(),
+        ];
+        let positions = [
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.4, 0.02, -0.8),
+            Vector3::new(0.0, 1.8, 0.0),
+            Vector3::new(0.0, 1.5, 1.2),
+            Vector3::new(0.0, 1.3, -1.0),
+            Vector3::new(0.4, 1.1, -0.6),
+            Vector3::new(0.4, 0.5, -0.6),
+            Vector3::new(0.4, 0.03, -0.8),
+        ];
+        let inv_binds: Vec<Matrix4<f32>> = positions.iter().map(|p| Matrix4::new_translation(&(-p))).collect();
+        let rest_models: Vec<Matrix4<f32>> = positions.iter().map(Matrix4::new_translation).collect();
+        let make_leaf = |k: &str| (k.to_string(), SkeletonHierarchyTree::default());
+        let back_low_leg = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("BackLowLeg.L_end")]),
+        };
+        let back_leg = SkeletonHierarchyTree {
+            _children: HashMap::from([("BackLowLeg.L".to_string(), back_low_leg)]),
+        };
+        let body = SkeletonHierarchyTree {
+            _children: HashMap::from([
+                make_leaf("Head"),
+                make_leaf("Tail1"),
+                ("BackLeg.L".to_string(), back_leg),
+            ]),
+        };
+        let root = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("BackFoot.L"), ("Body".to_string(), body)]),
+        };
+        let info = SkeletonDataCreateInfo {
+            _name: "quadruped".to_string(),
+            _transform: Matrix4::identity(),
+            _hierarchy: SkeletonHierarchyTree {
+                _children: HashMap::from([("root".to_string(), root)]),
+            },
+            _bone_names: names,
+            _inv_bind_matrices: inv_binds,
+        };
+        let skel = SkeletonData::create_skeleton_data(0, &info);
+        let profile = build_ragdoll_hitbox_profile(&skel, "characters/triceratops");
+        let expected_dist = (positions[1] - positions[6]).norm();
+
+        let mut hm = HeightMapData::default();
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-40.0, -2.0, -40.0), &Vector3::new(40.0, 10.0, 40.0));
+        let raw = vec![(0.0 - (-2.0)) / 12.0; 32 * 32];
+        hm.initialize_height_map_data(&bbox, 32, 32, &Vec::new(), &raw, -5.0);
+
+        let mut world = PhysicsWorld::create_physics_world();
+        world.sync_height_map(&hm);
+        let params = RagdollImpulseParams {
+            _impact_delta_v_lh: Vector3::new(6.0, 1.5, 0.0),
+            ..Default::default()
+        };
+        let rid = world
+            .spawn_ragdoll_with_kinematics(
+                &Matrix4::identity(),
+                &skel,
+                &rest_models,
+                &profile,
+                &HashMap::new(),
+                &params,
+                false,
+            )
+            .expect("quadruped ragdoll");
+
+        for tick in 0..160 {
+            world.step(1.0 / 60.0, Some(&hm), None);
+            let snap = world.sample_ragdoll_pose(rid).expect("snapshot");
+            let driver_pos = snap
+                ._bone_overrides
+                .iter()
+                .find(|o| o._bone_name == "BackLowLeg.L")
+                .and_then(|o| o._position)
+                .expect("driver override");
+            let foot_pos = snap
+                ._bone_overrides
+                .iter()
+                .find(|o| o._bone_name == "BackFoot.L")
+                .and_then(|o| o._position)
+                .expect("foot follower override");
+            let dist = (foot_pos - driver_pos).norm();
+            assert!(
+                (dist - expected_dist).abs() < 1e-3,
+                "tick {tick}: BackFoot.L drifted from BackLowLeg.L: dist={dist:.5}m expected={expected_dist:.5}m"
+            );
+        }
     }
 }
