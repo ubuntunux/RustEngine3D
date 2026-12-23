@@ -1,6 +1,7 @@
 use crate::audio::audio_manager::AudioManager;
 use crate::core::engine_core::EngineCore;
 use crate::effect::effect_manager::EffectManager;
+use crate::physics::PhysicsWorld;
 use crate::renderer::renderer_context::RendererContext;
 use crate::renderer::renderer_data::RendererData;
 use crate::resource::resource::EngineResources;
@@ -110,4 +111,12 @@ pub fn get_debug_line_manager<'a>() -> &'a DebugLineManager {
 
 pub fn get_debug_line_manager_mut<'a>() -> &'a mut DebugLineManager {
     ptr_as_mut(get_engine_core()._debug_line_manager.as_ref())
+}
+
+pub fn get_physics_world<'a>() -> &'a PhysicsWorld {
+    get_engine_core()._physics_world.as_ref()
+}
+
+pub fn get_physics_world_mut<'a>() -> &'a mut PhysicsWorld {
+    ptr_as_mut(get_engine_core()._physics_world.as_ref())
 }

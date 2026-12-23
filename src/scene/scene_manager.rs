@@ -588,6 +588,16 @@ impl<'a> SceneManager<'a> {
                     }
                 }
             }
+            if crate::core::engine_service_locator::is_engine_core_valid() {
+                let obj = object.borrow();
+                let compound = obj.get_compound_collisions();
+                let physics = crate::core::engine_service_locator::get_physics_world_mut();
+                if !compound.is_empty() {
+                    physics.register_static_object_collisions(obj.get_object_id(), compound);
+                } else {
+                    physics.register_static_object(obj.get_object_id(), &obj._collision);
+                }
+            }
         }
     }
     pub fn unregister_collision_object(&mut self, object_id: &SceneObjectID) {
@@ -602,6 +612,9 @@ impl<'a> SceneManager<'a> {
                     }
                 }
             }
+        }
+        if crate::core::engine_service_locator::is_engine_core_valid() {
+            crate::core::engine_service_locator::get_physics_world_mut().unregister_static_object(*object_id);
         }
     }
     pub fn get_dynamic_update_objects(&self) -> &RenderObjectMap<'a> {
@@ -1512,6 +1525,9 @@ impl<'a> SceneManager<'a> {
         self._dynamic_update_object_map.clear();
         self._collision_object_map.clear();
         self._collision_object_key_map.clear();
+        if crate::core::engine_service_locator::is_engine_core_valid() {
+            crate::core::engine_service_locator::get_physics_world_mut().clear();
+        }
         self._static_render_object_instancing_map.clear();
         self._static_render_object_map.clear();
         self._skeletal_render_object_map.clear();

@@ -3,6 +3,7 @@ pub mod constants;
 pub mod core;
 pub mod ecs;
 pub mod effect;
+pub mod physics;
 pub mod render_pass;
 pub mod renderer;
 pub mod resource;

@@ -36,6 +36,7 @@ pub const FRAME_INDICES: [u64; MAX_FRAME_COUNT as usize] = [0, 1];
 // Fixed timestep defaults
 pub const DEFAULT_FIXED_TIMESTEP: f64 = 1.0 / 60.0;
 pub const DEFAULT_MAX_FIXED_STEPS_PER_FRAME: u32 = 5;
+pub const MAX_ACTIVE_RAGDOLLS: usize = 8;
 
 pub const DISTANCE_CULL_FACTOR: f32 = 3500.0;
 pub const MAX_BOUND_BOX_INSTANCE_COUNT: usize = 65536; // NOTE: Ensure enum values match in scene_constants.glsl

@@ -22,6 +22,8 @@ pub struct ModelDataInfo {
     pub _material_instances: Vec<String>,
     pub _bounding_box: BoundingBox,
     pub _collision: CollisionCreateInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub _collisions: Vec<CollisionCreateInfo>,
     pub _sockets: HashMap<String, SocketDataCreateInfo>,
 }
 
@@ -37,6 +39,7 @@ impl Default for ModelDataInfo {
             _material_instances: Vec::new(),
             _bounding_box: BoundingBox::default(),
             _collision: CollisionCreateInfo::default(),
+            _collisions: Vec::new(),
             _sockets: HashMap::new(),
         }
     }
@@ -52,6 +55,7 @@ pub struct ModelData<'a> {
     pub _is_render_shadow: bool,
     pub _material_instance_data_list: Vec<RcRefCell<MaterialInstanceData<'a>>>,
     pub _collision: CollisionData,
+    pub _compound_collisions: Vec<CollisionCreateInfo>,
     pub _socket_data_map: HashMap<String, RcRefCell<SocketData>>,
 }
 
@@ -105,6 +109,7 @@ impl<'a> ModelData<'a> {
             _is_render_shadow: model_data_info._is_render_shadow,
             _material_instance_data_list: material_instance_data_list,
             _collision: CollisionData::create_collision(&model_data_info._collision),
+            _compound_collisions: model_data_info._collisions.clone(),
             _socket_data_map: socket_data_map,
         }
     }
@@ -263,6 +268,7 @@ mod tests {
             _is_render_shadow: false,
             _material_instance_data_list: Vec::new(),
             _collision: CollisionData::default(),
+            _compound_collisions: Vec::new(),
             _socket_data_map: HashMap::new(),
         };
 

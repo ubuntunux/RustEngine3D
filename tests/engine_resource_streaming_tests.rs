@@ -149,6 +149,7 @@ fn test_visibility_gating_unready_resource() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: std::collections::HashMap::new(),
     });
 
@@ -231,6 +232,7 @@ fn test_model_data_lazy_loading_and_gc() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: std::collections::HashMap::new(),
     };
 
@@ -537,6 +539,7 @@ fn test_static_instancing_and_height_map_async_ready_promotion() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: std::collections::HashMap::new(),
     });
 
@@ -640,6 +643,7 @@ fn test_capture_reset_and_pending_push_constants_on_async_ready() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: std::collections::HashMap::new(),
     });
     let (mut render_object, _transform) = RenderObjectData::create_render_object_data(
@@ -724,6 +728,7 @@ fn test_skeletal_material_detection_with_placeholder_mesh_and_safe_render_pass_l
         _is_render_shadow: true,
         _material_instance_data_list: vec![skeletal_mat_inst],
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: HashMap::new(),
     };
     assert!(!weapon_model._mesh_data.borrow().has_animation_data());
@@ -758,6 +763,7 @@ fn test_mesh_late_binding_and_pending_animation_flush() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: HashMap::new(),
     });
 
@@ -919,6 +925,7 @@ fn test_terrain_sync_and_essential_load_complete_gating() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: HashMap::new(),
     });
 
@@ -1013,6 +1020,7 @@ fn test_render_object_socket_and_material_synchronization() {
         _is_render_shadow: true,
         _material_instance_data_list: Vec::new(),
         _collision: rust_engine_3d::scene::collision::CollisionData::default(),
+        _compound_collisions: Vec::new(),
         _socket_data_map: HashMap::new(),
     });
 

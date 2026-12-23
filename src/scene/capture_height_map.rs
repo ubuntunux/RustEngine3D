@@ -371,6 +371,10 @@ impl<'a> CaptureHeightMap<'a> {
                     &height_map_raw_data,
                     self._dead_zone,
                 );
+                if crate::core::engine_service_locator::is_engine_core_valid() {
+                    crate::core::engine_service_locator::get_physics_world_mut()
+                        .sync_height_map(&self._height_map_data);
+                }
                 // CPU terrain readback finished; transition to Stage 2 full-scene top-view pass
                 self._state = CaptureHeightMapState::PendingSceneTopView;
             }

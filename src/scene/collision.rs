@@ -9,16 +9,23 @@ pub type CollisionMask = u32;
 pub const COLLISION_LAYER_NONE: CollisionLayer = 0;
 pub const COLLISION_LAYER_DEFAULT: CollisionLayer = 1 << 0;
 pub const COLLISION_LAYER_CAMERA_ONLY: CollisionLayer = 1 << 1;
+pub const COLLISION_LAYER_PROJECTILE: CollisionLayer = 1 << 2;
+pub const COLLISION_LAYER_RAGDOLL: CollisionLayer = 1 << 3;
 pub const COLLISION_LAYER_CAMERA_MASK: CollisionMask = COLLISION_LAYER_DEFAULT | COLLISION_LAYER_CAMERA_ONLY;
+pub const COLLISION_LAYER_PHYSICAL_ALL: CollisionMask =
+    COLLISION_LAYER_DEFAULT | COLLISION_LAYER_PROJECTILE | COLLISION_LAYER_RAGDOLL;
 pub const COLLISION_LAYER_ALL: CollisionMask = u32::MAX;
 
 #[repr(i32)]
+#[allow(non_camel_case_types)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum CollisionType {
     NONE,
     BOX,
     CYLINDER,
     SPHERE,
+    CAPSULE,
+    CONVEX_HULL,
 }
 
 #[repr(C)]
@@ -27,6 +34,7 @@ pub enum CollisionType {
 pub struct CollisionCreateInfo {
     pub _collision_type: CollisionType,
     pub _location: Vector3<f32>,
+    pub _rotation: Vector3<f32>,
     pub _extents: Vector3<f32>,
     pub _collision_layer: CollisionLayer,
     pub _collision_mask: CollisionMask,
@@ -37,6 +45,7 @@ impl Default for CollisionCreateInfo {
         CollisionCreateInfo {
             _collision_type: CollisionType::NONE,
             _location: Vector3::zeros(),
+            _rotation: Vector3::zeros(),
             _extents: Vector3::new(0.5, 0.5, 0.5),
             _collision_layer: COLLISION_LAYER_DEFAULT,
             _collision_mask: COLLISION_LAYER_ALL,
@@ -67,14 +76,37 @@ impl Default for CollisionData {
 
 impl CollisionData {
     pub fn create_collision(collision_info: &CollisionCreateInfo) -> CollisionData {
-        let pos_min = collision_info._location - collision_info._extents;
-        let pos_max = collision_info._location + collision_info._extents;
+        let local_min = -collision_info._extents;
+        let local_max = collision_info._extents;
+        let local_box = BoundingBox::create_bounding_box(&local_min, &local_max);
+        let local_mat = math::make_srt_transform(
+            &collision_info._location,
+            &collision_info._rotation,
+            &Vector3::new(1.0, 1.0, 1.0),
+        );
+        let mut bbox = BoundingBox::default();
+        bbox.update_oriented_bounding_box(&local_box, &local_mat);
         CollisionData {
             _collision_type: collision_info._collision_type,
-            _bounding_box: BoundingBox::create_bounding_box(&pos_min, &pos_max),
+            _bounding_box: bbox,
             _collision_layer: collision_info._collision_layer,
             _collision_mask: collision_info._collision_mask,
         }
+    }
+
+    pub fn update_from_create_info_with_world(
+        &mut self,
+        collision_info: &CollisionCreateInfo,
+        world_matrix: &nalgebra::Matrix4<f32>,
+    ) {
+        let local_box = BoundingBox::create_bounding_box(&(-collision_info._extents), &collision_info._extents);
+        let local_mat = math::make_srt_transform(
+            &collision_info._location,
+            &collision_info._rotation,
+            &Vector3::new(1.0, 1.0, 1.0),
+        );
+        let combined = world_matrix * local_mat;
+        self._bounding_box.update_oriented_bounding_box(&local_box, &combined);
     }
 
     pub fn get_collision_type(&self) -> CollisionType {
@@ -157,6 +189,8 @@ impl CollisionData {
             CollisionType::BOX => self.collide_box_with_point(point),
             CollisionType::CYLINDER => self.collide_cylinder_with_point(point),
             CollisionType::SPHERE => self.collide_sphere_with_point(point),
+            CollisionType::CAPSULE => self.collide_cylinder_with_point(point),
+            CollisionType::CONVEX_HULL => self.collide_box_with_point(point),
             _ => false,
         }
     }
@@ -170,6 +204,8 @@ impl CollisionData {
             CollisionType::BOX => self.collide_box_with_ray_expanded(origin, dir, expand),
             CollisionType::CYLINDER => self.collide_cylinder_with_ray_expanded(origin, dir, expand),
             CollisionType::SPHERE => self.collide_sphere_with_ray_expanded(origin, dir, expand),
+            CollisionType::CAPSULE => self.collide_cylinder_with_ray_expanded(origin, dir, expand),
+            CollisionType::CONVEX_HULL => self.collide_box_with_ray_expanded(origin, dir, expand),
             CollisionType::NONE => None,
         }
     }
@@ -732,6 +768,7 @@ mod tests {
             _extents: Vector3::new(1.0, 1.0, 1.0),
             _collision_layer: LAYER_WORLD,
             _collision_mask: LAYER_WORLD | LAYER_ENEMY,
+            ..Default::default()
         });
         let trigger_box = CollisionData::create_collision(&CollisionCreateInfo {
             _collision_type: CollisionType::BOX,
@@ -739,6 +776,7 @@ mod tests {
             _extents: Vector3::new(1.0, 1.0, 1.0),
             _collision_layer: LAYER_TRIGGER,
             _collision_mask: LAYER_ENEMY,
+            ..Default::default()
         });
 
         assert!(!world_box.can_collide_with(&trigger_box));
@@ -770,6 +808,7 @@ mod tests {
             _extents: Vector3::new(1.0, 1.0, 1.0),
             _collision_layer: COLLISION_LAYER_CAMERA_ONLY,
             _collision_mask: COLLISION_LAYER_CAMERA_ONLY,
+            ..Default::default()
         });
         let rot_y = Matrix4::new_rotation(Vector3::new(0.0, std::f32::consts::FRAC_PI_4, 0.0));
         let local_box = BoundingBox::create_bounding_box(&Vector3::new(-1.0, -1.0, -1.0), &Vector3::new(1.0, 1.0, 1.0));

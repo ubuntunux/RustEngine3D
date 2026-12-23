@@ -35,11 +35,7 @@ fn build_alpha_lut(gamma: f32, contrast: f32) -> [u8; 256] {
             255
         } else {
             let x = i as f32 / 255.0;
-            let g = if (gamma - 1.0).abs() > 1e-4 {
-                x.powf(gamma)
-            } else {
-                x
-            };
+            let g = if (gamma - 1.0).abs() > 1e-4 { x.powf(gamma) } else { x };
             let v = if contrast > 0.0 {
                 let sm = g * g * (3.0 - 2.0 * g);
                 g * (1.0 - contrast) + sm * contrast
@@ -402,7 +398,11 @@ impl DynamicFontAtlas {
 
         self._scratch_image.clear();
         let ss: i32 = if self._supersample_embolden {
-            if size_f <= THIN_FONT_SUPERSAMPLE_4X_MAX_PX { 4 } else { 2 }
+            if size_f <= THIN_FONT_SUPERSAMPLE_4X_MAX_PX {
+                4
+            } else {
+                2
+            }
         } else {
             1
         };
@@ -489,7 +489,13 @@ impl DynamicFontAtlas {
             let gh = (dst_y_max - dst_y_min).max(1) as u32;
             let p_left = dst_left as f32;
             let p_top = (-dst_y_min) as f32;
-            (gw, gh, p_left, p_top, Some((dil, dil_w, dil_h, dil_left_ss, dil_y_min_ss, dst_left, dst_y_min)))
+            (
+                gw,
+                gh,
+                p_left,
+                p_top,
+                Some((dil, dil_w, dil_h, dil_left_ss, dil_y_min_ss, dst_left, dst_y_min)),
+            )
         } else {
             (
                 src_w,
@@ -873,9 +879,21 @@ mod tests {
         };
 
         assert_eq!(baseline._alpha_lut[128], 128);
-        assert!(enhanced._alpha_lut[25] < 25, "faint halo should be suppressed: {}", enhanced._alpha_lut[25]);
-        assert!(enhanced._alpha_lut[128] > 128, "midpoint should remain solid: {}", enhanced._alpha_lut[128]);
-        assert!(enhanced._alpha_lut[204] > 204, "stroke core should be punchy: {}", enhanced._alpha_lut[204]);
+        assert!(
+            enhanced._alpha_lut[25] < 25,
+            "faint halo should be suppressed: {}",
+            enhanced._alpha_lut[25]
+        );
+        assert!(
+            enhanced._alpha_lut[128] > 128,
+            "midpoint should remain solid: {}",
+            enhanced._alpha_lut[128]
+        );
+        assert!(
+            enhanced._alpha_lut[204] > 204,
+            "stroke core should be punchy: {}",
+            enhanced._alpha_lut[204]
+        );
         let test_chars = [
             '가', '본', '콘', '서', '몬', '워', '톤', '허', '에', '지', '한', '글', 'A', 'g', '8',
         ];
@@ -890,8 +908,7 @@ mod tests {
                 let m = enhanced.get_or_create_glyph_at_size(ch, px).expect("glyph must exist");
                 let bm = baseline.get_or_create_glyph_at_size(ch, px).expect("baseline glyph must exist");
                 assert!(
-                    m._pixel_width <= bm._pixel_width * 1.25 + 2.0
-                        && m._pixel_height <= bm._pixel_height * 1.25 + 2.0,
+                    m._pixel_width <= bm._pixel_width * 1.25 + 2.0 && m._pixel_height <= bm._pixel_height * 1.25 + 2.0,
                     "glyph '{ch}' at {px}px expanded too much: enh=({}, {}), base=({}, {})",
                     m._pixel_width,
                     m._pixel_height,

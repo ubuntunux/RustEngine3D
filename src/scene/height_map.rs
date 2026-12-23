@@ -169,6 +169,21 @@ impl HeightMapData {
         &self._bounding_box
     }
 
+    pub fn get_lod_count(&self) -> usize {
+        self._height_map_data.len()
+    }
+
+    pub fn get_lod_dimensions(&self, lod: usize) -> (i32, i32) {
+        if lod >= self._width.len() || lod >= self._height.len() {
+            return (0, 0);
+        }
+        (self._width[lod], self._height[lod])
+    }
+
+    pub fn get_lod_heights(&self, lod: usize) -> Option<&[f32]> {
+        self._height_map_data.get(lod).map(|v| v.as_slice())
+    }
+
     pub fn initialize_height_map_data(
         &mut self,
         bounding_box: &BoundingBox,

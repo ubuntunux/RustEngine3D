@@ -102,6 +102,7 @@ pub struct RenderObjectData<'a> {
     pub _model_data: RcRefCell<ModelData<'a>>,
     pub _push_constant_data_list_group: Vec<Vec<PipelinePushConstantData>>,
     pub _collision: CollisionData,
+    pub _compound_collisions: Vec<CollisionData>,
     pub _entity_id: EntityId,
     pub _bounding_box: BoundingBox,
     pub _geometry_bound_boxes: Vec<BoundingBox>,
@@ -188,6 +189,11 @@ impl<'a> RenderObjectData<'a> {
             _model_data: model_data.clone(),
             _mesh_data: mesh_data.clone(),
             _collision: model_data_ref._collision.clone(),
+            _compound_collisions: model_data_ref
+                ._compound_collisions
+                .iter()
+                .map(CollisionData::create_collision)
+                .collect(),
             _bounding_box: mesh_data.borrow()._bound_box.clone(),
             _geometry_bound_boxes: geometry_bound_boxes,
             _local_transform: model_data_ref._local_transform.clone(),
@@ -417,6 +423,7 @@ impl<'a> RenderObjectData<'a> {
                 let model_collision_box = self._model_data.borrow()._collision._bounding_box.clone();
                 self._collision._bounding_box.update_oriented_bounding_box(&model_collision_box, &matrix);
             }
+            self.sync_compound_collisions_with_world(&matrix);
 
             if self._mesh_data.borrow().has_animation_data() && self._animation_play_infos.is_empty() {
                 self.initialize_animation_play_info();
@@ -485,6 +492,28 @@ impl<'a> RenderObjectData<'a> {
 
     pub fn get_collision_type(&self) -> CollisionType {
         self._collision._collision_type
+    }
+
+    pub fn get_compound_collisions(&self) -> &[CollisionData] {
+        &self._compound_collisions
+    }
+
+    pub fn sync_compound_collisions_with_world(&mut self, world_matrix: &Matrix4<f32>) {
+        let model_ref = self._model_data.borrow();
+        if model_ref._compound_collisions.is_empty() {
+            self._compound_collisions.clear();
+            return;
+        }
+        if self._compound_collisions.len() != model_ref._compound_collisions.len() {
+            self._compound_collisions = model_ref
+                ._compound_collisions
+                .iter()
+                .map(crate::scene::collision::CollisionData::create_collision)
+                .collect();
+        }
+        for (dst, info) in self._compound_collisions.iter_mut().zip(model_ref._compound_collisions.iter()) {
+            dst.update_from_create_info_with_world(info, world_matrix);
+        }
     }
 
     pub fn set_collision_type(&mut self, collision_type: CollisionType) {
@@ -890,6 +919,33 @@ impl<'a> RenderObjectData<'a> {
         &self._animation_buffer.as_ref().unwrap()._animation_buffer
     }
 
+    pub fn get_bone_model_transforms(&self) -> Option<&[Matrix4<f32>]> {
+        let buf = self._animation_buffer.as_ref()?;
+        if buf._bone_model_transforms.is_empty() {
+            None
+        } else {
+            Some(buf._bone_model_transforms.as_slice())
+        }
+    }
+
+    pub fn get_effective_skeleton(&self) -> Option<*const crate::scene::animation::SkeletonData> {
+        let base = self._animation_play_infos.get(AnimationLayer::BaseLayer as usize)?;
+        if !base._target_skeleton.is_null() {
+            return Some(base._target_skeleton);
+        }
+        if let Some(anim_mesh_rc) = base._animation_mesh.as_ref() {
+            let mesh = anim_mesh_rc.borrow();
+            if let Some(anim) = mesh._animation_data_list.get(base._animation_index)
+                && !anim._skeleton.is_null()
+            {
+                return Some(anim._skeleton);
+            }
+        }
+        let mesh = self._mesh_data.borrow();
+        let skel = mesh._skeleton_data_list.first()?;
+        Some(skel as *const crate::scene::animation::SkeletonData)
+    }
+
     pub fn set_bone_aim_overrides(&mut self, overrides: Vec<BoneAimOverride>) {
         self._bone_aim_overrides = overrides;
     }
@@ -973,6 +1029,7 @@ impl<'a> RenderObjectData<'a> {
                     ._bounding_box
                     .update_oriented_bounding_box(&self._model_data.borrow()._collision._bounding_box, &matrix);
             }
+            self.sync_compound_collisions_with_world(&matrix);
 
             for (_socket_name, socket) in self._sockets.iter() {
                 let socket_cell: &RcRefCell<Socket> = socket;
@@ -1120,6 +1177,7 @@ mod tests {
             _is_render_shadow: true,
             _material_instance_data_list: Vec::new(),
             _collision: CollisionData::default(),
+            _compound_collisions: Vec::new(),
             _socket_data_map: HashMap::new(),
         });
 
@@ -1194,6 +1252,7 @@ mod tests {
             _is_render_shadow: true,
             _material_instance_data_list: Vec::new(),
             _collision: CollisionData::default(),
+            _compound_collisions: Vec::new(),
             _socket_data_map: HashMap::new(),
         });
         let (mut obj, _) = RenderObjectData::create_render_object_data(

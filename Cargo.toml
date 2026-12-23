@@ -34,6 +34,7 @@ xml-rs = "1.0"
 uuid = { version = "1.29", features = ["v4", "v7", "fast-rng", "serde"] }
 swash = "0.2"
 rayon = "1.10"
+rapier3d = "0.36"
 rusty_dds = { version = "0.11.6", default-features = false, features = ["encode", "simd"] }
 
 [lib]

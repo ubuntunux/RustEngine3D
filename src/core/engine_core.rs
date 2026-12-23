@@ -23,6 +23,7 @@ use crate::core::engine_service_locator;
 use crate::core::engine_service_locator::get_scene_manager_mut;
 use crate::core::input::{self, ButtonState};
 use crate::effect::effect_manager::EffectManager;
+use crate::physics::PhysicsWorld;
 use crate::renderer::renderer_context::RendererContext;
 use crate::renderer::renderer_data::RenderOption;
 use crate::resource::resource::{CallbackLoadRenderPassCreateInfo, EngineResources, MinimalStartupConfig};
@@ -461,6 +462,7 @@ pub struct EngineCore<'a> {
     pub _audio_manager: Box<AudioManager>,
     pub _effect_manager: Box<EffectManager<'a>>,
     pub _debug_line_manager: Box<DebugLineManager>,
+    pub _physics_world: Box<PhysicsWorld>,
     pub _font_manager: Box<FontManager>,
     pub _renderer_context: Box<RendererContext<'a>>,
     pub _ui_manager: Box<UIManager<'a>>,
@@ -745,6 +747,7 @@ impl<'a> EngineCore<'a> {
             step_timer.elapsed().as_secs_f64() * 1000.0
         );
         let debug_line_manager = DebugLineManager::create_debug_line_manager();
+        let physics_world = Box::new(PhysicsWorld::create_physics_world());
         let font_manager = FontManager::create_font_manager();
         let ui_manager = UIManager::create_ui_manager();
         let step_timer = std::time::Instant::now();
@@ -774,6 +777,7 @@ impl<'a> EngineCore<'a> {
             _joystick_input_data: joystick_input_data,
             _audio_manager: audio_manager,
             _debug_line_manager: debug_line_manager,
+            _physics_world: physics_world,
             _font_manager: font_manager,
             _ui_manager: ui_manager,
             _renderer_context: renderer_context,
