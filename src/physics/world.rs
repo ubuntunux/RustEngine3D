@@ -20,8 +20,8 @@ use crate::physics::coord::{
 };
 use crate::physics::debug_draw::draw_physics_world_wireframes;
 use crate::physics::ragdoll::{
-    BoneCapsuleSpec, RagdollHitboxProfile, RagdollPoseSnapshot, build_bone_override_from_capsule_pose,
-    compute_capsule_world_pose_lh,
+    BoneCapsuleSpec, BoneInitialVelocity, RagdollHitboxProfile, RagdollImpulseParams, RagdollPoseSnapshot,
+    build_bone_override_from_capsule_pose, compute_capsule_scale_ratio, compute_capsule_world_pose_lh,
 };
 use crate::scene::animation::SkeletonData;
 use crate::scene::bounding_box::BoundingBox;
@@ -58,10 +58,40 @@ const RAGDOLL_UNDERWATER_GRAVITY_SCALE: f32 = 0.15;
 const RAGDOLL_UNDERWATER_DAMPING: f32 = 4.0;
 const RAGDOLL_SETTLE_TIME_SEC: f32 = 0.4;
 const RAGDOLL_MAX_ACTIVE_TIME_SEC: f32 = 2.5;
+const RAGDOLL_EXTENDED_MAX_ACTIVE_TIME_SEC: f32 = 4.5;
+const RAGDOLL_FALLING_EXTENSION_MIN_VY: f32 = -2.5;
+const RAGDOLL_DEFAULT_RESTITUTION: f32 = 0.12;
+const RAGDOLL_DEFAULT_FRICTION: f32 = 0.95;
+const RAGDOLL_DEFAULT_LINEAR_DAMPING: f32 = 0.55;
+const RAGDOLL_DEFAULT_ANGULAR_DAMPING: f32 = 1.0;
+const RAGDOLL_COM_TORQUE_SCALE: f32 = 0.22;
+const RAGDOLL_MAX_COM_OMEGA: f32 = 6.0;
+const RAGDOLL_MAX_WHIPLASH_DELTA_V: f32 = 3.5;
+const RAGDOLL_MASS_SCALE_MIN: f32 = 0.12;
+const RAGDOLL_MASS_SCALE_MAX: f32 = 1.50;
+const RAGDOLL_FLOOR_CLAMP_RADIUS_RATIO: f32 = 0.4;
+const RAGDOLL_HIGH_FALL_BOUNCE_THRESHOLD: f32 = -3.0;
+const RAGDOLL_HIGH_FALL_CLAMP_BOUNCE: f32 = 0.25;
+
+#[inline]
+fn clamp_rh_vec3_magnitude(v: Vec3, max_mag: f32) -> Vec3 {
+    if !v.is_finite() {
+        return Vec3::ZERO;
+    }
+    let len_sq = v.length_squared();
+    let max_sq = max_mag * max_mag;
+    if len_sq > max_sq && len_sq > 1e-12 {
+        v * (max_mag / len_sq.sqrt())
+    } else {
+        v
+    }
+}
 
 pub struct RagdollBoneBody {
     pub _spec: BoneCapsuleSpec,
     pub _bone_scale: Vector3<f32>,
+    pub _scaled_half_length: f32,
+    pub _scaled_radius: f32,
     pub _body_handle: RigidBodyHandle,
     pub _collider_handle: ColliderHandle,
 }
@@ -456,7 +486,7 @@ impl PhysicsWorld {
             if !is_finite_vec3(&cap_pos_lh) {
                 continue;
             }
-            let r_pad = bone._spec._half_length + bone._spec._radius;
+            let r_pad = bone._scaled_half_length + bone._scaled_radius;
             bounds_min = bounds_min.inf(&(cap_pos_lh - Vector3::new(r_pad, r_pad, r_pad)));
             bounds_max = bounds_max.sup(&(cap_pos_lh + Vector3::new(r_pad, r_pad, r_pad)));
 
@@ -499,6 +529,33 @@ impl PhysicsWorld {
         initial_impulse_lh: &Vector3<f32>,
         is_underwater: bool,
     ) -> Option<u64> {
+        let empty_vels: HashMap<String, BoneInitialVelocity> = HashMap::new();
+        let params = RagdollImpulseParams {
+            _hit_bone_name: hit_bone_name.map(str::to_string),
+            _impact_delta_v_lh: *initial_impulse_lh,
+            ..Default::default()
+        };
+        self.spawn_ragdoll_with_kinematics(
+            object_world_transform,
+            skeleton,
+            bone_model_transforms,
+            profile,
+            &empty_vels,
+            &params,
+            is_underwater,
+        )
+    }
+
+    pub fn spawn_ragdoll_with_kinematics(
+        &mut self,
+        object_world_transform: &nalgebra::Matrix4<f32>,
+        skeleton: &SkeletonData,
+        bone_model_transforms: &[nalgebra::Matrix4<f32>],
+        profile: &RagdollHitboxProfile,
+        per_bone_velocities: &HashMap<String, BoneInitialVelocity>,
+        impulse_params: &RagdollImpulseParams,
+        is_underwater: bool,
+    ) -> Option<u64> {
         if !profile._enabled || profile._capsules.is_empty() {
             return None;
         }
@@ -526,7 +583,13 @@ impl PhysicsWorld {
                 RAGDOLL_UNDERWATER_GRAVITY_SCALE,
             )
         } else {
-            (0.35, 0.7, 1.0)
+            (RAGDOLL_DEFAULT_LINEAR_DAMPING, RAGDOLL_DEFAULT_ANGULAR_DAMPING, 1.0)
+        };
+        let restitution = impulse_params._restitution_override.unwrap_or(RAGDOLL_DEFAULT_RESTITUTION).clamp(0.0, 0.75);
+        let lift_lh = if is_finite_vec3(&impulse_params._lift_offset_lh) {
+            impulse_params._lift_offset_lh
+        } else {
+            Vector3::zeros()
         };
 
         for spec in &profile._capsules {
@@ -537,11 +600,13 @@ impl PhysicsWorld {
                 continue;
             };
             let bone_world = object_world_transform * bone_model;
-            let (bone_pos_lh, _bone_rot_lh, bone_scale) = decompose_lh_matrix(&bone_world);
-            if !is_finite_vec3(&bone_pos_lh) {
+            let (raw_bone_pos_lh, _bone_rot_lh, bone_scale) = decompose_lh_matrix(&bone_world);
+            if !is_finite_vec3(&raw_bone_pos_lh) {
                 continue;
             }
-            let (cap_pos_lh, cap_rot_lh) = compute_capsule_world_pose_lh(object_world_transform, bone_model, spec);
+            let bone_pos_lh = raw_bone_pos_lh + lift_lh;
+            let (raw_cap_pos_lh, cap_rot_lh) = compute_capsule_world_pose_lh(object_world_transform, bone_model, spec);
+            let cap_pos_lh = raw_cap_pos_lh + lift_lh;
             let pose_rh = lh_to_rh_pose(&cap_pos_lh, &cap_rot_lh);
 
             let rb = RigidBodyBuilder::dynamic()
@@ -552,10 +617,13 @@ impl PhysicsWorld {
                 .build();
             let rb_handle = self._rigid_body_set.insert(rb);
 
-            let col = ColliderBuilder::capsule_y(spec._half_length.max(0.03), spec._radius.max(0.05))
-                .mass(spec._mass.max(1.0))
-                .friction(0.75)
-                .restitution(0.15)
+            let scale_ratio = compute_capsule_scale_ratio(&bone_scale, spec._rest_scale);
+            let scaled_half_len = (spec._half_length * scale_ratio).max(0.03);
+            let scaled_radius = (spec._radius * scale_ratio).max(0.04);
+            let col = ColliderBuilder::capsule_y(scaled_half_len, scaled_radius)
+                .mass(spec._mass.max(0.5))
+                .friction(RAGDOLL_DEFAULT_FRICTION)
+                .restitution(restitution)
                 .collision_groups(make_interaction_groups(
                     COLLISION_LAYER_RAGDOLL,
                     COLLISION_LAYER_DEFAULT | COLLISION_LAYER_PROJECTILE,
@@ -569,6 +637,8 @@ impl PhysicsWorld {
             bone_bodies.push(RagdollBoneBody {
                 _spec: spec.clone(),
                 _bone_scale: bone_scale,
+                _scaled_half_length: scaled_half_len,
+                _scaled_radius: scaled_radius,
                 _body_handle: rb_handle,
                 _collider_handle: col_handle,
             });
@@ -617,25 +687,99 @@ impl PhysicsWorld {
             joints.push(jh);
         }
 
-        // Uniform base velocity across all bodies prevents Frame-1 joint tear; modest extra kick on hit bone.
-        let clamped_vel_lh = clamp_vec3_magnitude(*initial_impulse_lh, MAX_RAGDOLL_LINEAR_SPEED);
-        let vel_rh = lh_to_rh_polar(&clamped_vel_lh);
-        let hit_body_idx = hit_bone_name
-            .and_then(|n| name_to_body_idx.get(n).copied())
-            .or_else(|| name_to_body_idx.get(&profile._root_bone_name).copied())
-            .unwrap_or(0);
+        // Compute ragdoll center of mass and scalar rotational inertia in RH coordinates.
+        let mut total_mass = 0.0_f32;
+        let mut weighted_pos_rh = Vec3::ZERO;
+        for bone in &bone_bodies {
+            let m = bone._spec._mass.max(1.0);
+            let p = self._rigid_body_set[bone._body_handle].translation();
+            total_mass += m;
+            weighted_pos_rh += p * m;
+        }
+        let total_mass = total_mass.max(1.0);
+        let com_rh = weighted_pos_rh / total_mass;
 
-        for (idx, bone) in bone_bodies.iter().enumerate() {
+        let mut i_com = 0.0_f32;
+        for bone in &bone_bodies {
+            let m = bone._spec._mass.max(1.0);
+            let p = self._rigid_body_set[bone._body_handle].translation();
+            let r_sq = (p - com_rh).length_squared();
+            let rad = bone._scaled_radius.max(0.04);
+            let hlen = bone._scaled_half_length.max(0.03);
+            i_com += m * (r_sq + 0.25 * rad * rad + (1.0 / 3.0) * hlen * hlen);
+        }
+        let i_com = i_com.max(1.0);
+
+        let matched_hit_idx = impulse_params._hit_bone_name.as_deref().and_then(|n| name_to_body_idx.get(n).copied());
+        let hit_body_idx =
+            matched_hit_idx.or_else(|| name_to_body_idx.get(&profile._root_bone_name).copied()).unwrap_or(0);
+
+        let hit_point_rh = if let Some(pt_lh) = impulse_params._hit_world_point_lh
+            && is_finite_vec3(&pt_lh)
+        {
+            lh_to_rh_polar(&(pt_lh + lift_lh))
+        } else if let Some(idx) = matched_hit_idx {
+            self._rigid_body_set[bone_bodies[idx]._body_handle].translation()
+        } else {
+            com_rh
+        };
+
+        let mass_scale = if impulse_params._mass_response_exponent > 0.0 && impulse_params._reference_mass_kg > 0.0 {
+            (impulse_params._reference_mass_kg / total_mass)
+                .powf(impulse_params._mass_response_exponent)
+                .clamp(RAGDOLL_MASS_SCALE_MIN, RAGDOLL_MASS_SCALE_MAX)
+        } else {
+            1.0
+        };
+        let impact_dv_lh =
+            clamp_vec3_magnitude(impulse_params._impact_delta_v_lh * mass_scale, MAX_RAGDOLL_LINEAR_SPEED);
+        let impact_dv_rh = lh_to_rh_polar(&impact_dv_lh);
+        let lever_rh = hit_point_rh - com_rh;
+        let total_j_rh = impact_dv_rh * total_mass;
+        let omega_from_hit_rh = lever_rh.cross(total_j_rh) * (RAGDOLL_COM_TORQUE_SCALE / i_com);
+        let omega_extra_rh = if is_finite_vec3(&impulse_params._extra_com_angvel_lh) {
+            lh_to_rh_axial(&impulse_params._extra_com_angvel_lh)
+        } else {
+            Vec3::ZERO
+        };
+        let omega_com_rh = clamp_rh_vec3_magnitude(omega_from_hit_rh + omega_extra_rh, RAGDOLL_MAX_COM_OMEGA);
+
+        let whiplash_ratio = impulse_params._whiplash_ratio.clamp(0.0, 0.5);
+        let base_impact_rh = impact_dv_rh * (1.0 - whiplash_ratio * 0.25);
+
+        for bone in &bone_bodies {
             if let Some(rb) = self._rigid_body_set.get_mut(bone._body_handle) {
-                let scale = if idx == hit_body_idx { 1.0 } else { 0.85 };
-                rb.set_linvel(vel_rh * scale, true);
+                let bone_pos_rh = rb.translation();
+                let r_i_rh = bone_pos_rh - com_rh;
+                let inherited = per_bone_velocities.get(&bone._spec._bone_name).copied().unwrap_or_default();
+                let inherited_lin_rh =
+                    lh_to_rh_polar(&clamp_vec3_magnitude(inherited._linvel_lh, MAX_RAGDOLL_LINEAR_SPEED));
+                let inherited_ang_rh =
+                    lh_to_rh_axial(&clamp_vec3_magnitude(inherited._angvel_lh, MAX_RAGDOLL_ANGULAR_SPEED));
+
+                let v_rh = clamp_rh_vec3_magnitude(
+                    inherited_lin_rh + base_impact_rh + omega_com_rh.cross(r_i_rh),
+                    MAX_RAGDOLL_LINEAR_SPEED,
+                );
+                let w_rh = clamp_rh_vec3_magnitude(inherited_ang_rh + omega_com_rh, MAX_RAGDOLL_ANGULAR_SPEED);
+                rb.set_linvel(v_rh, true);
+                rb.set_angvel(w_rh, true);
             }
         }
-        if let Some(hit_bone) = bone_bodies.get(hit_body_idx)
+
+        // Local whiplash kick on the struck bone without tearing parent-child joints.
+        if whiplash_ratio > 0.0
+            && impact_dv_rh.length_squared() > 1e-4
+            && let Some(hit_bone) = bone_bodies.get(hit_body_idx)
             && let Some(rb) = self._rigid_body_set.get_mut(hit_bone._body_handle)
         {
-            let spin_lh = Vector3::new(clamped_vel_lh.z * 0.18, 0.4, -clamped_vel_lh.x * 0.18);
-            rb.set_angvel(lh_to_rh_axial(&clamp_vec3_magnitude(spin_lh, 6.0)), true);
+            let hit_mass = hit_bone._spec._mass.max(1.0);
+            let whiplash_dv_rh = clamp_rh_vec3_magnitude(impact_dv_rh * whiplash_ratio, RAGDOLL_MAX_WHIPLASH_DELTA_V);
+            rb.apply_impulse_at_point(whiplash_dv_rh * hit_mass, hit_point_rh, true);
+            let clamped_lin = clamp_rh_vec3_magnitude(rb.linvel(), MAX_RAGDOLL_LINEAR_SPEED);
+            let clamped_ang = clamp_rh_vec3_magnitude(rb.angvel(), MAX_RAGDOLL_ANGULAR_SPEED);
+            rb.set_linvel(clamped_lin, true);
+            rb.set_angvel(clamped_ang, true);
         }
 
         self._ragdolls.insert(
@@ -1079,12 +1223,15 @@ impl PhysicsWorld {
             ragdoll._elapsed_sec += dt;
             let mut max_lin = 0.0_f32;
             let mut max_ang = 0.0_f32;
+            let mut min_lin_y = 0.0_f32;
+            let mut min_ground_clearance = f32::MAX;
+            let mut max_floor_lift = 0.0_f32;
 
             for bone in &ragdoll._bones {
                 let Some(rb) = self._rigid_body_set.get_mut(bone._body_handle) else {
                     continue;
                 };
-                let mut pos_lh = rh_to_lh_polar(rb.translation());
+                let pos_lh = rh_to_lh_polar(rb.translation());
                 let mut lin_lh = rh_to_lh_polar(rb.linvel());
                 let mut ang_lh = rh_to_lh_axial(rb.angvel());
                 if !is_finite_vec3(&pos_lh) || !is_finite_vec3(&lin_lh) || !is_finite_vec3(&ang_lh) {
@@ -1110,12 +1257,18 @@ impl PhysicsWorld {
                     && is_finite_vec3(&pos_lh)
                 {
                     let ground_y = hm.get_height_bilinear(&pos_lh, 0);
-                    let emergency_y = ground_y - 0.05;
+                    min_ground_clearance = min_ground_clearance.min(pos_lh.y - ground_y);
+                    let eff_radius = bone._scaled_radius.max(0.05);
+                    let emergency_y = ground_y + eff_radius * RAGDOLL_FLOOR_CLAMP_RADIUS_RATIO;
                     if pos_lh.y < emergency_y {
-                        pos_lh.y = ground_y + bone._spec._radius.max(0.08);
-                        rb.set_translation(lh_to_rh_polar(&pos_lh), false);
+                        let lift_needed = (ground_y + eff_radius) - pos_lh.y;
+                        max_floor_lift = max_floor_lift.max(lift_needed);
                         if lin_lh.y < 0.0 {
-                            lin_lh.y = 0.0;
+                            lin_lh.y = if lin_lh.y < RAGDOLL_HIGH_FALL_BOUNCE_THRESHOLD {
+                                -lin_lh.y * RAGDOLL_HIGH_FALL_CLAMP_BOUNCE
+                            } else {
+                                0.0
+                            };
                             rb.set_linvel(lh_to_rh_polar(&lin_lh), false);
                         }
                     }
@@ -1123,6 +1276,17 @@ impl PhysicsWorld {
 
                 max_lin = max_lin.max(lin_lh.magnitude());
                 max_ang = max_ang.max(ang_lh.magnitude());
+                min_lin_y = min_lin_y.min(lin_lh.y);
+            }
+
+            // Lift the entire articulated ragdoll uniformly on emergency floor rescue so joints never tear.
+            if max_floor_lift > 0.0 {
+                let lift_rh = Vec3::new(0.0, max_floor_lift, 0.0);
+                for bone in &ragdoll._bones {
+                    if let Some(rb) = self._rigid_body_set.get_mut(bone._body_handle) {
+                        rb.set_translation(rb.translation() + lift_rh, false);
+                    }
+                }
             }
 
             if max_lin < 0.25 && max_ang < 0.4 {
@@ -1130,9 +1294,15 @@ impl PhysicsWorld {
             } else {
                 ragdoll._low_speed_timer_sec = 0.0;
             }
-            if ragdoll._low_speed_timer_sec >= RAGDOLL_SETTLE_TIME_SEC
-                || ragdoll._elapsed_sec >= RAGDOLL_MAX_ACTIVE_TIME_SEC
-            {
+            let is_airborne_cliff_fall = min_lin_y < RAGDOLL_FALLING_EXTENSION_MIN_VY
+                && min_ground_clearance.is_finite()
+                && min_ground_clearance > 0.5;
+            let max_active_sec = if is_airborne_cliff_fall {
+                RAGDOLL_EXTENDED_MAX_ACTIVE_TIME_SEC
+            } else {
+                RAGDOLL_MAX_ACTIVE_TIME_SEC
+            };
+            if ragdoll._low_speed_timer_sec >= RAGDOLL_SETTLE_TIME_SEC || ragdoll._elapsed_sec >= max_active_sec {
                 to_freeze.push(ragdoll_id);
             }
         }
@@ -1552,9 +1722,9 @@ mod tests {
         assert!(profile._enabled);
 
         let mut hm = HeightMapData::default();
-        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-20.0, -2.0, -20.0), &Vector3::new(20.0, 10.0, 20.0));
-        let raw = vec![(0.0 - (-2.0)) / 12.0; 16 * 16]; // flat ground at Y = 0
-        hm.initialize_height_map_data(&bbox, 16, 16, &Vec::new(), &raw, -5.0);
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-40.0, -2.0, -40.0), &Vector3::new(40.0, 10.0, 40.0));
+        let raw = vec![(0.0 - (-2.0)) / 12.0; 32 * 32]; // flat ground at Y = 0
+        hm.initialize_height_map_data(&bbox, 32, 32, &Vec::new(), &raw, -5.0);
 
         let mut world = PhysicsWorld::create_physics_world();
         world.sync_height_map(&hm);
@@ -1735,6 +1905,294 @@ mod tests {
             state._linear_velocity.z < 0.0,
             "deflected item must stay moving backward along -Z, got {:?}",
             state._linear_velocity
+        );
+    }
+
+    fn build_mock_humanoid_for_ragdoll_test() -> (SkeletonData, Vec<nalgebra::Matrix4<f32>>, RagdollHitboxProfile) {
+        use crate::physics::ragdoll::build_ragdoll_hitbox_profile;
+        use crate::scene::animation::{SkeletonDataCreateInfo, SkeletonHierarchyTree};
+
+        let names = vec![
+            "mixamorig:Hips".to_string(),
+            "mixamorig:Spine2".to_string(),
+            "mixamorig:Head".to_string(),
+            "mixamorig:LeftUpLeg".to_string(),
+            "mixamorig:LeftLeg".to_string(),
+            "mixamorig:RightUpLeg".to_string(),
+            "mixamorig:RightLeg".to_string(),
+        ];
+        let positions = [
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 1.4, 0.0),
+            Vector3::new(0.0, 1.75, 0.0),
+            Vector3::new(-0.18, 0.95, 0.0),
+            Vector3::new(-0.18, 0.45, 0.0),
+            Vector3::new(0.18, 0.95, 0.0),
+            Vector3::new(0.18, 0.45, 0.0),
+        ];
+        let inv_binds: Vec<nalgebra::Matrix4<f32>> =
+            positions.iter().map(|p| nalgebra::Matrix4::new_translation(&(-p))).collect();
+        let rest_models: Vec<nalgebra::Matrix4<f32>> =
+            positions.iter().map(nalgebra::Matrix4::new_translation).collect();
+        let make_leaf = |k: &str| (k.to_string(), SkeletonHierarchyTree::default());
+        let l_upleg = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("mixamorig:LeftLeg")]),
+        };
+        let r_upleg = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("mixamorig:RightLeg")]),
+        };
+        let spine2 = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("mixamorig:Head")]),
+        };
+        let hips = SkeletonHierarchyTree {
+            _children: HashMap::from([
+                ("mixamorig:Spine2".to_string(), spine2),
+                ("mixamorig:LeftUpLeg".to_string(), l_upleg),
+                ("mixamorig:RightUpLeg".to_string(), r_upleg),
+            ]),
+        };
+        let skel = SkeletonData::create_skeleton_data(
+            0,
+            &SkeletonDataCreateInfo {
+                _name: "mock".to_string(),
+                _transform: nalgebra::Matrix4::identity(),
+                _hierarchy: SkeletonHierarchyTree {
+                    _children: HashMap::from([("mixamorig:Hips".to_string(), hips)]),
+                },
+                _bone_names: names,
+                _inv_bind_matrices: inv_binds,
+            },
+        );
+        let profile = build_ragdoll_hitbox_profile(&skel, "characters/aru");
+        (skel, rest_models, profile)
+    }
+
+    #[test]
+    fn test_ragdoll_head_vs_leg_hit_produces_opposite_com_pitch_torque() {
+        let (skel, rest_models, profile) = build_mock_humanoid_for_ragdoll_test();
+        let world_tf = nalgebra::Matrix4::new_translation(&Vector3::new(0.0, 3.0, 0.0));
+        let empty_vels: HashMap<String, BoneInitialVelocity> = HashMap::new();
+
+        // Head hit pushing along +Z -> head moves faster +Z than legs (backward pitch)
+        let mut world_head = PhysicsWorld::create_physics_world();
+        let head_params = RagdollImpulseParams {
+            _hit_bone_name: Some("mixamorig:Head".to_string()),
+            _hit_world_point_lh: Some(Vector3::new(0.0, 4.85, 0.0)),
+            _impact_delta_v_lh: Vector3::new(0.0, 0.0, 8.0),
+            ..Default::default()
+        };
+        let rid_head = world_head
+            .spawn_ragdoll_with_kinematics(
+                &world_tf,
+                &skel,
+                &rest_models,
+                &profile,
+                &empty_vels,
+                &head_params,
+                false,
+            )
+            .expect("head ragdoll");
+        let head_rag = &world_head._ragdolls[&rid_head];
+        let head_vel_z_on_head_hit = head_rag
+            ._bones
+            .iter()
+            .find(|b| b._spec._bone_name == "mixamorig:Head")
+            .map(|b| rh_to_lh_polar(world_head._rigid_body_set[b._body_handle].linvel()).z)
+            .expect("head bone");
+        let leg_vel_z_on_head_hit = head_rag
+            ._bones
+            .iter()
+            .find(|b| b._spec._bone_name == "mixamorig:LeftLeg")
+            .map(|b| rh_to_lh_polar(world_head._rigid_body_set[b._body_handle].linvel()).z)
+            .expect("leg bone");
+        assert!(
+            head_vel_z_on_head_hit > leg_vel_z_on_head_hit + 2.0,
+            "head hit must accelerate head more than legs along +Z: head={head_vel_z_on_head_hit:.2}, leg={leg_vel_z_on_head_hit:.2}"
+        );
+
+        // Leg hit pushing along +Z -> legs move faster +Z than head (forward face-plant pitch)
+        let mut world_leg = PhysicsWorld::create_physics_world();
+        let leg_params = RagdollImpulseParams {
+            _hit_bone_name: Some("mixamorig:LeftLeg".to_string()),
+            _hit_world_point_lh: Some(Vector3::new(-0.18, 3.35, 0.0)),
+            _impact_delta_v_lh: Vector3::new(0.0, 0.0, 8.0),
+            ..Default::default()
+        };
+        let rid_leg = world_leg
+            .spawn_ragdoll_with_kinematics(
+                &world_tf,
+                &skel,
+                &rest_models,
+                &profile,
+                &empty_vels,
+                &leg_params,
+                false,
+            )
+            .expect("leg ragdoll");
+        let leg_rag = &world_leg._ragdolls[&rid_leg];
+        let head_vel_z_on_leg_hit = leg_rag
+            ._bones
+            .iter()
+            .find(|b| b._spec._bone_name == "mixamorig:Head")
+            .map(|b| rh_to_lh_polar(world_leg._rigid_body_set[b._body_handle].linvel()).z)
+            .expect("head bone");
+        let leg_vel_z_on_leg_hit = leg_rag
+            ._bones
+            .iter()
+            .find(|b| b._spec._bone_name == "mixamorig:LeftLeg")
+            .map(|b| rh_to_lh_polar(world_leg._rigid_body_set[b._body_handle].linvel()).z)
+            .expect("leg bone");
+        assert!(
+            leg_vel_z_on_leg_hit > head_vel_z_on_leg_hit + 2.0,
+            "leg hit must accelerate legs more than head along +Z: leg={leg_vel_z_on_leg_hit:.2}, head={head_vel_z_on_leg_hit:.2}"
+        );
+
+        // Verify joint integrity stays intact under CoM torque + whiplash
+        for tick in 0..60 {
+            world_head.step(1.0 / 60.0, None, None);
+            if let Some(r) = world_head._ragdolls.get(&rid_head)
+                && !r._is_frozen
+            {
+                for &jh in &r._joints {
+                    if let Some(joint) = world_head._impulse_joint_set.get(jh) {
+                        let p1 = world_head._rigid_body_set[joint.body1()].position();
+                        let p2 = world_head._rigid_body_set[joint.body2()].position();
+                        let sep = (p1.transform_point(joint.data.local_anchor1())
+                            - p2.transform_point(joint.data.local_anchor2()))
+                        .length();
+                        assert!(sep < 0.15, "headshot joint tear at tick {tick}: sep={sep:.4}m");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ragdoll_inherits_running_bone_velocity_plus_lateral_impact() {
+        let (skel, rest_models, profile) = build_mock_humanoid_for_ragdoll_test();
+        let mut world = PhysicsWorld::create_physics_world();
+        let world_tf = nalgebra::Matrix4::new_translation(&Vector3::new(0.0, 2.5, 0.0));
+
+        let mut per_bone_vels: HashMap<String, BoneInitialVelocity> = HashMap::new();
+        for cap in &profile._capsules {
+            per_bone_vels.insert(
+                cap._bone_name.clone(),
+                BoneInitialVelocity {
+                    _linvel_lh: Vector3::new(0.0, 0.0, 6.0),
+                    _angvel_lh: Vector3::zeros(),
+                },
+            );
+        }
+        let params = RagdollImpulseParams {
+            _hit_bone_name: Some("mixamorig:Spine2".to_string()),
+            _impact_delta_v_lh: Vector3::new(7.0, 1.5, 0.0),
+            ..Default::default()
+        };
+        let rid = world
+            .spawn_ragdoll_with_kinematics(&world_tf, &skel, &rest_models, &profile, &per_bone_vels, &params, false)
+            .expect("running ragdoll");
+
+        for tick in 0..45 {
+            world.step(1.0 / 60.0, None, None);
+            if let Some(r) = world._ragdolls.get(&rid)
+                && !r._is_frozen
+            {
+                for &jh in &r._joints {
+                    if let Some(joint) = world._impulse_joint_set.get(jh) {
+                        let p1 = world._rigid_body_set[joint.body1()].position();
+                        let p2 = world._rigid_body_set[joint.body2()].position();
+                        let sep = (p1.transform_point(joint.data.local_anchor1())
+                            - p2.transform_point(joint.data.local_anchor2()))
+                        .length();
+                        assert!(sep < 0.15, "run+hit joint tear at tick {tick}: sep={sep:.4}m");
+                    }
+                }
+            }
+        }
+        let snap = world.sample_ragdoll_pose(rid).expect("ragdoll snapshot");
+        assert!(
+            snap._root_world_pos.x > 2.5 && snap._root_world_pos.z > 2.5,
+            "running +Z and lateral +X impact must combine diagonally, got {:?}",
+            snap._root_world_pos
+        );
+    }
+
+    #[test]
+    fn test_ragdoll_mass_scaling_heavy_vs_light_travel_distance() {
+        let (skel, rest_models, mut light_profile) = build_mock_humanoid_for_ragdoll_test();
+        let mut heavy_profile = light_profile.clone();
+        light_profile.apply_total_mass_kg(70.0);
+        heavy_profile.apply_total_mass_kg(1200.0);
+
+        let world_tf = nalgebra::Matrix4::new_translation(&Vector3::new(0.0, 1.0, 0.0));
+        let empty_vels: HashMap<String, BoneInitialVelocity> = HashMap::new();
+        let params = RagdollImpulseParams {
+            _hit_bone_name: Some("mixamorig:Spine2".to_string()),
+            _impact_delta_v_lh: Vector3::new(0.0, 1.0, 6.5),
+            ..Default::default()
+        };
+
+        let mut hm = HeightMapData::default();
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-40.0, -2.0, -40.0), &Vector3::new(40.0, 10.0, 40.0));
+        let raw = vec![(0.0 - (-2.0)) / 12.0; 32 * 32];
+        hm.initialize_height_map_data(&bbox, 32, 32, &Vec::new(), &raw, -5.0);
+
+        let mut world_light = PhysicsWorld::create_physics_world();
+        world_light.sync_height_map(&hm);
+        let rid_light = world_light
+            .spawn_ragdoll_with_kinematics(
+                &world_tf,
+                &skel,
+                &rest_models,
+                &light_profile,
+                &empty_vels,
+                &params,
+                false,
+            )
+            .expect("light ragdoll");
+
+        let mut world_heavy = PhysicsWorld::create_physics_world();
+        world_heavy.sync_height_map(&hm);
+        let rid_heavy = world_heavy
+            .spawn_ragdoll_with_kinematics(
+                &world_tf,
+                &skel,
+                &rest_models,
+                &heavy_profile,
+                &empty_vels,
+                &params,
+                false,
+            )
+            .expect("heavy ragdoll");
+
+        for tick in 0..120 {
+            world_light.step(1.0 / 60.0, Some(&hm), None);
+            world_heavy.step(1.0 / 60.0, Some(&hm), None);
+            for (label, w, rid) in [("light", &world_light, rid_light), ("heavy", &world_heavy, rid_heavy)] {
+                if let Some(r) = w._ragdolls.get(&rid)
+                    && !r._is_frozen
+                {
+                    for &jh in &r._joints {
+                        if let Some(joint) = w._impulse_joint_set.get(jh) {
+                            let p1 = w._rigid_body_set[joint.body1()].position();
+                            let p2 = w._rigid_body_set[joint.body2()].position();
+                            let sep = (p1.transform_point(joint.data.local_anchor1())
+                                - p2.transform_point(joint.data.local_anchor2()))
+                            .length();
+                            assert!(sep < 0.15, "{label} joint tear on tick {tick}: sep={sep:.4}m");
+                        }
+                    }
+                }
+            }
+        }
+
+        let light_pos = world_light.sample_ragdoll_pose(rid_light).expect("light snap")._root_world_pos;
+        let heavy_pos = world_heavy.sample_ragdoll_pose(rid_heavy).expect("heavy snap")._root_world_pos;
+        let light_dist = (light_pos.x * light_pos.x + light_pos.z * light_pos.z).sqrt();
+        let heavy_dist = (heavy_pos.x * heavy_pos.x + heavy_pos.z * heavy_pos.z).sqrt();
+        assert!(
+            heavy_dist < light_dist * 0.35,
+            "1200kg ragdoll must travel <0.35x of 70kg ragdoll: light={light_dist:.2}m heavy={heavy_dist:.2}m"
         );
     }
 }

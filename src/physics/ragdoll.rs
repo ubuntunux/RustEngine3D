@@ -9,6 +9,10 @@ use crate::scene::animation::{BoneOverrideSpace, BoneTransformOverride, Skeleton
 use crate::utilities::system::ptr_as_ref;
 
 pub const MAX_RAGDOLL_CAPSULES: usize = 12;
+pub const DEFAULT_CHARACTER_REFERENCE_MASS_KG: f32 = 70.0;
+const REFERENCE_CREATURE_DIAG_M: f32 = 3.2;
+const MIN_RAGDOLL_TOTAL_MASS_KG: f32 = 10.0;
+const MAX_RAGDOLL_TOTAL_MASS_KG: f32 = 5000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitZone {
@@ -26,6 +30,7 @@ pub struct BoneCapsuleSpec {
     pub _local_rot: Quaternion<f32>,
     pub _half_length: f32,
     pub _radius: f32,
+    pub _rest_scale: f32,
     pub _mass: f32,
     pub _hit_zone: HitZone,
     pub _swing_limit_rad: f32,
@@ -36,7 +41,25 @@ pub struct BoneCapsuleSpec {
 pub struct RagdollHitboxProfile {
     pub _root_bone_name: String,
     pub _capsules: Vec<BoneCapsuleSpec>,
+    pub _total_mass_kg: f32,
     pub _enabled: bool,
+}
+
+impl RagdollHitboxProfile {
+    /// Scales every bone capsule mass uniformly so the total equals `target_mass_kg`,
+    /// preserving safe parent-child mass ratios for joint stability.
+    pub fn apply_total_mass_kg(&mut self, target_mass_kg: f32) {
+        if self._capsules.is_empty() || !target_mass_kg.is_finite() || target_mass_kg <= 0.0 {
+            return;
+        }
+        let target = target_mass_kg.clamp(MIN_RAGDOLL_TOTAL_MASS_KG, MAX_RAGDOLL_TOTAL_MASS_KG);
+        let current_sum: f32 = self._capsules.iter().map(|c| c._mass.max(0.5)).sum::<f32>().max(1.0);
+        let scale = target / current_sum;
+        for cap in &mut self._capsules {
+            cap._mass = (cap._mass.max(0.5) * scale).max(0.5);
+        }
+        self._total_mass_kg = self._capsules.iter().map(|c| c._mass).sum();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +70,41 @@ pub struct BoneHitResult {
     pub _toi: f32,
     pub _world_hit_point: Vector3<f32>,
     pub _world_hit_normal: Vector3<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoneInitialVelocity {
+    pub _linvel_lh: Vector3<f32>,
+    pub _angvel_lh: Vector3<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RagdollImpulseParams {
+    pub _hit_bone_name: Option<String>,
+    pub _hit_world_point_lh: Option<Vector3<f32>>,
+    pub _impact_delta_v_lh: Vector3<f32>,
+    pub _extra_com_angvel_lh: Vector3<f32>,
+    pub _whiplash_ratio: f32,
+    pub _reference_mass_kg: f32,
+    pub _mass_response_exponent: f32,
+    pub _restitution_override: Option<f32>,
+    pub _lift_offset_lh: Vector3<f32>,
+}
+
+impl Default for RagdollImpulseParams {
+    fn default() -> Self {
+        Self {
+            _hit_bone_name: None,
+            _hit_world_point_lh: None,
+            _impact_delta_v_lh: Vector3::zeros(),
+            _extra_com_angvel_lh: Vector3::zeros(),
+            _whiplash_ratio: 0.25,
+            _reference_mass_kg: DEFAULT_CHARACTER_REFERENCE_MASS_KG,
+            _mass_response_exponent: 0.65,
+            _restitution_override: None,
+            _lift_offset_lh: Vector3::zeros(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,7 +167,8 @@ fn make_capsule_spec_from_segment(
     swing_limit_rad: f32,
     twist_limit_rad: f32,
 ) -> BoneCapsuleSpec {
-    let (bone_pos, bone_rot, _scale) = decompose_lh_matrix(bone_rest_model);
+    let (bone_pos, bone_rot, bone_scale) = decompose_lh_matrix(bone_rest_model);
+    let rest_scale = ((bone_scale.x.abs() + bone_scale.y.abs() + bone_scale.z.abs()) / 3.0).max(1e-4);
     let uq_bone_inv = UnitQuaternion::from_quaternion(bone_rot.normalize()).inverse();
     let seg_vec_model = *seg_end_model - bone_pos;
     let seg_len = seg_vec_model.norm();
@@ -131,6 +190,7 @@ fn make_capsule_spec_from_segment(
         _local_rot: local_rot,
         _half_length: half_len,
         _radius: r,
+        _rest_scale: rest_scale,
         _mass: mass.max(0.5),
         _hit_zone: hit_zone,
         _swing_limit_rad: swing_limit_rad.clamp(0.15, 1.6),
@@ -305,11 +365,15 @@ fn build_humanoid_mixamo_profile(skeleton: &SkeletonData, rest_models: &[Matrix4
         ));
     }
 
-    RagdollHitboxProfile {
+    let mut profile = RagdollHitboxProfile {
         _root_bone_name: "mixamorig:Hips".to_string(),
         _enabled: !capsules.is_empty(),
+        _total_mass_kg: 0.0,
         _capsules: capsules,
-    }
+    };
+    let estimated_mass = (DEFAULT_CHARACTER_REFERENCE_MASS_KG * (h_scale / 0.95).powf(2.4)).clamp(25.0, 220.0);
+    profile.apply_total_mass_kg(estimated_mass);
+    profile
 }
 
 fn is_non_organic_model(model_name: &str) -> bool {
@@ -341,6 +405,7 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
         }
     }
     let diag = (max_pt - min_pt).norm().clamp(0.4, 20.0);
+    let y_span = (max_pt.y - min_pt.y).max(0.0);
     let base_radius = (diag * 0.08).clamp(0.08, 0.75);
 
     let mut scored: Vec<(i32, u32, usize)> = Vec::new();
@@ -361,6 +426,28 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
             rest_models[bone._index][(1, 3)],
             rest_models[bone._index][(2, 3)],
         );
+        // Skip ground-level non-anatomical armature origin bones whose direct torso/hip child sits well above them.
+        if bone._depth == 0 && y_span > 0.25 && bone_pos.y <= min_pt.y + y_span * 0.12 {
+            let has_elevated_body_child = bone._children.iter().any(|&child_ptr| {
+                if child_ptr.is_null() {
+                    return false;
+                }
+                let child = ptr_as_ref(child_ptr);
+                let cl = child._name.to_lowercase();
+                let is_body_name = cl.contains("body")
+                    || cl.contains("torso")
+                    || cl.contains("spine")
+                    || cl.contains("pelvis")
+                    || cl.contains("hip");
+                if !is_body_name {
+                    return false;
+                }
+                rest_models.get(child._index).is_some_and(|cm| (cm[(1, 3)] - bone_pos.y) > y_span * 0.25)
+            });
+            if has_elevated_body_child {
+                continue;
+            }
+        }
         let seg_len = (end_pos - bone_pos).norm();
         let semantic_bonus = if lower.contains("hip") || lower.contains("pelvis") || lower.contains("root") {
             100
@@ -389,11 +476,17 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
     }
 
     let selected: std::collections::HashSet<usize> = scored.iter().map(|&(_, _, idx)| idx).collect();
-    let root_idx = scored[0].2;
+    let min_depth = scored.iter().map(|&(_, depth, _)| depth).min().unwrap_or(0);
+    let root_idx = scored
+        .iter()
+        .filter(|&&(_, depth, _)| depth == min_depth)
+        .max_by_key(|&&(score, _, _)| score)
+        .map(|&(_, _, idx)| idx)
+        .unwrap_or(scored[0].2);
     let root_name = skeleton._bones[root_idx]._name.clone();
 
     let mut capsules = Vec::with_capacity(scored.len());
-    for (_, _, idx) in scored {
+    for &(_, _, idx) in &scored {
         let bone = &skeleton._bones[idx];
         // Find nearest selected ancestor so the joint tree stays fully connected.
         let mut parent_name = None;
@@ -405,6 +498,10 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
                 break;
             }
             cur_parent = p_ref._parent;
+        }
+        // Drop disconnected IK targets (e.g. ground foot bones whose armature root was skipped).
+        if idx != root_idx && parent_name.is_none() {
+            continue;
         }
         let zone = infer_hit_zone(&bone._name.to_lowercase());
         let r = match zone {
@@ -433,11 +530,23 @@ pub fn build_ragdoll_hitbox_profile(skeleton: &SkeletonData, model_name: &str) -
         ));
     }
 
-    RagdollHitboxProfile {
+    let mut profile = RagdollHitboxProfile {
         _root_bone_name: root_name,
         _enabled: !capsules.is_empty(),
+        _total_mass_kg: 0.0,
         _capsules: capsules,
-    }
+    };
+    let size_ratio = (diag / REFERENCE_CREATURE_DIAG_M).clamp(0.35, 8.0);
+    let estimated_mass = (DEFAULT_CHARACTER_REFERENCE_MASS_KG * size_ratio.powf(2.2))
+        .clamp(MIN_RAGDOLL_TOTAL_MASS_KG, MAX_RAGDOLL_TOTAL_MASS_KG);
+    profile.apply_total_mass_kg(estimated_mass);
+    profile
+}
+
+/// Computes the uniform capsule scale ratio relative to the bone's rest scale.
+pub fn compute_capsule_scale_ratio(bone_scale: &Vector3<f32>, rest_scale: f32) -> f32 {
+    let avg_scale = ((bone_scale.x.abs() + bone_scale.y.abs() + bone_scale.z.abs()) / 3.0).max(1e-4);
+    (avg_scale / rest_scale.max(1e-4)).clamp(0.05, 10.0)
 }
 
 /// Computes `(capsule_world_pos_lh, capsule_world_rot_lh)` for a given `BoneCapsuleSpec`.
@@ -449,7 +558,8 @@ pub fn compute_capsule_world_pose_lh(
     let bone_world = object_world_transform * bone_model_transform;
     let (bone_pos, bone_rot, bone_scale) = decompose_lh_matrix(&bone_world);
     let uq_bone = UnitQuaternion::from_quaternion(bone_rot.normalize());
-    let scaled_offset = spec._local_offset.component_mul(&bone_scale);
+    let rel_scale = bone_scale / spec._rest_scale.max(1e-4);
+    let scaled_offset = spec._local_offset.component_mul(&rel_scale);
     let cap_pos = bone_pos + uq_bone * scaled_offset;
     let cap_rot = (bone_rot * spec._local_rot).normalize();
     (cap_pos, cap_rot)
@@ -465,7 +575,8 @@ pub fn build_bone_override_from_capsule_pose(
     let uq_local_inv = UnitQuaternion::from_quaternion(spec._local_rot.normalize()).inverse();
     let bone_rot = (*cap_rot_lh * uq_local_inv.quaternion()).normalize();
     let uq_bone = UnitQuaternion::from_quaternion(bone_rot);
-    let scaled_offset = spec._local_offset.component_mul(bone_scale);
+    let rel_scale = bone_scale / spec._rest_scale.max(1e-4);
+    let scaled_offset = spec._local_offset.component_mul(&rel_scale);
     let bone_pos = *cap_pos_lh - uq_bone * scaled_offset;
     BoneTransformOverride {
         _bone_name: spec._bone_name.clone(),
@@ -514,8 +625,14 @@ pub fn cast_sphere_against_bone_capsules(
             continue;
         };
         let (cap_pos_lh, cap_rot_lh) = compute_capsule_world_pose_lh(object_world_transform, bone_model, spec);
+        let bone_world = object_world_transform * bone_model;
+        let (_, _, bone_scale) = decompose_lh_matrix(&bone_world);
+        let scale_ratio = compute_capsule_scale_ratio(&bone_scale, spec._rest_scale);
         let cap_pose_rh = lh_to_rh_pose(&cap_pos_lh, &cap_rot_lh);
-        let cap_shape = Capsule::new_y(spec._half_length.max(0.02), spec._radius.max(0.04));
+        let cap_shape = Capsule::new_y(
+            (spec._half_length * scale_ratio).max(0.02),
+            (spec._radius * scale_ratio).max(0.04),
+        );
 
         if let Ok(Some(hit)) = cast_shapes(
             &ball_pos_rh,
@@ -693,5 +810,88 @@ mod tests {
         let rec_rot = ov._rotation.unwrap();
         assert!((rec_pos - orig_pos).norm() < 1e-4);
         assert!((rec_rot.dot(&orig_rot).abs() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_capsule_pose_round_trip_with_rest_and_model_scales() {
+        let (skel, rest_models) = make_mock_humanoid();
+        let profile = build_ragdoll_hitbox_profile(&skel, "characters/velociraptor");
+        let base_spec = &profile._capsules[0];
+        let bone_idx = skel._bone_index_map[&base_spec._bone_name];
+
+        for (rest_scale, model_scale) in [(0.01_f32, 1.0_f32), (1.0_f32, 0.2_f32)] {
+            let mut spec = base_spec.clone();
+            spec._rest_scale = rest_scale;
+            spec._local_offset = Vector3::new(0.12, 0.34, -0.08);
+            let bone_model = Matrix4::new_translation(&Vector3::new(0.2, 0.9, 0.1))
+                * Matrix4::new_nonuniform_scaling(&Vector3::new(rest_scale, rest_scale, rest_scale));
+            let world_tf = Matrix4::new_translation(&Vector3::new(3.0, 1.5, -2.0))
+                * Matrix4::new_nonuniform_scaling(&Vector3::new(model_scale, model_scale, model_scale));
+            let orig_bone_world = world_tf * bone_model;
+            let (orig_pos, orig_rot, bone_scale) = decompose_lh_matrix(&orig_bone_world);
+
+            let (cap_pos, cap_rot) = compute_capsule_world_pose_lh(&world_tf, &bone_model, &spec);
+            let expected_offset = spec._local_offset * model_scale;
+            let uq_orig = UnitQuaternion::from_quaternion(orig_rot.normalize());
+            let expected_cap_pos = orig_pos + uq_orig * expected_offset;
+            assert!((cap_pos - expected_cap_pos).norm() < 1e-4);
+
+            let ov = build_bone_override_from_capsule_pose(&spec, &cap_pos, &cap_rot, &bone_scale);
+            let rec_pos = ov._position.unwrap();
+            let rec_rot = ov._rotation.unwrap();
+            assert!((rec_pos - orig_pos).norm() < 1e-4);
+            assert!((rec_rot.dot(&orig_rot).abs() - 1.0).abs() < 1e-4);
+        }
+        let _ = rest_models[bone_idx];
+    }
+
+    #[test]
+    fn test_ground_origin_root_skipped_for_elevated_body_rig() {
+        let names = vec![
+            "root".to_string(),
+            "BackFoot.L".to_string(),
+            "Body".to_string(),
+            "Head".to_string(),
+            "Tail1".to_string(),
+            "BackLeg.L".to_string(),
+        ];
+        let positions = [
+            Vector3::new(0.0, 0.0, 0.0),   // root (ground origin)
+            Vector3::new(0.4, 0.02, -0.8), // BackFoot.L (IK foot target under root)
+            Vector3::new(0.0, 1.8, 0.0),   // Body (elevated anatomical torso)
+            Vector3::new(0.0, 1.5, 1.2),   // Head
+            Vector3::new(0.0, 1.3, -1.0),  // Tail1
+            Vector3::new(0.4, 1.1, -0.6),  // BackLeg.L
+        ];
+        let inv_binds: Vec<Matrix4<f32>> = positions.iter().map(|p| Matrix4::new_translation(&(-p))).collect();
+        let make_leaf = |k: &str| (k.to_string(), SkeletonHierarchyTree::default());
+        let body = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("Head"), make_leaf("Tail1"), make_leaf("BackLeg.L")]),
+        };
+        let root = SkeletonHierarchyTree {
+            _children: HashMap::from([make_leaf("BackFoot.L"), ("Body".to_string(), body)]),
+        };
+        let info = SkeletonDataCreateInfo {
+            _name: "quadruped".to_string(),
+            _transform: Matrix4::identity(),
+            _hierarchy: SkeletonHierarchyTree {
+                _children: HashMap::from([("root".to_string(), root)]),
+            },
+            _bone_names: names,
+            _inv_bind_matrices: inv_binds,
+        };
+        let skel = SkeletonData::create_skeleton_data(0, &info);
+        let profile = build_ragdoll_hitbox_profile(&skel, "characters/triceratops");
+        assert!(profile._enabled);
+        assert_eq!(profile._root_bone_name, "Body");
+        assert!(profile._capsules.iter().all(|c| c._bone_name != "root"));
+        assert!(profile._capsules.iter().all(|c| c._bone_name != "BackFoot.L"));
+        for cap in profile._capsules.iter().skip(1) {
+            assert!(
+                cap._parent_bone_name.is_some(),
+                "capsule '{}' should be connected to an ancestor",
+                cap._bone_name
+            );
+        }
     }
 }
