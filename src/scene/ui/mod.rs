@@ -315,6 +315,7 @@ pub struct UIComponentInstance<'a> {
     pub _parent_renderable_area: Vector4<f32>,
     pub _renderable_area_round: f32,  // parent round size
     pub _renderable_area_border: f32, // parent border size
+    pub _parent_renderable_area_border: f32,
     pub _ui_area: Vector4<f32>,
     pub _ui_size: Vector2<f32>, // margie + border + padding + _ui_component_data._size
     pub _ui_layout_state: UILayoutState,
@@ -550,6 +551,7 @@ impl<'a> Default for UIComponentInstance<'a> {
             _parent_renderable_area: Vector4::zeros(),
             _renderable_area_round: 0.0,
             _renderable_area_border: 0.0,
+            _parent_renderable_area_border: 0.0,
             _ui_area: Vector4::zeros(),
             _ui_size: Vector2::zeros(),
             _ui_layout_state: UILayoutState::Unknown,
@@ -1221,5 +1223,139 @@ mod tests {
                 "quad height must match atlas texel height 1:1"
             );
         }
+    }
+
+    #[test]
+    fn test_parent_rounded_renderable_area_preserves_full_mask_for_partial_child() {
+        let font_data = FontData::default();
+        let mut counts = UILayoutUpdateCounts::default();
+
+        // Case 1: Parent with rounded renderable_area and partial-width child progress bar.
+        let mut root = UIComponentInstance::default();
+        root.set_enable_dpi_scale(false);
+        root.set_layout_type(UILayoutType::FloatLayout);
+        root.set_size(400.0, 200.0);
+        root._contents_area = Vector4::new(0.0, 0.0, 400.0, 200.0);
+        root._contents_area_size = Vector2::new(400.0, 200.0);
+        root._render_area = Vector4::new(0.0, 0.0, 400.0, 200.0);
+        root._renderable_area = Vector4::new(0.0, 0.0, 400.0, 200.0);
+        root._parent_renderable_area = Vector4::new(0.0, 0.0, 400.0, 200.0);
+
+        let mut clip_parent = UIComponentInstance::default();
+        clip_parent.set_enable_dpi_scale(false);
+        clip_parent.set_layout_type(UILayoutType::FloatLayout);
+        clip_parent.set_size(246.0, 36.0);
+        clip_parent.set_round(13.0);
+        clip_parent.set_border(0.0);
+        clip_parent.set_enable_renderable_area(true);
+        clip_parent.set_renderable(false);
+
+        let mut partial_bar = UIComponentInstance::default();
+        partial_bar.set_enable_dpi_scale(false);
+        partial_bar.set_size_hint_x(Some(0.25));
+        partial_bar.set_size_hint_y(Some(1.0));
+        partial_bar.set_renderable(true);
+
+        clip_parent._parent = &root;
+        partial_bar._parent = &clip_parent;
+        clip_parent._children.push(&partial_bar);
+        root._children.push(&clip_parent);
+
+        root.recursive_update_layout_size(true, &Vector2::new(400.0, 200.0), &font_data, 1.0, &mut counts);
+        root.recursive_update_layout(true, 0, &font_data, 1.0, &mut counts);
+
+        let mut render_count = 0u32;
+        let mut group = Vec::new();
+        let mut prev_group = UIRenderGroupData {
+            _accumulated_render_count: 0,
+            _material_instance: std::ptr::null(),
+        };
+        let mut instances = vec![UIRenderData::default(); 8];
+        root.collect_ui_render_data(
+            &font_data,
+            &mut render_count,
+            &mut group,
+            &mut prev_group,
+            &mut instances,
+            true,
+            1.0,
+            1.0,
+            false,
+        );
+
+        assert_eq!(render_count, 2, "Expected root and partial_bar render instances");
+        let bar_data = &instances[1];
+        let bar_width = bar_data._ui_render_area.z - bar_data._ui_render_area.x;
+        let mask_width = bar_data._ui_renderable_area.z - bar_data._ui_renderable_area.x;
+        assert!(
+            (bar_width - 61.5).abs() < 1e-3,
+            "Partial bar render width should be 25% of 246 (61.5), got {bar_width}"
+        );
+        assert!(
+            (mask_width - 246.0).abs() < 1e-3,
+            "Parent rounded clip mask must stay full parent width (246.0), got {mask_width}"
+        );
+        assert_eq!(bar_data._ui_renderable_area_round, 13.0);
+        assert_ne!(
+            bar_data._ui_render_flags & UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA,
+            0,
+            "Child of enable_renderable_area parent must have renderable area flag"
+        );
+
+        // Case 2: Intermediate container with enable_renderable_area == false must forward round & border.
+        let mut mid = UIComponentInstance::default();
+        mid.set_enable_dpi_scale(false);
+        mid.set_layout_type(UILayoutType::FloatLayout);
+        mid.set_size_hint_x(Some(1.0));
+        mid.set_size_hint_y(Some(1.0));
+        mid.set_enable_renderable_area(false);
+        mid.set_renderable(false);
+
+        let mut leaf = UIComponentInstance::default();
+        leaf.set_enable_dpi_scale(false);
+        leaf.set_size_hint_x(Some(0.3));
+        leaf.set_size_hint_y(Some(1.0));
+        leaf.set_renderable(true);
+
+        clip_parent._children.clear();
+        clip_parent.set_border(4.0);
+        clip_parent.set_changed_layout(true);
+        mid._parent = &clip_parent;
+        leaf._parent = &mid;
+        mid._children.push(&leaf);
+        clip_parent._children.push(&mid);
+        root.set_changed_layout(true);
+
+        root.recursive_update_layout_size(true, &Vector2::new(400.0, 200.0), &font_data, 1.0, &mut counts);
+        root.recursive_update_layout(true, 0, &font_data, 1.0, &mut counts);
+
+        let mut render_count2 = 0u32;
+        let mut group2 = Vec::new();
+        let mut prev_group2 = UIRenderGroupData {
+            _accumulated_render_count: 0,
+            _material_instance: std::ptr::null(),
+        };
+        let mut instances2 = vec![UIRenderData::default(); 8];
+        root.collect_ui_render_data(
+            &font_data,
+            &mut render_count2,
+            &mut group2,
+            &mut prev_group2,
+            &mut instances2,
+            true,
+            1.0,
+            1.0,
+            false,
+        );
+
+        assert_eq!(render_count2, 2);
+        let leaf_data = &instances2[1];
+        assert_eq!(leaf_data._ui_renderable_area_round, 13.0);
+        assert_eq!(leaf_data._ui_renderable_area_border, 2.0);
+        assert!(
+            ((leaf_data._ui_renderable_area.z - leaf_data._ui_renderable_area.x) - 242.0).abs() < 1e-3,
+            "Forwarded clip mask should apply border inset (246 - 2*2 = 242)"
+        );
+        assert_ne!(leaf_data._ui_render_flags & UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA, 0);
     }
 }

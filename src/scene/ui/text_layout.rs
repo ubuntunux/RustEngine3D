@@ -804,11 +804,27 @@ impl<'a> UIComponentInstance<'a> {
                 // log::info!("    _render_ui_index");
             }
 
+            let widget_restrict_renderable_area = if self._ignore_parent_renderable_area {
+                false
+            } else {
+                restrict_renderable_area
+            };
+
             // collect ui render data
             if need_to_collect_render_data {
                 let render_ui_instance_data = &mut render_ui_instance_data_list[render_ui_index as usize];
                 render_ui_instance_data._ui_render_area.clone_from(&self._render_area);
-                render_ui_instance_data._ui_renderable_area.clone_from(&self._renderable_area);
+                if widget_restrict_renderable_area {
+                    let b = self._renderable_area_border;
+                    render_ui_instance_data._ui_renderable_area = Vector4::new(
+                        self._parent_renderable_area.x + b,
+                        self._parent_renderable_area.y + b,
+                        self._parent_renderable_area.z - b,
+                        self._parent_renderable_area.w - b,
+                    );
+                } else {
+                    render_ui_instance_data._ui_renderable_area.clone_from(&self._renderable_area);
+                }
                 let component_dpi_scale = if self._enable_dpi_scale { dpi_scale } else { 1.0 };
                 render_ui_instance_data._ui_padding = self.get_padding() * component_dpi_scale;
                 render_ui_instance_data._ui_dpi_scale = component_dpi_scale;
@@ -837,12 +853,6 @@ impl<'a> UIComponentInstance<'a> {
                     render_ui_instance_data._ui_render_flags |= UI_RENDER_FLAG_TOUCHED_OVER;
                 }
 
-                let widget_restrict_renderable_area = if self._ignore_parent_renderable_area {
-                    false
-                } else {
-                    restrict_renderable_area
-                };
-
                 if widget_restrict_renderable_area {
                     render_ui_instance_data._ui_render_flags |= UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA;
                 }
@@ -869,12 +879,6 @@ impl<'a> UIComponentInstance<'a> {
                     material_instance,
                 );
             }
-
-            let widget_restrict_renderable_area = if self._ignore_parent_renderable_area {
-                false
-            } else {
-                restrict_renderable_area
-            };
 
             // collect font render data
             if need_to_collect_render_data || self._changed_text {

@@ -406,6 +406,7 @@ impl<'a> UIComponentInstance<'a> {
         let renderable_area_border = 0f32.max(border - 2.0 * component_dpi_scale);
         self._renderable_area_border = renderable_area_border;
         self._renderable_area_round = parent_round;
+        self._parent_renderable_area_border = border;
         self._parent_renderable_area.clone_from(parent_renderable_area);
         if self._ignore_parent_renderable_area {
             self._renderable_area.clone_from(&self._render_area);
@@ -446,15 +447,23 @@ impl<'a> UIComponentInstance<'a> {
         if self._enable && (inherit_changed_layout || self._changed_deep_child_layout) {
             counts.total_arrange_layout_tree += 1;
             if inherit_changed_layout || self._changed_child_layout {
-                let inherit_renderable_area = if self._enable_renderable_area {
-                    Vector4::new(
+                let (inherit_renderable_area, inherit_border, inherit_round) = if self._enable_renderable_area {
+                    let area = Vector4::new(
                         self._contents_area.x.max(self._renderable_area.x),
                         self._contents_area.y.max(self._renderable_area.y),
                         self._contents_area.z.min(self._renderable_area.z),
                         self._contents_area.w.min(self._renderable_area.w),
-                    )
+                    );
+                    let scale = if self._enable_dpi_scale { dpi_scale } else { 1.0 };
+                    (area, self.get_border() * scale, self.get_round() * scale)
+                } else if self._ignore_parent_renderable_area {
+                    (self._render_area, 0.0, 0.0)
                 } else {
-                    self._parent_renderable_area
+                    (
+                        self._parent_renderable_area,
+                        self._parent_renderable_area_border,
+                        self._renderable_area_round,
+                    )
                 };
 
                 // calculate actual_required_contents_size and non_hint_contents_size for BoxLayout alignments
@@ -611,8 +620,8 @@ impl<'a> UIComponentInstance<'a> {
                             &self._required_contents_size_hint,
                             &non_hint_contents_size,
                             &inherit_renderable_area,
-                            self.get_border() * if self._enable_dpi_scale { dpi_scale } else { 1.0 },
-                            self.get_round() * if self._enable_dpi_scale { dpi_scale } else { 1.0 },
+                            inherit_border,
+                            inherit_round,
                             &mut child_ui_pos,
                             update_depth + 1,
                             dpi_scale,

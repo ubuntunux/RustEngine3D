@@ -38,8 +38,8 @@ void main()
     if(check_flags_any(UI_RENDER_FLAG_ENABLE_RENDERABLE_AREA, ui_render_data._ui_render_flags))
     {
         // disacrd with parent round
-        const float ui_round = ui_render_data._ui_renderable_area_round;
         const vec2 half_size = (ui_render_data._ui_renderable_area.zw - ui_render_data._ui_renderable_area.xy) * 0.5 + max(0.0, ui_render_data._ui_renderable_area_border - 1.0);
+        const float ui_round = min(ui_render_data._ui_renderable_area_round, max(0.0, min(half_size.x, half_size.y)));
         const vec2 ui_center = (ui_render_data._ui_renderable_area.xy + ui_render_data._ui_renderable_area.zw) * 0.5;
         const vec2 offset_from_center = gl_FragCoord.xy - ui_center;
         const vec2 dist_from_outer = max(vec2(0.0), half_size - abs(offset_from_center));
