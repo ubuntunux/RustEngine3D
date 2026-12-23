@@ -39,6 +39,19 @@ const MAX_DYNAMIC_ITEM_LINEAR_SPEED: f32 = 45.0;
 const MAX_DYNAMIC_ITEM_ANGULAR_SPEED: f32 = 25.0;
 const DYNAMIC_ITEM_WATER_GRAVITY_SCALE: f32 = 0.35;
 const DYNAMIC_ITEM_WATER_DRAG: f32 = 3.5;
+const DYNAMIC_ITEM_LINEAR_DAMPING: f32 = 0.08;
+const DYNAMIC_ITEM_ANGULAR_DAMPING_SPHERE: f32 = 0.25;
+const DYNAMIC_ITEM_ANGULAR_DAMPING_DEFAULT: f32 = 0.25;
+const DYNAMIC_ITEM_GROUND_ROLL_DRAG_SPHERE: f32 = 2.8;
+const DYNAMIC_ITEM_GROUND_SLIDE_DRAG: f32 = 2.6;
+const DYNAMIC_ITEM_GENTLE_SLOPE_NORMAL_Y: f32 = 0.96;
+const DYNAMIC_ITEM_SLOW_STOP_SPEED: f32 = 0.55;
+const DYNAMIC_ITEM_SLOW_STOP_DECEL: f32 = 1.6;
+const DYNAMIC_ITEM_SLOW_SPIN_DRAG: f32 = 8.0;
+const DYNAMIC_ITEM_SLEEP_LINEAR_SPEED: f32 = 0.25;
+const DYNAMIC_ITEM_SLEEP_TANGENTIAL_SPEED: f32 = 0.18;
+const DYNAMIC_ITEM_SLEEP_HOLD_SEC: f32 = 0.22;
+const DYNAMIC_ITEM_MAX_ACTIVE_SEC: f32 = 7.5;
 const MAX_RAGDOLL_LINEAR_SPEED: f32 = 30.0;
 const MAX_RAGDOLL_ANGULAR_SPEED: f32 = 20.0;
 const RAGDOLL_UNDERWATER_GRAVITY_SCALE: f32 = 0.15;
@@ -99,6 +112,8 @@ pub struct DynamicItemBody {
     pub _body_handle: RigidBodyHandle,
     pub _collider_handle: ColliderHandle,
     pub _radius_hint: f32,
+    pub _is_sphere: bool,
+    pub _elapsed_sec: f32,
     pub _last_hit_static_ids: Vec<SceneObjectID>,
     pub _last_max_impact_speed: f32,
     pub _low_speed_timer_sec: f32,
@@ -217,13 +232,18 @@ impl PhysicsWorld {
         let linvel_lh = clamp_vec3_magnitude(desc._linear_velocity, MAX_DYNAMIC_ITEM_LINEAR_SPEED);
         let angvel_lh = clamp_vec3_magnitude(desc._angular_velocity, MAX_DYNAMIC_ITEM_ANGULAR_SPEED);
 
+        let is_sphere = matches!(desc._shape, DynamicItemShape::Sphere { .. });
         let rb = RigidBodyBuilder::dynamic()
             .pose(pose_rh)
             .linvel(lh_to_rh_polar(&linvel_lh))
             .angvel(lh_to_rh_axial(&angvel_lh))
             .ccd_enabled(true)
-            .linear_damping(0.08)
-            .angular_damping(0.2)
+            .linear_damping(DYNAMIC_ITEM_LINEAR_DAMPING)
+            .angular_damping(if is_sphere {
+                DYNAMIC_ITEM_ANGULAR_DAMPING_SPHERE
+            } else {
+                DYNAMIC_ITEM_ANGULAR_DAMPING_DEFAULT
+            })
             .build();
         let rb_handle = self._rigid_body_set.insert(rb);
 
@@ -263,6 +283,8 @@ impl PhysicsWorld {
                 _body_handle: rb_handle,
                 _collider_handle: col_handle,
                 _radius_hint: radius_hint,
+                _is_sphere: is_sphere,
+                _elapsed_sec: 0.0,
                 _last_hit_static_ids: Vec::new(),
                 _last_max_impact_speed: 0.0,
                 _low_speed_timer_sec: 0.0,
@@ -298,6 +320,61 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_dynamic_item_velocity(
+        &mut self,
+        item_id: u128,
+        linvel_lh: &Vector3<f32>,
+        angvel_lh: Option<&Vector3<f32>>,
+    ) {
+        if !is_finite_vec3(linvel_lh) {
+            return;
+        }
+        if let Some(entry) = self._dynamic_items.get_mut(&item_id)
+            && let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle)
+        {
+            let clamped_lin = clamp_vec3_magnitude(*linvel_lh, MAX_DYNAMIC_ITEM_LINEAR_SPEED);
+            rb.set_linvel(lh_to_rh_polar(&clamped_lin), true);
+            if let Some(ang) = angvel_lh
+                && is_finite_vec3(ang)
+            {
+                let clamped_ang = clamp_vec3_magnitude(*ang, MAX_DYNAMIC_ITEM_ANGULAR_SPEED);
+                rb.set_angvel(lh_to_rh_axial(&clamped_ang), true);
+            }
+            entry._low_speed_timer_sec = 0.0;
+            rb.wake_up(true);
+        }
+    }
+
+    pub fn apply_dynamic_item_velocity_delta(
+        &mut self,
+        item_id: u128,
+        delta_linvel_lh: &Vector3<f32>,
+        delta_angvel_lh: Option<&Vector3<f32>>,
+    ) {
+        if !is_finite_vec3(delta_linvel_lh) {
+            return;
+        }
+        if let Some(entry) = self._dynamic_items.get_mut(&item_id)
+            && let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle)
+        {
+            let new_lin = clamp_vec3_magnitude(
+                rh_to_lh_polar(rb.linvel()) + *delta_linvel_lh,
+                MAX_DYNAMIC_ITEM_LINEAR_SPEED,
+            );
+            rb.set_linvel(lh_to_rh_polar(&new_lin), true);
+            if let Some(delta_ang) = delta_angvel_lh
+                && is_finite_vec3(delta_ang)
+            {
+                let new_ang =
+                    clamp_vec3_magnitude(rh_to_lh_axial(rb.angvel()) + *delta_ang, MAX_DYNAMIC_ITEM_ANGULAR_SPEED);
+                rb.set_angvel(lh_to_rh_axial(&new_ang), true);
+            }
+            entry._low_speed_timer_sec = 0.0;
+            entry._elapsed_sec = 0.0;
+            rb.wake_up(true);
+        }
+    }
+
     pub fn get_dynamic_item_state(&self, item_id: u128) -> Option<DynamicItemState> {
         let entry = self._dynamic_items.get(&item_id)?;
         let rb = self._rigid_body_set.get(entry._body_handle)?;
@@ -313,7 +390,9 @@ impl PhysicsWorld {
             _rotation_euler: lh_quat_to_euler(&rot_lh),
             _linear_velocity: clamp_vec3_magnitude(linvel_lh, MAX_DYNAMIC_ITEM_LINEAR_SPEED),
             _angular_velocity: clamp_vec3_magnitude(angvel_lh, MAX_DYNAMIC_ITEM_ANGULAR_SPEED),
-            _is_sleeping: rb.is_sleeping() || entry._low_speed_timer_sec >= 0.25,
+            _is_sleeping: rb.is_sleeping()
+                || entry._low_speed_timer_sec >= DYNAMIC_ITEM_SLEEP_HOLD_SEC
+                || entry._elapsed_sec >= DYNAMIC_ITEM_MAX_ACTIVE_SEC,
             _hit_static_object_ids: entry._last_hit_static_ids.clone(),
             _max_impact_speed: entry._last_max_impact_speed,
         })
@@ -642,40 +721,54 @@ impl PhysicsWorld {
             self._broad_phase_dirty = true;
         }
 
-        let lod_count = height_map.get_lod_count();
-        let mut chosen_lod = 0_usize;
-        for lod in 0..lod_count {
-            let (w, h) = height_map.get_lod_dimensions(lod);
-            if w <= MAX_HEIGHTFIELD_RESOLUTION && h <= MAX_HEIGHTFIELD_RESOLUTION {
-                chosen_lod = lod;
-                break;
-            }
-            chosen_lod = lod;
-        }
-
-        let (width, height) = height_map.get_lod_dimensions(chosen_lod);
-        if width < 2 || height < 2 {
+        if height_map.get_lod_count() == 0 {
             return;
         }
-        let Some(raw_heights) = height_map.get_lod_heights(chosen_lod) else {
+        let (w0, h0) = height_map.get_lod_dimensions(0);
+        if w0 < 2 || h0 < 2 {
+            return;
+        }
+        let Some(lod0_heights) = height_map.get_lod_heights(0) else {
             return;
         };
 
-        let nrows = height as usize;
-        let ncols = width as usize;
+        let src_w = w0 as usize;
+        let src_h = h0 as usize;
+        let ncols = src_w.min(MAX_HEIGHTFIELD_RESOLUTION as usize).max(2);
+        let nrows = src_h.min(MAX_HEIGHTFIELD_RESOLUTION as usize).max(2);
         let bbox = height_map.get_bounding_box();
         let min_y = bbox._min.y;
         let dead_zone = height_map.get_dead_zone();
         let span_x = (bbox._extents.x * 2.0).max(0.01);
         let span_z = (bbox._extents.z * 2.0).max(0.01);
 
+        // Bilinearly resample LOD 0 instead of using higher MAX-height mipmaps so sloped terrain
+        // does not puff upward or create stair-step bias against `get_height_bilinear(..., 0)`.
         // Array2 flat_index(i, j) = i + j * nrows (column-major).
         // i = row (0..nrows -> RH Z from -span_z/2 to +span_z/2, matching LH +max.z down to +min.z).
         // j = col (0..ncols -> RH X from -span_x/2 to +span_x/2, matching LH +min.x up to +max.x).
         let mut col_major = vec![0.0_f32; nrows * ncols];
         for i in 0..nrows {
+            let fy = (i as f32 / (nrows - 1) as f32) * (src_h - 1) as f32;
+            let y0 = (fy.floor() as usize).min(src_h - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+            let ty = fy - y0 as f32;
             for j in 0..ncols {
-                let rel_h = raw_heights.get(i * ncols + j).copied().unwrap_or(0.0);
+                let rel_h = if ncols == src_w && nrows == src_h {
+                    lod0_heights.get(i * src_w + j).copied().unwrap_or(0.0)
+                } else {
+                    let fx = (j as f32 / (ncols - 1) as f32) * (src_w - 1) as f32;
+                    let x0 = (fx.floor() as usize).min(src_w - 1);
+                    let x1 = (x0 + 1).min(src_w - 1);
+                    let tx = fx - x0 as f32;
+                    let h00 = lod0_heights.get(y0 * src_w + x0).copied().unwrap_or(0.0);
+                    let h10 = lod0_heights.get(y0 * src_w + x1).copied().unwrap_or(0.0);
+                    let h01 = lod0_heights.get(y1 * src_w + x0).copied().unwrap_or(0.0);
+                    let h11 = lod0_heights.get(y1 * src_w + x1).copied().unwrap_or(0.0);
+                    let h_top = h00 + (h10 - h00) * tx;
+                    let h_bot = h01 + (h11 - h01) * tx;
+                    h_top + (h_bot - h_top) * ty
+                };
                 let world_y = dead_zone.max(min_y + rel_h);
                 col_major[i + j * nrows] = world_y;
             }
@@ -850,8 +943,9 @@ impl PhysicsWorld {
         );
         self._broad_phase_dirty = false;
 
-        // Post-step dynamic item contact recording, velocity clamp, NaN guard, and HeightMap floor safety
+        // Post-step dynamic item contact recording, rolling drag, velocity clamp, NaN guard, and HeightMap floor safety
         for entry in self._dynamic_items.values_mut() {
+            entry._elapsed_sec += dt;
             let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle) else {
                 continue;
             };
@@ -877,36 +971,33 @@ impl PhysicsWorld {
                 }
             }
 
+            let mut ground_y_opt: Option<f32> = None;
             if let Some(hm) = height_map
                 && hm.is_initialized()
                 && is_finite_vec3(&pos_lh)
             {
                 let ground_y = hm.get_height_bilinear(&pos_lh, 0);
+                ground_y_opt = Some(ground_y);
                 let min_y = ground_y + entry._radius_hint * 0.5;
                 if pos_lh.y < min_y {
                     pos_lh.y = min_y;
                     rb.set_translation(lh_to_rh_polar(&pos_lh), false);
                     if linvel_lh.y < 0.0 {
-                        linvel_lh.y = -linvel_lh.y * 0.2;
+                        linvel_lh.y = 0.0;
                         rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
                     }
                 }
             }
 
-            let speed = linvel_lh.magnitude();
-            let ang_speed = angvel_lh.magnitude();
-            if speed < 0.22 && ang_speed < 0.35 {
-                entry._low_speed_timer_sec += dt;
-            } else {
-                entry._low_speed_timer_sec = 0.0;
-            }
-
             // Record active contact pairs against static scene objects
+            let mut has_any_contact = false;
+            let impact_speed = linvel_lh.magnitude();
             let col_handle = entry._collider_handle;
             for pair in self._narrow_phase.contact_pairs_with(col_handle) {
                 if !pair.has_any_active_contact() {
                     continue;
                 }
+                has_any_contact = true;
                 let other = if pair.collider1 == col_handle {
                     pair.collider2
                 } else {
@@ -916,10 +1007,66 @@ impl PhysicsWorld {
                     && !entry._last_hit_static_ids.contains(&scene_id)
                 {
                     entry._last_hit_static_ids.push(scene_id);
-                    if speed > entry._last_max_impact_speed {
-                        entry._last_max_impact_speed = speed;
+                    if impact_speed > entry._last_max_impact_speed {
+                        entry._last_max_impact_speed = impact_speed;
                     }
                 }
+            }
+
+            // Apply rolling/sliding ground drag only on flat/gentle slopes so spheres settle crisply
+            // on grass without stalling on steeper hills.
+            let is_grounded = has_any_contact
+                || ground_y_opt.is_some_and(|gy| pos_lh.y <= gy + entry._radius_hint * 1.2 && linvel_lh.y.abs() < 1.2);
+            if is_grounded && !rb.is_sleeping() {
+                let is_gentle_slope = if let Some(hm) = height_map
+                    && hm.is_initialized()
+                {
+                    let eps = 0.35;
+                    let hx = hm.get_height_bilinear(&Vector3::new(pos_lh.x + eps, pos_lh.y, pos_lh.z), 0)
+                        - hm.get_height_bilinear(&Vector3::new(pos_lh.x - eps, pos_lh.y, pos_lh.z), 0);
+                    let hz = hm.get_height_bilinear(&Vector3::new(pos_lh.x, pos_lh.y, pos_lh.z + eps), 0)
+                        - hm.get_height_bilinear(&Vector3::new(pos_lh.x, pos_lh.y, pos_lh.z - eps), 0);
+                    let normal = Vector3::new(-hx, 2.0 * eps, -hz).normalize();
+                    normal.y >= DYNAMIC_ITEM_GENTLE_SLOPE_NORMAL_Y
+                } else {
+                    true
+                };
+                if is_gentle_slope {
+                    let drag_rate = if entry._is_sphere {
+                        DYNAMIC_ITEM_GROUND_ROLL_DRAG_SPHERE
+                    } else {
+                        DYNAMIC_ITEM_GROUND_SLIDE_DRAG
+                    };
+                    let factor = (-drag_rate * dt).exp();
+                    linvel_lh.x *= factor;
+                    linvel_lh.z *= factor;
+                    angvel_lh *= factor;
+
+                    let horiz_speed = (linvel_lh.x * linvel_lh.x + linvel_lh.z * linvel_lh.z).sqrt();
+                    if horiz_speed < DYNAMIC_ITEM_SLOW_STOP_SPEED && linvel_lh.y.abs() < 0.4 {
+                        let new_horiz = (horiz_speed - DYNAMIC_ITEM_SLOW_STOP_DECEL * dt).max(0.0);
+                        if horiz_speed > 1e-5 {
+                            let scale = new_horiz / horiz_speed;
+                            linvel_lh.x *= scale;
+                            linvel_lh.z *= scale;
+                        } else {
+                            linvel_lh.x = 0.0;
+                            linvel_lh.z = 0.0;
+                        }
+                        angvel_lh *= (-DYNAMIC_ITEM_SLOW_SPIN_DRAG * dt).exp();
+                    }
+
+                    rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
+                    rb.set_angvel(lh_to_rh_axial(&angvel_lh), false);
+                }
+            }
+
+            let speed = linvel_lh.magnitude();
+            let tangential_spin_speed = angvel_lh.magnitude() * entry._radius_hint.max(0.08);
+            if speed < DYNAMIC_ITEM_SLEEP_LINEAR_SPEED && tangential_spin_speed < DYNAMIC_ITEM_SLEEP_TANGENTIAL_SPEED {
+                entry._low_speed_timer_sec += dt;
+            } else {
+                entry._low_speed_timer_sec = 0.0;
             }
         }
 
@@ -1459,6 +1606,135 @@ mod tests {
         assert!(
             snap._root_world_pos.y >= 0.0,
             "ragdoll root must stay above ground plane"
+        );
+    }
+
+    #[test]
+    fn test_height_map_512_average_downsample_matches_lod0_slope() {
+        let mut hm = HeightMapData::default();
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-50.0, -5.0, -50.0), &Vector3::new(50.0, 45.0, 50.0));
+        let width = 512_i32;
+        let height = 512_i32;
+        let span_y = bbox._extents.y * 2.0; // 50.0
+        let mut raw = vec![0.0_f32; (width * height) as usize];
+        for row in 0..height {
+            for col in 0..width {
+                let u = col as f32 / (width - 1) as f32;
+                let v = row as f32 / (height - 1) as f32;
+                let world_x = bbox._min.x + u * 100.0;
+                let world_z = bbox._max.z - v * 100.0;
+                let desired_y = 5.0 + 0.18 * world_x - 0.12 * world_z;
+                raw[(row * width + col) as usize] = (desired_y - bbox._min.y) / span_y;
+            }
+        }
+        hm.initialize_height_map_data(&bbox, width, height, &Vec::new(), &raw, -10.0);
+
+        let mut world = PhysicsWorld::create_physics_world();
+        world.sync_height_map(&hm);
+
+        for (x, z) in [(-20.0, -15.0), (0.0, 0.0), (17.5, 22.3), (-33.0, 40.0), (31.0, -28.0)] {
+            let expected_y = hm.get_height_bilinear(&Vector3::new(x, 0.0, z), 0);
+            let hit = world
+                .cast_ray(
+                    &Vector3::new(x, 60.0, z),
+                    &Vector3::new(0.0, -1.0, 0.0),
+                    100.0,
+                    COLLISION_LAYER_ALL,
+                )
+                .expect("ray should hit 512x512 resampled heightfield");
+            let diff = (hit._world_point.y - expected_y).abs();
+            assert!(
+                diff < 0.05,
+                "heightfield mismatch at ({x},{z}): hit_y={:.4} expected_y={expected_y:.4} diff={diff:.4}",
+                hit._world_point.y
+            );
+        }
+    }
+
+    #[test]
+    fn test_coconut_sphere_stops_rolling_quickly_on_flat_and_gentle_slope() {
+        let mut hm = HeightMapData::default();
+        let bbox = BoundingBox::create_bounding_box(&Vector3::new(-40.0, -5.0, -40.0), &Vector3::new(40.0, 20.0, 40.0));
+        let width = 32_i32;
+        let height = 32_i32;
+        let span_y = bbox._extents.y * 2.0;
+        let mut raw = vec![0.0_f32; (width * height) as usize];
+        for row in 0..height {
+            for col in 0..width {
+                let u = col as f32 / (width - 1) as f32;
+                let world_x = bbox._min.x + u * 80.0;
+                // Gentle 3% slope downward along +X
+                let desired_y = 2.0 - 0.03 * world_x;
+                raw[(row * width + col) as usize] = (desired_y - bbox._min.y) / span_y;
+            }
+        }
+        hm.initialize_height_map_data(&bbox, width, height, &Vec::new(), &raw, -10.0);
+
+        let mut world = PhysicsWorld::create_physics_world();
+        world.sync_height_map(&hm);
+
+        let item_id = 42_u128;
+        let start_ground = hm.get_height_bilinear(&Vector3::new(-10.0, 0.0, 0.0), 0);
+        let desc = DynamicItemDesc {
+            _position: Vector3::new(-10.0, start_ground + 1.2, 0.0),
+            _rotation_euler: Vector3::zeros(),
+            _linear_velocity: Vector3::new(9.0, 2.5, 0.0),
+            _angular_velocity: Vector3::new(0.0, 0.0, -18.0),
+            _shape: DynamicItemShape::Sphere { _radius: 0.15 },
+            _restitution: 0.35,
+            _friction: 0.72,
+            _mass: 1.0,
+        };
+        world.spawn_dynamic_item(item_id, &desc);
+
+        let mut settled_at_sec = None;
+        for tick in 1..=300 {
+            world.step(1.0 / 60.0, Some(&hm), None);
+            let state = world.get_dynamic_item_state(item_id).expect("coconut state exists");
+            let ground_y = hm.get_height_bilinear(&state._position, 0);
+            assert!(
+                state._position.y >= ground_y + 0.05,
+                "coconut fell below ground at tick {tick}: y={:.3} ground={ground_y:.3}",
+                state._position.y
+            );
+            if state._is_sleeping {
+                settled_at_sec = Some(tick as f32 / 60.0);
+                break;
+            }
+        }
+        assert!(
+            settled_at_sec.is_some_and(|t| t <= 5.0),
+            "thrown coconut must settle within 5.0s on gentle 3% slope, got {settled_at_sec:?}"
+        );
+    }
+
+    #[test]
+    fn test_set_dynamic_item_velocity_deflects_thrown_item() {
+        let mut world = PhysicsWorld::create_physics_world();
+        let item_id = 77_u128;
+        let desc = DynamicItemDesc {
+            _position: Vector3::new(0.0, 5.0, 0.0),
+            _rotation_euler: Vector3::zeros(),
+            _linear_velocity: Vector3::new(0.0, 0.0, 12.0),
+            _angular_velocity: Vector3::zeros(),
+            _shape: DynamicItemShape::Sphere { _radius: 0.15 },
+            _restitution: 0.35,
+            _friction: 0.72,
+            _mass: 1.0,
+        };
+        world.spawn_dynamic_item(item_id, &desc);
+        world.step(1.0 / 60.0, None, None);
+
+        let deflected_vel = Vector3::new(-2.0, 2.0, -4.0);
+        let deflected_ang = Vector3::new(1.0, -2.0, 0.5);
+        world.set_dynamic_item_velocity(item_id, &deflected_vel, Some(&deflected_ang));
+        world.step(1.0 / 60.0, None, None);
+
+        let state = world.get_dynamic_item_state(item_id).expect("state after deflection");
+        assert!(
+            state._linear_velocity.z < 0.0,
+            "deflected item must stay moving backward along -Z, got {:?}",
+            state._linear_velocity
         );
     }
 }
