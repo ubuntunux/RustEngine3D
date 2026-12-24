@@ -639,6 +639,20 @@ pub fn compute_capsule_scale_ratio(bone_scale: &Vector3<f32>, rest_scale: f32) -
     (avg_scale / rest_scale.max(1e-4)).clamp(0.05, 10.0)
 }
 
+/// Computes `(capsule_world_pos_lh, capsule_world_rot_lh, bone_scale)` from a bone matrix in one decomposition.
+pub fn compute_capsule_pose_from_bone_matrix_lh(
+    bone_matrix: &Matrix4<f32>,
+    spec: &BoneCapsuleSpec,
+) -> (Vector3<f32>, Quaternion<f32>, Vector3<f32>) {
+    let (bone_pos, bone_rot, bone_scale) = decompose_lh_matrix(bone_matrix);
+    let uq_bone = UnitQuaternion::from_quaternion(bone_rot.normalize());
+    let rel_scale = bone_scale / spec._rest_scale.max(1e-4);
+    let scaled_offset = spec._local_offset.component_mul(&rel_scale);
+    let cap_pos = bone_pos + uq_bone * scaled_offset;
+    let cap_rot = (bone_rot * spec._local_rot).normalize();
+    (cap_pos, cap_rot, bone_scale)
+}
+
 /// Computes `(capsule_world_pos_lh, capsule_world_rot_lh)` for a given `BoneCapsuleSpec`.
 pub fn compute_capsule_world_pose_lh(
     object_world_transform: &Matrix4<f32>,
@@ -646,12 +660,7 @@ pub fn compute_capsule_world_pose_lh(
     spec: &BoneCapsuleSpec,
 ) -> (Vector3<f32>, Quaternion<f32>) {
     let bone_world = object_world_transform * bone_model_transform;
-    let (bone_pos, bone_rot, bone_scale) = decompose_lh_matrix(&bone_world);
-    let uq_bone = UnitQuaternion::from_quaternion(bone_rot.normalize());
-    let rel_scale = bone_scale / spec._rest_scale.max(1e-4);
-    let scaled_offset = spec._local_offset.component_mul(&rel_scale);
-    let cap_pos = bone_pos + uq_bone * scaled_offset;
-    let cap_rot = (bone_rot * spec._local_rot).normalize();
+    let (cap_pos, cap_rot, _) = compute_capsule_pose_from_bone_matrix_lh(&bone_world, spec);
     (cap_pos, cap_rot)
 }
 
@@ -714,9 +723,8 @@ pub fn cast_sphere_against_bone_capsules(
         let Some(bone_model) = bone_model_transforms.get(bone_idx) else {
             continue;
         };
-        let (cap_pos_lh, cap_rot_lh) = compute_capsule_world_pose_lh(object_world_transform, bone_model, spec);
         let bone_world = object_world_transform * bone_model;
-        let (_, _, bone_scale) = decompose_lh_matrix(&bone_world);
+        let (cap_pos_lh, cap_rot_lh, bone_scale) = compute_capsule_pose_from_bone_matrix_lh(&bone_world, spec);
         let scale_ratio = compute_capsule_scale_ratio(&bone_scale, spec._rest_scale);
         let cap_pose_rh = lh_to_rh_pose(&cap_pos_lh, &cap_rot_lh);
         let cap_shape = Capsule::new_y(

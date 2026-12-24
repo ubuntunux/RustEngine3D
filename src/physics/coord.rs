@@ -86,7 +86,7 @@ pub fn decompose_lh_matrix(m: &Matrix4<f32>) -> (Vector3<f32>, Quaternion<f32>, 
     let z = x.cross(&y).try_normalize(1e-6).unwrap_or(Vector3::z());
 
     let mut rot_mat = Matrix3::from_columns(&[x, y, z]);
-    let raw_det = Matrix3::from_columns(&[c0 / sx, c1 / sy, c2 / sz]).determinant();
+    let raw_det = c0.cross(&c1).dot(&c2);
     let final_sz = if raw_det < 0.0 {
         rot_mat.set_column(2, &(-z));
         -sz

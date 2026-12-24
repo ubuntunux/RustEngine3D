@@ -35,6 +35,9 @@ pub const FRAME_INDICES: [u64; MAX_FRAME_COUNT as usize] = [0, 1];
 
 // Fixed timestep defaults
 pub const DEFAULT_FIXED_TIMESTEP: f64 = 1.0 / 60.0;
+#[cfg(target_os = "android")]
+pub const DEFAULT_MAX_FIXED_STEPS_PER_FRAME: u32 = 2;
+#[cfg(not(target_os = "android"))]
 pub const DEFAULT_MAX_FIXED_STEPS_PER_FRAME: u32 = 5;
 pub const MAX_ACTIVE_RAGDOLLS: usize = 8;
 

@@ -21,7 +21,7 @@ use crate::physics::coord::{
 use crate::physics::debug_draw::draw_physics_world_wireframes;
 use crate::physics::ragdoll::{
     BoneCapsuleSpec, BoneInitialVelocity, RagdollHitboxProfile, RagdollImpulseParams, RagdollPoseSnapshot,
-    build_bone_override_from_capsule_pose, compute_capsule_scale_ratio, compute_capsule_world_pose_lh,
+    build_bone_override_from_capsule_pose, compute_capsule_scale_ratio,
 };
 use crate::scene::animation::{BoneOverrideSpace, BoneTransformOverride, SkeletonData};
 use crate::scene::bounding_box::BoundingBox;
@@ -35,6 +35,13 @@ use crate::scene::scene_manager::SceneObjectID;
 
 const DEFAULT_GRAVITY_Y: f32 = -9.81;
 const MAX_HEIGHTFIELD_RESOLUTION: i32 = 256;
+const ITEM_ONLY_SOLVER_ITERATIONS: usize = 4;
+const ITEM_ONLY_INTERNAL_PGS_ITERATIONS: usize = 1;
+const RAGDOLL_SOLVER_ITERATIONS: usize = 12;
+const RAGDOLL_INTERNAL_PGS_ITERATIONS: usize = 2;
+const DYNAMIC_ITEM_CCD_SPEED_RADIUS_FACTOR: f32 = 20.0;
+const DYNAMIC_ITEM_CCD_MIN_SPEED: f32 = 2.5;
+const DYNAMIC_ITEM_CCD_MAX_SPEED: f32 = 4.0;
 const MAX_DYNAMIC_ITEM_LINEAR_SPEED: f32 = 45.0;
 const MAX_DYNAMIC_ITEM_ANGULAR_SPEED: f32 = 25.0;
 const DYNAMIC_ITEM_WATER_GRAVITY_SCALE: f32 = 0.35;
@@ -72,6 +79,13 @@ const RAGDOLL_MASS_SCALE_MAX: f32 = 1.50;
 const RAGDOLL_FLOOR_CLAMP_RADIUS_RATIO: f32 = 0.4;
 const RAGDOLL_HIGH_FALL_BOUNCE_THRESHOLD: f32 = -3.0;
 const RAGDOLL_HIGH_FALL_CLAMP_BOUNCE: f32 = 0.25;
+
+#[inline]
+fn should_enable_dynamic_item_ccd(linvel_lh: &Vector3<f32>, radius_hint: f32) -> bool {
+    let threshold = (radius_hint * DYNAMIC_ITEM_CCD_SPEED_RADIUS_FACTOR)
+        .clamp(DYNAMIC_ITEM_CCD_MIN_SPEED, DYNAMIC_ITEM_CCD_MAX_SPEED);
+    linvel_lh.magnitude_squared() >= threshold * threshold
+}
 
 #[inline]
 fn clamp_rh_vec3_magnitude(v: Vec3, max_mag: f32) -> Vec3 {
@@ -199,8 +213,8 @@ impl Default for PhysicsWorld {
 impl PhysicsWorld {
     pub fn create_physics_world() -> Self {
         let mut integration_parameters = IntegrationParameters::default();
-        integration_parameters.num_solver_iterations = 12;
-        integration_parameters.num_internal_pgs_iterations = 2;
+        integration_parameters.num_solver_iterations = ITEM_ONLY_SOLVER_ITERATIONS;
+        integration_parameters.num_internal_pgs_iterations = ITEM_ONLY_INTERNAL_PGS_ITERATIONS;
         Self {
             _gravity: Vec3::new(0.0, DEFAULT_GRAVITY_Y, 0.0),
             _integration_parameters: integration_parameters,
@@ -271,20 +285,6 @@ impl PhysicsWorld {
         let angvel_lh = clamp_vec3_magnitude(desc._angular_velocity, MAX_DYNAMIC_ITEM_ANGULAR_SPEED);
 
         let is_sphere = matches!(desc._shape, DynamicItemShape::Sphere { .. });
-        let rb = RigidBodyBuilder::dynamic()
-            .pose(pose_rh)
-            .linvel(lh_to_rh_polar(&linvel_lh))
-            .angvel(lh_to_rh_axial(&angvel_lh))
-            .ccd_enabled(true)
-            .linear_damping(DYNAMIC_ITEM_LINEAR_DAMPING)
-            .angular_damping(if is_sphere {
-                DYNAMIC_ITEM_ANGULAR_DAMPING_SPHERE
-            } else {
-                DYNAMIC_ITEM_ANGULAR_DAMPING_DEFAULT
-            })
-            .build();
-        let rb_handle = self._rigid_body_set.insert(rb);
-
         let (shape, radius_hint) = match desc._shape {
             DynamicItemShape::Sphere { _radius } => {
                 let r = _radius.clamp(0.08, 2.0);
@@ -302,6 +302,20 @@ impl PhysicsWorld {
                 (SharedShape::capsule_y(hh, r), r)
             }
         };
+
+        let rb = RigidBodyBuilder::dynamic()
+            .pose(pose_rh)
+            .linvel(lh_to_rh_polar(&linvel_lh))
+            .angvel(lh_to_rh_axial(&angvel_lh))
+            .ccd_enabled(should_enable_dynamic_item_ccd(&linvel_lh, radius_hint))
+            .linear_damping(DYNAMIC_ITEM_LINEAR_DAMPING)
+            .angular_damping(if is_sphere {
+                DYNAMIC_ITEM_ANGULAR_DAMPING_SPHERE
+            } else {
+                DYNAMIC_ITEM_ANGULAR_DAMPING_DEFAULT
+            })
+            .build();
+        let rb_handle = self._rigid_body_set.insert(rb);
 
         let col = ColliderBuilder::new(shape)
             .restitution(desc._restitution.clamp(0.0, 0.9))
@@ -354,6 +368,11 @@ impl PhysicsWorld {
             && let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle)
         {
             rb.apply_impulse(lh_to_rh_polar(impulse_lh), true);
+            let linvel_lh = rh_to_lh_polar(rb.linvel());
+            let want_ccd = should_enable_dynamic_item_ccd(&linvel_lh, entry._radius_hint);
+            if rb.is_ccd_enabled() != want_ccd {
+                rb.enable_ccd(want_ccd);
+            }
             rb.wake_up(true);
         }
     }
@@ -372,6 +391,10 @@ impl PhysicsWorld {
         {
             let clamped_lin = clamp_vec3_magnitude(*linvel_lh, MAX_DYNAMIC_ITEM_LINEAR_SPEED);
             rb.set_linvel(lh_to_rh_polar(&clamped_lin), true);
+            let want_ccd = should_enable_dynamic_item_ccd(&clamped_lin, entry._radius_hint);
+            if rb.is_ccd_enabled() != want_ccd {
+                rb.enable_ccd(want_ccd);
+            }
             if let Some(ang) = angvel_lh
                 && is_finite_vec3(ang)
             {
@@ -400,6 +423,10 @@ impl PhysicsWorld {
                 MAX_DYNAMIC_ITEM_LINEAR_SPEED,
             );
             rb.set_linvel(lh_to_rh_polar(&new_lin), true);
+            let want_ccd = should_enable_dynamic_item_ccd(&new_lin, entry._radius_hint);
+            if rb.is_ccd_enabled() != want_ccd {
+                rb.enable_ccd(want_ccd);
+            }
             if let Some(delta_ang) = delta_angvel_lh
                 && is_finite_vec3(delta_ang)
             {
@@ -634,12 +661,16 @@ impl PhysicsWorld {
                 continue;
             };
             let bone_world = object_world_transform * bone_model;
-            let (raw_bone_pos_lh, _bone_rot_lh, bone_scale) = decompose_lh_matrix(&bone_world);
+            let (raw_bone_pos_lh, bone_rot_lh, bone_scale) = decompose_lh_matrix(&bone_world);
             if !is_finite_vec3(&raw_bone_pos_lh) {
                 continue;
             }
             let bone_pos_lh = raw_bone_pos_lh + lift_lh;
-            let (raw_cap_pos_lh, cap_rot_lh) = compute_capsule_world_pose_lh(object_world_transform, bone_model, spec);
+            let uq_bone = UnitQuaternion::from_quaternion(bone_rot_lh.normalize());
+            let rel_scale = bone_scale / spec._rest_scale.max(1e-4);
+            let scaled_offset = spec._local_offset.component_mul(&rel_scale);
+            let raw_cap_pos_lh = raw_bone_pos_lh + uq_bone * scaled_offset;
+            let cap_rot_lh = (bone_rot_lh * spec._local_rot).normalize();
             let cap_pos_lh = raw_cap_pos_lh + lift_lh;
             let pose_rh = lh_to_rh_pose(&cap_pos_lh, &cap_rot_lh);
 
@@ -1111,178 +1142,205 @@ impl PhysicsWorld {
     }
 
     pub fn step(&mut self, fixed_dt: f32, height_map: Option<&HeightMapData>, sea_height: Option<f32>) {
-        if !self._rigid_body_set.iter().any(|(_, rb)| rb.is_dynamic() && !rb.is_sleeping()) {
+        let has_awake_body = self._rigid_body_set.iter().any(|(_, rb)| rb.is_dynamic() && !rb.is_sleeping());
+        let has_active_ragdoll = self._ragdolls.values().any(|r| !r._is_frozen);
+        if !has_awake_body && !has_active_ragdoll {
             return;
         }
         let dt = fixed_dt.clamp(1.0 / 240.0, 1.0 / 20.0);
-        self._integration_parameters.dt = dt;
 
-        // Pre-step underwater buoyancy/drag for dynamic items
-        let valid_sea = sea_height.filter(|sh| sh.is_finite() && *sh > -1e10);
-        for entry in self._dynamic_items.values() {
-            if let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle) {
+        if has_awake_body {
+            self._integration_parameters.dt = dt;
+
+            // Pre-step underwater buoyancy/drag for dynamic items
+            let valid_sea = sea_height.filter(|sh| sh.is_finite() && *sh > -1e10);
+            for entry in self._dynamic_items.values() {
+                if let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle) {
+                    if rb.is_sleeping() {
+                        continue;
+                    }
+                    let pos_y = rb.translation().y;
+                    if let Some(sh) = valid_sea
+                        && pos_y < sh
+                    {
+                        rb.set_gravity_scale(DYNAMIC_ITEM_WATER_GRAVITY_SCALE, true);
+                        let drag = (-DYNAMIC_ITEM_WATER_DRAG * dt).exp();
+                        rb.set_linvel(rb.linvel() * drag, true);
+                        rb.set_angvel(rb.angvel() * drag, true);
+                    } else {
+                        rb.set_gravity_scale(1.0, false);
+                    }
+                }
+            }
+
+            if has_active_ragdoll {
+                self._integration_parameters.num_solver_iterations = RAGDOLL_SOLVER_ITERATIONS;
+                self._integration_parameters.num_internal_pgs_iterations = RAGDOLL_INTERNAL_PGS_ITERATIONS;
+            } else {
+                self._integration_parameters.num_solver_iterations = ITEM_ONLY_SOLVER_ITERATIONS;
+                self._integration_parameters.num_internal_pgs_iterations = ITEM_ONLY_INTERNAL_PGS_ITERATIONS;
+            }
+
+            self._physics_pipeline.step(
+                self._gravity,
+                &self._integration_parameters,
+                &mut self._island_manager,
+                &mut self._broad_phase,
+                &mut self._narrow_phase,
+                &mut self._rigid_body_set,
+                &mut self._collider_set,
+                &mut self._impulse_joint_set,
+                &mut self._multibody_joint_set,
+                &mut self._soft_body_set,
+                &mut self._ccd_solver,
+                &(),
+                &(),
+            );
+            self._broad_phase_dirty = false;
+
+            // Post-step dynamic item contact recording, rolling drag, velocity clamp, NaN guard, and HeightMap floor safety
+            for entry in self._dynamic_items.values_mut() {
+                entry._elapsed_sec += dt;
+                let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle) else {
+                    continue;
+                };
                 if rb.is_sleeping() {
                     continue;
                 }
-                let pos_y = rb.translation().y;
-                if let Some(sh) = valid_sea
-                    && pos_y < sh
-                {
-                    rb.set_gravity_scale(DYNAMIC_ITEM_WATER_GRAVITY_SCALE, true);
-                    let drag = (-DYNAMIC_ITEM_WATER_DRAG * dt).exp();
-                    rb.set_linvel(rb.linvel() * drag, true);
-                    rb.set_angvel(rb.angvel() * drag, true);
+                let mut pos_lh = rh_to_lh_polar(rb.translation());
+                let mut linvel_lh = rh_to_lh_polar(rb.linvel());
+                let mut angvel_lh = rh_to_lh_axial(rb.angvel());
+
+                if !is_finite_vec3(&pos_lh) || !is_finite_vec3(&linvel_lh) || !is_finite_vec3(&angvel_lh) {
+                    linvel_lh = Vector3::zeros();
+                    angvel_lh = Vector3::zeros();
+                    rb.set_linvel(Vec3::ZERO, false);
+                    rb.set_angvel(Vec3::ZERO, false);
                 } else {
-                    rb.set_gravity_scale(1.0, false);
-                }
-            }
-        }
-
-        self._physics_pipeline.step(
-            self._gravity,
-            &self._integration_parameters,
-            &mut self._island_manager,
-            &mut self._broad_phase,
-            &mut self._narrow_phase,
-            &mut self._rigid_body_set,
-            &mut self._collider_set,
-            &mut self._impulse_joint_set,
-            &mut self._multibody_joint_set,
-            &mut self._soft_body_set,
-            &mut self._ccd_solver,
-            &(),
-            &(),
-        );
-        self._broad_phase_dirty = false;
-
-        // Post-step dynamic item contact recording, rolling drag, velocity clamp, NaN guard, and HeightMap floor safety
-        for entry in self._dynamic_items.values_mut() {
-            entry._elapsed_sec += dt;
-            let Some(rb) = self._rigid_body_set.get_mut(entry._body_handle) else {
-                continue;
-            };
-            let mut pos_lh = rh_to_lh_polar(rb.translation());
-            let mut linvel_lh = rh_to_lh_polar(rb.linvel());
-            let mut angvel_lh = rh_to_lh_axial(rb.angvel());
-
-            if !is_finite_vec3(&pos_lh) || !is_finite_vec3(&linvel_lh) || !is_finite_vec3(&angvel_lh) {
-                linvel_lh = Vector3::zeros();
-                angvel_lh = Vector3::zeros();
-                rb.set_linvel(Vec3::ZERO, false);
-                rb.set_angvel(Vec3::ZERO, false);
-            } else {
-                let clamped_lin = clamp_vec3_magnitude(linvel_lh, MAX_DYNAMIC_ITEM_LINEAR_SPEED);
-                let clamped_ang = clamp_vec3_magnitude(angvel_lh, MAX_DYNAMIC_ITEM_ANGULAR_SPEED);
-                if clamped_lin != linvel_lh {
-                    linvel_lh = clamped_lin;
-                    rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
-                }
-                if clamped_ang != angvel_lh {
-                    angvel_lh = clamped_ang;
-                    rb.set_angvel(lh_to_rh_axial(&angvel_lh), false);
-                }
-            }
-
-            let mut ground_y_opt: Option<f32> = None;
-            if let Some(hm) = height_map
-                && hm.is_initialized()
-                && is_finite_vec3(&pos_lh)
-            {
-                let ground_y = hm.get_height_bilinear(&pos_lh, 0);
-                ground_y_opt = Some(ground_y);
-                let min_y = ground_y + entry._radius_hint * 0.5;
-                if pos_lh.y < min_y {
-                    pos_lh.y = min_y;
-                    rb.set_translation(lh_to_rh_polar(&pos_lh), false);
-                    if linvel_lh.y < 0.0 {
-                        linvel_lh.y = 0.0;
+                    let clamped_lin = clamp_vec3_magnitude(linvel_lh, MAX_DYNAMIC_ITEM_LINEAR_SPEED);
+                    let clamped_ang = clamp_vec3_magnitude(angvel_lh, MAX_DYNAMIC_ITEM_ANGULAR_SPEED);
+                    if clamped_lin != linvel_lh {
+                        linvel_lh = clamped_lin;
                         rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
                     }
-                }
-            }
-
-            // Record active contact pairs against static scene objects
-            let mut has_any_contact = false;
-            let impact_speed = linvel_lh.magnitude();
-            let col_handle = entry._collider_handle;
-            for pair in self._narrow_phase.contact_pairs_with(col_handle) {
-                if !pair.has_any_active_contact() {
-                    continue;
-                }
-                has_any_contact = true;
-                let other = if pair.collider1 == col_handle {
-                    pair.collider2
-                } else {
-                    pair.collider1
-                };
-                if let Some(&scene_id) = self._collider_to_scene_object.get(&other)
-                    && !entry._last_hit_static_ids.contains(&scene_id)
-                {
-                    entry._last_hit_static_ids.push(scene_id);
-                    if impact_speed > entry._last_max_impact_speed {
-                        entry._last_max_impact_speed = impact_speed;
+                    if clamped_ang != angvel_lh {
+                        angvel_lh = clamped_ang;
+                        rb.set_angvel(lh_to_rh_axial(&angvel_lh), false);
                     }
                 }
-            }
 
-            // Apply rolling/sliding ground drag only on flat/gentle slopes so spheres settle crisply
-            // on grass without stalling on steeper hills.
-            let is_grounded = has_any_contact
-                || ground_y_opt.is_some_and(|gy| pos_lh.y <= gy + entry._radius_hint * 1.2 && linvel_lh.y.abs() < 1.2);
-            if is_grounded && !rb.is_sleeping() {
-                let is_gentle_slope = if let Some(hm) = height_map
+                let mut ground_y_opt: Option<f32> = None;
+                if let Some(hm) = height_map
                     && hm.is_initialized()
+                    && is_finite_vec3(&pos_lh)
                 {
-                    let eps = 0.35;
-                    let hx = hm.get_height_bilinear(&Vector3::new(pos_lh.x + eps, pos_lh.y, pos_lh.z), 0)
-                        - hm.get_height_bilinear(&Vector3::new(pos_lh.x - eps, pos_lh.y, pos_lh.z), 0);
-                    let hz = hm.get_height_bilinear(&Vector3::new(pos_lh.x, pos_lh.y, pos_lh.z + eps), 0)
-                        - hm.get_height_bilinear(&Vector3::new(pos_lh.x, pos_lh.y, pos_lh.z - eps), 0);
-                    let normal = Vector3::new(-hx, 2.0 * eps, -hz).normalize();
-                    normal.y >= DYNAMIC_ITEM_GENTLE_SLOPE_NORMAL_Y
-                } else {
-                    true
-                };
-                if is_gentle_slope {
-                    let drag_rate = if entry._is_sphere {
-                        DYNAMIC_ITEM_GROUND_ROLL_DRAG_SPHERE
-                    } else {
-                        DYNAMIC_ITEM_GROUND_SLIDE_DRAG
-                    };
-                    let factor = (-drag_rate * dt).exp();
-                    linvel_lh.x *= factor;
-                    linvel_lh.z *= factor;
-                    angvel_lh *= factor;
-
-                    let horiz_speed = (linvel_lh.x * linvel_lh.x + linvel_lh.z * linvel_lh.z).sqrt();
-                    if horiz_speed < DYNAMIC_ITEM_SLOW_STOP_SPEED && linvel_lh.y.abs() < 0.4 {
-                        let new_horiz = (horiz_speed - DYNAMIC_ITEM_SLOW_STOP_DECEL * dt).max(0.0);
-                        if horiz_speed > 1e-5 {
-                            let scale = new_horiz / horiz_speed;
-                            linvel_lh.x *= scale;
-                            linvel_lh.z *= scale;
-                        } else {
-                            linvel_lh.x = 0.0;
-                            linvel_lh.z = 0.0;
+                    let ground_y = hm.get_height_bilinear(&pos_lh, 0);
+                    ground_y_opt = Some(ground_y);
+                    let min_y = ground_y + entry._radius_hint * 0.5;
+                    if pos_lh.y < min_y {
+                        pos_lh.y = min_y;
+                        rb.set_translation(lh_to_rh_polar(&pos_lh), false);
+                        if linvel_lh.y < 0.0 {
+                            linvel_lh.y = 0.0;
+                            rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
                         }
-                        angvel_lh *= (-DYNAMIC_ITEM_SLOW_SPIN_DRAG * dt).exp();
                     }
-
-                    rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
-                    rb.set_angvel(lh_to_rh_axial(&angvel_lh), false);
                 }
-            }
 
-            let speed = linvel_lh.magnitude();
-            let tangential_spin_speed = angvel_lh.magnitude() * entry._radius_hint.max(0.08);
-            if speed < DYNAMIC_ITEM_SLEEP_LINEAR_SPEED && tangential_spin_speed < DYNAMIC_ITEM_SLEEP_TANGENTIAL_SPEED {
-                entry._low_speed_timer_sec += dt;
-            } else {
-                entry._low_speed_timer_sec = 0.0;
+                // Record active contact pairs against static scene objects
+                let mut has_any_contact = false;
+                let impact_speed = linvel_lh.magnitude();
+                let col_handle = entry._collider_handle;
+                for pair in self._narrow_phase.contact_pairs_with(col_handle) {
+                    if !pair.has_any_active_contact() {
+                        continue;
+                    }
+                    has_any_contact = true;
+                    let other = if pair.collider1 == col_handle {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
+                    if let Some(&scene_id) = self._collider_to_scene_object.get(&other)
+                        && !entry._last_hit_static_ids.contains(&scene_id)
+                    {
+                        entry._last_hit_static_ids.push(scene_id);
+                        if impact_speed > entry._last_max_impact_speed {
+                            entry._last_max_impact_speed = impact_speed;
+                        }
+                    }
+                }
+
+                // Apply rolling/sliding ground drag only on flat/gentle slopes so spheres settle crisply
+                // on grass without stalling on steeper hills.
+                let is_grounded = has_any_contact
+                    || ground_y_opt
+                        .is_some_and(|gy| pos_lh.y <= gy + entry._radius_hint * 1.2 && linvel_lh.y.abs() < 1.2);
+                if is_grounded && !rb.is_sleeping() {
+                    let is_gentle_slope = if let Some(hm) = height_map
+                        && hm.is_initialized()
+                    {
+                        let eps = 0.35;
+                        let hx = hm.get_height_bilinear(&Vector3::new(pos_lh.x + eps, pos_lh.y, pos_lh.z), 0)
+                            - hm.get_height_bilinear(&Vector3::new(pos_lh.x - eps, pos_lh.y, pos_lh.z), 0);
+                        let hz = hm.get_height_bilinear(&Vector3::new(pos_lh.x, pos_lh.y, pos_lh.z + eps), 0)
+                            - hm.get_height_bilinear(&Vector3::new(pos_lh.x, pos_lh.y, pos_lh.z - eps), 0);
+                        let normal = Vector3::new(-hx, 2.0 * eps, -hz).normalize();
+                        normal.y >= DYNAMIC_ITEM_GENTLE_SLOPE_NORMAL_Y
+                    } else {
+                        true
+                    };
+                    if is_gentle_slope {
+                        let drag_rate = if entry._is_sphere {
+                            DYNAMIC_ITEM_GROUND_ROLL_DRAG_SPHERE
+                        } else {
+                            DYNAMIC_ITEM_GROUND_SLIDE_DRAG
+                        };
+                        let factor = (-drag_rate * dt).exp();
+                        linvel_lh.x *= factor;
+                        linvel_lh.z *= factor;
+                        angvel_lh *= factor;
+
+                        let horiz_speed = (linvel_lh.x * linvel_lh.x + linvel_lh.z * linvel_lh.z).sqrt();
+                        if horiz_speed < DYNAMIC_ITEM_SLOW_STOP_SPEED && linvel_lh.y.abs() < 0.4 {
+                            let new_horiz = (horiz_speed - DYNAMIC_ITEM_SLOW_STOP_DECEL * dt).max(0.0);
+                            if horiz_speed > 1e-5 {
+                                let scale = new_horiz / horiz_speed;
+                                linvel_lh.x *= scale;
+                                linvel_lh.z *= scale;
+                            } else {
+                                linvel_lh.x = 0.0;
+                                linvel_lh.z = 0.0;
+                            }
+                            angvel_lh *= (-DYNAMIC_ITEM_SLOW_SPIN_DRAG * dt).exp();
+                        }
+
+                        rb.set_linvel(lh_to_rh_polar(&linvel_lh), false);
+                        rb.set_angvel(lh_to_rh_axial(&angvel_lh), false);
+                    }
+                }
+
+                let want_ccd = should_enable_dynamic_item_ccd(&linvel_lh, entry._radius_hint);
+                if rb.is_ccd_enabled() != want_ccd {
+                    rb.enable_ccd(want_ccd);
+                }
+                let speed = linvel_lh.magnitude();
+                let tangential_spin_speed = angvel_lh.magnitude() * entry._radius_hint.max(0.08);
+                if speed < DYNAMIC_ITEM_SLEEP_LINEAR_SPEED
+                    && tangential_spin_speed < DYNAMIC_ITEM_SLEEP_TANGENTIAL_SPEED
+                {
+                    entry._low_speed_timer_sec += dt;
+                } else {
+                    entry._low_speed_timer_sec = 0.0;
+                }
             }
         }
 
-        // Post-step ragdoll clamping, floor safety, and auto-freeze
+        if !has_active_ragdoll {
+            return;
+        }
+
+        // Post-step ragdoll clamping, floor safety, and auto-freeze (always ticks even if all bones fell asleep)
         let mut to_freeze: Vec<u64> = Vec::new();
         for (&ragdoll_id, ragdoll) in self._ragdolls.iter_mut() {
             if ragdoll._is_frozen {
@@ -1294,11 +1352,15 @@ impl PhysicsWorld {
             let mut min_lin_y = 0.0_f32;
             let mut min_ground_clearance = f32::MAX;
             let mut max_floor_lift = 0.0_f32;
+            let mut all_bones_sleeping = !ragdoll._bones.is_empty();
 
             for bone in &ragdoll._bones {
                 let Some(rb) = self._rigid_body_set.get_mut(bone._body_handle) else {
                     continue;
                 };
+                if !rb.is_sleeping() {
+                    all_bones_sleeping = false;
+                }
                 let pos_lh = rh_to_lh_polar(rb.translation());
                 let mut lin_lh = rh_to_lh_polar(rb.linvel());
                 let mut ang_lh = rh_to_lh_axial(rb.angvel());
@@ -1370,7 +1432,10 @@ impl PhysicsWorld {
             } else {
                 RAGDOLL_MAX_ACTIVE_TIME_SEC
             };
-            if ragdoll._low_speed_timer_sec >= RAGDOLL_SETTLE_TIME_SEC || ragdoll._elapsed_sec >= max_active_sec {
+            if all_bones_sleeping
+                || ragdoll._low_speed_timer_sec >= RAGDOLL_SETTLE_TIME_SEC
+                || ragdoll._elapsed_sec >= max_active_sec
+            {
                 to_freeze.push(ragdoll_id);
             }
         }
@@ -2366,5 +2431,164 @@ mod tests {
                 "tick {tick}: BackFoot.L drifted from BackLowLeg.L: dist={dist:.5}m expected={expected_dist:.5}m"
             );
         }
+    }
+
+    #[test]
+    fn test_adaptive_solver_iterations_switch_with_active_ragdoll() {
+        let mut world = PhysicsWorld::create_physics_world();
+        assert_eq!(
+            world._integration_parameters.num_solver_iterations,
+            ITEM_ONLY_SOLVER_ITERATIONS
+        );
+        assert_eq!(
+            world._integration_parameters.num_internal_pgs_iterations,
+            ITEM_ONLY_INTERNAL_PGS_ITERATIONS
+        );
+
+        let item_id = 101_u128;
+        world.spawn_dynamic_item(
+            item_id,
+            &DynamicItemDesc {
+                _position: Vector3::new(0.0, 2.0, 0.0),
+                _rotation_euler: Vector3::zeros(),
+                _linear_velocity: Vector3::zeros(),
+                _angular_velocity: Vector3::zeros(),
+                _shape: DynamicItemShape::Sphere { _radius: 0.2 },
+                _restitution: 0.1,
+                _friction: 0.7,
+                _mass: 1.0,
+            },
+        );
+        world.step(1.0 / 60.0, None, None);
+        assert_eq!(
+            world._integration_parameters.num_solver_iterations,
+            ITEM_ONLY_SOLVER_ITERATIONS
+        );
+        assert_eq!(
+            world._integration_parameters.num_internal_pgs_iterations,
+            ITEM_ONLY_INTERNAL_PGS_ITERATIONS
+        );
+
+        let (skel, rest_models, profile) = build_mock_humanoid_for_ragdoll_test();
+        let rid = world
+            .spawn_ragdoll(
+                &nalgebra::Matrix4::new_translation(&Vector3::new(0.0, 2.0, 0.0)),
+                &skel,
+                &rest_models,
+                &profile,
+                None,
+                &Vector3::new(0.0, 0.0, 2.0),
+                false,
+            )
+            .expect("ragdoll should spawn");
+        world.step(1.0 / 60.0, None, None);
+        assert_eq!(
+            world._integration_parameters.num_solver_iterations,
+            RAGDOLL_SOLVER_ITERATIONS
+        );
+        assert_eq!(
+            world._integration_parameters.num_internal_pgs_iterations,
+            RAGDOLL_INTERNAL_PGS_ITERATIONS
+        );
+
+        world.freeze_ragdoll_by_id(rid);
+        world.step(1.0 / 60.0, None, None);
+        assert_eq!(
+            world._integration_parameters.num_solver_iterations,
+            ITEM_ONLY_SOLVER_ITERATIONS
+        );
+        assert_eq!(
+            world._integration_parameters.num_internal_pgs_iterations,
+            ITEM_ONLY_INTERNAL_PGS_ITERATIONS
+        );
+    }
+
+    #[test]
+    fn test_dynamic_item_speed_gated_ccd_toggles_with_speed() {
+        let mut world = PhysicsWorld::create_physics_world();
+        let fast_id = 201_u128;
+        let slow_id = 202_u128;
+
+        world.spawn_dynamic_item(
+            fast_id,
+            &DynamicItemDesc {
+                _position: Vector3::new(0.0, 5.0, 0.0),
+                _rotation_euler: Vector3::zeros(),
+                _linear_velocity: Vector3::new(0.0, 0.0, 20.0),
+                _angular_velocity: Vector3::zeros(),
+                _shape: DynamicItemShape::Sphere { _radius: 0.15 },
+                _restitution: 0.2,
+                _friction: 0.5,
+                _mass: 1.0,
+            },
+        );
+        world.spawn_dynamic_item(
+            slow_id,
+            &DynamicItemDesc {
+                _position: Vector3::new(5.0, 5.0, 0.0),
+                _rotation_euler: Vector3::zeros(),
+                _linear_velocity: Vector3::new(0.0, 0.0, 0.5),
+                _angular_velocity: Vector3::zeros(),
+                _shape: DynamicItemShape::Sphere { _radius: 0.15 },
+                _restitution: 0.2,
+                _friction: 0.5,
+                _mass: 1.0,
+            },
+        );
+
+        let fast_rb = world._dynamic_items[&fast_id]._body_handle;
+        let slow_rb = world._dynamic_items[&slow_id]._body_handle;
+        assert!(
+            world._rigid_body_set[fast_rb].is_ccd_enabled(),
+            "fast thrown item must enable CCD"
+        );
+        assert!(
+            !world._rigid_body_set[slow_rb].is_ccd_enabled(),
+            "slow dropped item must disable CCD"
+        );
+
+        world.set_dynamic_item_velocity(fast_id, &Vector3::new(0.0, 0.0, 0.5), None);
+        assert!(
+            !world._rigid_body_set[fast_rb].is_ccd_enabled(),
+            "slowed item must disable CCD"
+        );
+
+        world.apply_dynamic_item_velocity_delta(slow_id, &Vector3::new(0.0, 0.0, 12.0), None);
+        assert!(
+            world._rigid_body_set[slow_rb].is_ccd_enabled(),
+            "accelerated item must re-enable CCD"
+        );
+    }
+
+    #[test]
+    fn test_sleeping_ragdoll_still_auto_freezes_when_no_bodies_awake() {
+        let (skel, rest_models, profile) = build_mock_humanoid_for_ragdoll_test();
+        let mut world = PhysicsWorld::create_physics_world();
+        let rid = world
+            .spawn_ragdoll(
+                &nalgebra::Matrix4::new_translation(&Vector3::new(0.0, 1.0, 0.0)),
+                &skel,
+                &rest_models,
+                &profile,
+                None,
+                &Vector3::zeros(),
+                false,
+            )
+            .expect("ragdoll should spawn");
+        assert_eq!(world.active_ragdoll_count(), 1);
+
+        let handles: Vec<RigidBodyHandle> = world._ragdolls[&rid]._bones.iter().map(|b| b._body_handle).collect();
+        for h in handles {
+            if let Some(rb) = world._rigid_body_set.get_mut(h) {
+                rb.sleep();
+            }
+        }
+
+        world.step(1.0 / 60.0, None, None);
+        assert!(
+            world.is_ragdoll_frozen(rid),
+            "sleeping ragdoll must auto-freeze even when no dynamic bodies are awake"
+        );
+        assert_eq!(world.active_ragdoll_count(), 0);
     }
 }
