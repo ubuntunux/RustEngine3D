@@ -38,10 +38,11 @@ pub fn initialize_logger(log_level: LevelFilter) {
 
     if constants::is_development() {
         builder.target(env_logger::Target::Stdout);
-    } else {
-        let log_file = File::create(".log").expect("Could not create log file");
+    } else if let Ok(log_file) = File::create(".log") {
         let writer = std::io::BufWriter::new(log_file);
         builder.target(env_logger::Target::Pipe(Box::new(writer)));
+    } else {
+        builder.target(env_logger::Target::Stdout);
     }
 
     builder.init();
