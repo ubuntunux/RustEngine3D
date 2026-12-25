@@ -7,6 +7,7 @@ use crate::renderer::renderer_data::RendererData;
 use crate::vulkan_context::descriptor::{DescriptorDataCreateInfo, DescriptorResourceType};
 use crate::vulkan_context::render_pass::RenderPassDataCreateInfo;
 use ash::vk;
+use nalgebra::Vector4;
 use serde::{Deserialize, Serialize};
 
 #[repr(C)]
@@ -15,12 +16,22 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct PushConstant_RenderObject {
     pub push_constant_base: PushConstant_RenderObjectBase,
+    pub _emissive_color: Vector4<f32>,
+    pub _emissive_intensity: f32,
+    pub _emissive_pad0: f32,
+    pub _emissive_pad1: f32,
+    pub _emissive_pad2: f32,
 }
 
 impl Default for PushConstant_RenderObject {
     fn default() -> PushConstant_RenderObject {
         PushConstant_RenderObject {
             push_constant_base: PushConstant_RenderObjectBase::default(),
+            _emissive_color: Vector4::new(0.0, 0.0, 0.0, 0.0),
+            _emissive_intensity: 1.0,
+            _emissive_pad0: 0.0,
+            _emissive_pad1: 0.0,
+            _emissive_pad2: 0.0,
         }
     }
 }
@@ -33,10 +44,30 @@ impl PushConstantName for PushConstant_RenderObject {
 
 impl PushConstant for PushConstant_RenderObject {
     fn get_push_constant_parameter(&self, key: &str) -> PushConstantParameter {
-        self.push_constant_base.get_push_constant_parameter(key)
+        match key {
+            "_emissive_color" => PushConstantParameter::Float4(self._emissive_color),
+            "_emissive_intensity" => PushConstantParameter::Float(self._emissive_intensity),
+            _ => self.push_constant_base.get_push_constant_parameter(key),
+        }
     }
     fn set_push_constant_parameter(&mut self, key: &str, value: &PushConstantParameter) -> bool {
-        self.push_constant_base.set_push_constant_parameter(key, value)
+        match key {
+            "_emissive_color" => {
+                if let PushConstantParameter::Float4(color) = value {
+                    self._emissive_color = *color;
+                }
+                true
+            }
+            "_emissive_intensity" => {
+                match value {
+                    PushConstantParameter::Float(intensity) => self._emissive_intensity = *intensity,
+                    PushConstantParameter::Int(intensity) => self._emissive_intensity = *intensity as f32,
+                    _ => {}
+                }
+                true
+            }
+            _ => self.push_constant_base.set_push_constant_parameter(key, value),
+        }
     }
 }
 
@@ -80,4 +111,52 @@ pub fn get_render_pass_data_create_infos(renderer_data: &RendererData) -> Vec<Re
         &get_push_constant_data(),
         &get_descriptor_data_create_infos(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::push_constants::PushConstantSize;
+
+    #[test]
+    fn test_push_constant_render_object_emissive_parameters_and_layout() {
+        let mut pc = PushConstant_RenderObject::default();
+        assert_eq!(pc.get_size(), 64);
+        assert!(pc.get_size() <= 128);
+
+        match pc.get_push_constant_parameter("_emissive_intensity") {
+            PushConstantParameter::Float(v) => assert!((v - 1.0).abs() < 1e-6),
+            other => panic!("expected Float(1.0), got {:?}", other),
+        }
+        match pc.get_push_constant_parameter("_emissive_color") {
+            PushConstantParameter::Float4(v) => assert_eq!(v, Vector4::new(0.0, 0.0, 0.0, 0.0)),
+            other => panic!("expected Float4(0), got {:?}", other),
+        }
+
+        assert!(pc.set_push_constant_parameter("_emissive_intensity", &PushConstantParameter::Float(0.0)));
+        match pc.get_push_constant_parameter("_emissive_intensity") {
+            PushConstantParameter::Float(v) => assert!((v - 0.0).abs() < 1e-6),
+            other => panic!("expected Float(0.0), got {:?}", other),
+        }
+
+        assert!(pc.set_push_constant_parameter("_emissive_intensity", &PushConstantParameter::Int(1)));
+        match pc.get_push_constant_parameter("_emissive_intensity") {
+            PushConstantParameter::Float(v) => assert!((v - 1.0).abs() < 1e-6),
+            other => panic!("expected Float(1.0), got {:?}", other),
+        }
+
+        let red = Vector4::new(1.0, 0.04, 0.01, 1.0);
+        assert!(pc.set_push_constant_parameter("_emissive_color", &PushConstantParameter::Float4(red)));
+        match pc.get_push_constant_parameter("_emissive_color") {
+            PushConstantParameter::Float4(v) => assert_eq!(v, red),
+            other => panic!("expected red Float4, got {:?}", other),
+        }
+
+        let tint = Vector4::new(0.5, 0.6, 0.7, 1.0);
+        assert!(pc.set_push_constant_parameter("_color", &PushConstantParameter::Float4(tint)));
+        match pc.get_push_constant_parameter("_color") {
+            PushConstantParameter::Float4(v) => assert_eq!(v, tint),
+            other => panic!("expected delegated _color, got {:?}", other),
+        }
+    }
 }
