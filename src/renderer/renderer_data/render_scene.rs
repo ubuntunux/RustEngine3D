@@ -137,6 +137,50 @@ impl<'a> RendererData<'a> {
             }
         }
 
+        // Reconstruct CaveMural RT only when stamps/preview change or after RT recreation.
+        if self._cave_mural_dirty {
+            let matinst_key = crate::render_pass::common::render_cave_mural::RENDER_CAVE_MURAL_MATINST_NAME;
+            let pass_name = crate::render_pass::common::render_cave_mural::RENDER_CAVE_MURAL_PASS_NAME;
+            let atlas_loaded =
+                engine_resources._texture_data_map.get("ui/cave_mural_stamps").is_some_and(|e| e.is_loaded());
+            if let Some(matinst_rc) = engine_resources._material_instance_data_map.get(matinst_key) {
+                let _label_mural = ScopedDebugLabel::create_scoped_cmd_label(
+                    renderer_context.get_debug_utils(),
+                    command_buffer,
+                    "render_cave_mural",
+                );
+                let matinst = matinst_rc.borrow();
+                let binding_key = format!("{}/{}", pass_name, pass_name);
+                if let Some(binding) = matinst._pipeline_binding_data_map.get(binding_key.as_str()) {
+                    let render_pass_data = binding.get_render_pass_data().borrow();
+                    let pipeline_data = binding.get_pipeline_data().borrow();
+                    renderer_context.begin_render_pass_pipeline(
+                        command_buffer,
+                        swapchain_index,
+                        &render_pass_data,
+                        &pipeline_data,
+                        None,
+                    );
+                    if atlas_loaded && !self._cave_mural_draws.is_empty() {
+                        renderer_context.bind_descriptor_sets(
+                            command_buffer,
+                            swapchain_index,
+                            binding,
+                            Some(&binding._descriptor_sets),
+                        );
+                        for draw_pc in self._cave_mural_draws.iter() {
+                            renderer_context.upload_push_constant_data(command_buffer, &pipeline_data, draw_pc);
+                            renderer_context.draw_elements(command_buffer, &quad_geometry_data);
+                        }
+                    }
+                    renderer_context.end_render_pass(command_buffer);
+                }
+                if atlas_loaded || self._cave_mural_draws.is_empty() {
+                    self._cave_mural_dirty = false;
+                }
+            }
+        }
+
         // clear gbuffer
         {
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "ClearGBuffer");

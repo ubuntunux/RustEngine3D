@@ -1341,6 +1341,7 @@ impl<'a> RendererContext<'a> {
         self.save_pipeline_cache();
         get_scene_manager_mut().update_render_object_data_resources();
         get_scene_manager_mut().on_render_targets_recreated();
+        get_renderer_data_mut().mark_cave_mural_dirty();
         self.prepare_framebuffer_and_descriptors();
         self.set_is_first_rendering(true);
     }
@@ -1373,6 +1374,7 @@ impl<'a> RendererContext<'a> {
         // set_is_first_rendering(true) clears LightProbeColor* via clear_render_targets();
         // reset light probe timer and any in-flight heightmap gather so aborted frames never draw stale elements.
         get_renderer_data_mut().reset_render_light_probe_time();
+        get_renderer_data_mut().mark_cave_mural_dirty();
         get_scene_manager_mut().on_render_targets_recreated();
         self.set_is_first_rendering(true);
     }

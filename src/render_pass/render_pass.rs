@@ -52,6 +52,7 @@ pub fn get_render_pass_data_create_infos(renderer_data: &RendererData) -> Vec<Re
         common::generate_min_z::get_render_pass_data_create_info(renderer_data),
         common::render_bloom::get_render_pass_data_create_info(renderer_data),
         common::render_bound_box::get_render_pass_data_create_info(renderer_data),
+        common::render_cave_mural::get_render_pass_data_create_info(renderer_data),
         common::render_copy::get_render_pass_data_create_info(renderer_data),
         common::render_color::get_render_pass_data_create_info(renderer_data, vk::Format::R16G16B16A16_SFLOAT),
         common::render_color::get_render_pass_data_create_info(renderer_data, vk::Format::R32_SFLOAT),

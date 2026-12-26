@@ -67,6 +67,7 @@ pub enum RenderTargetType {
     PRECOMPUTED_ATMOSPHERE_DELTA_MIE_SCATTERING,
     PRECOMPUTED_ATMOSPHERE_DELTA_SCATTERING_DENSITY,
     DynamicFontAtlas,
+    CaveMural,
     MaxBound,
 }
 
@@ -518,6 +519,17 @@ pub fn get_render_target_create_infos(renderer_context: &RendererContext) -> Vec
             _texture_mag_filter: vk::Filter::LINEAR,
             _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
             _image_layout_transition: ImageLayoutTransition::TransferUndefToColorAttachementWithTransferSrc,
+            ..Default::default()
+        },
+        TextureCreateInfo {
+            _texture_name: RenderTargetType::CaveMural.to_string(),
+            _texture_width: 2048,
+            _texture_height: 512,
+            _texture_format: vk::Format::R16G16B16A16_SFLOAT,
+            _texture_min_filter: vk::Filter::LINEAR,
+            _texture_mag_filter: vk::Filter::LINEAR,
+            _texture_wrap_mode: vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            _image_layout_transition: ImageLayoutTransition::TransferUndefToColorAttachement,
             ..Default::default()
         },
         TextureCreateInfo {

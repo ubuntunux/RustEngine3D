@@ -310,6 +310,8 @@ pub struct RendererData<'a> {
     pub _moon_light_color: Vector3<f32>,
     pub _is_render_scene: bool,
     pub _need_precompute_environment: bool,
+    pub _cave_mural_draws: Vec<crate::render_pass::common::render_cave_mural::PushConstant_RenderCaveMural>,
+    pub _cave_mural_dirty: bool,
 }
 
 impl<'a> RendererData<'a> {
@@ -897,7 +899,21 @@ impl<'a> RendererData<'a> {
             _moon_light_color: Vector3::new(0.6, 0.5, 0.85) * 0.2,
             _is_render_scene: true,
             _need_precompute_environment: true,
+            _cave_mural_draws: Vec::new(),
+            _cave_mural_dirty: true,
         }
+    }
+
+    pub fn set_cave_mural_draws(
+        &mut self,
+        draws: Vec<crate::render_pass::common::render_cave_mural::PushConstant_RenderCaveMural>,
+    ) {
+        self._cave_mural_draws = draws;
+        self._cave_mural_dirty = true;
+    }
+
+    pub fn mark_cave_mural_dirty(&mut self) {
+        self._cave_mural_dirty = true;
     }
 
     pub fn set_moon_light_color(&mut self, color: Vector3<f32>) {
