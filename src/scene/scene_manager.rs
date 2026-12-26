@@ -769,6 +769,15 @@ impl<'a> SceneManager<'a> {
         object_name: &str,
         render_object_create_info: &RenderObjectCreateInfo,
     ) -> RcRefCell<RenderObjectData<'a>> {
+        self.add_skeletal_render_object_with_collision(object_name, render_object_create_info, None)
+    }
+
+    pub fn add_skeletal_render_object_with_collision(
+        &mut self,
+        object_name: &str,
+        render_object_create_info: &RenderObjectCreateInfo,
+        custom_collision_type: Option<CollisionType>,
+    ) -> RcRefCell<RenderObjectData<'a>> {
         let object_id = self.generate_object_id();
         let model_data = get_engine_resources().get_model_data(&render_object_create_info._model_data_name);
         get_engine_resources().request_model_resources(&model_data.borrow());
@@ -777,7 +786,7 @@ impl<'a> SceneManager<'a> {
             &String::from(object_name),
             model_data,
             &render_object_create_info,
-            None,
+            custom_collision_type,
         );
 
         let entity_id = self._transform_storage.register(transform_object_data);
@@ -1643,13 +1652,15 @@ impl<'a> SceneManager<'a> {
 
         {
             let _prof = crate::utilities::scope_profiler::cpu_profile_scope("Scene.ObjectsReady");
-            let mut socket_attached_keys: Vec<SceneObjectID> = Vec::new();
+            let mut dependent_keys: Vec<SceneObjectID> = Vec::new();
             for (&key, update_object_data) in self._dynamic_update_object_map.iter() {
-                if update_object_data.borrow().has_attached_socket() {
-                    socket_attached_keys.push(key);
+                let obj_borrow = update_object_data.borrow();
+                if obj_borrow.has_attached_socket() || obj_borrow.has_master_pose_leader() {
+                    dependent_keys.push(key);
                     continue;
                 }
-                let was_ready = update_object_data.borrow().is_ready();
+                let was_ready = obj_borrow.is_ready();
+                drop(obj_borrow);
                 update_object_data.borrow_mut().update_render_object_data(delta_time as f32);
                 let obj_ref = update_object_data.borrow();
                 if !was_ready && obj_ref.is_ready() {
@@ -1659,10 +1670,17 @@ impl<'a> SceneManager<'a> {
                     need_refresh_light_probe |= obj_ref._is_render_camera;
                 }
             }
-            for key in socket_attached_keys {
+            for key in dependent_keys {
                 if let Some(update_object_data) = self._dynamic_update_object_map.get(&key) {
                     let was_ready = update_object_data.borrow().is_ready();
+                    let leader_id = update_object_data.borrow().get_master_pose_leader();
                     update_object_data.borrow_mut().update_render_object_data(delta_time as f32);
+                    if let Some(lid) = leader_id
+                        && lid != key
+                        && let Some(leader_obj) = self._skeletal_render_object_map.get(&lid)
+                    {
+                        update_object_data.borrow_mut().sync_from_master_pose_leader(&leader_obj.borrow());
+                    }
                     let obj_ref = update_object_data.borrow();
                     if !was_ready && obj_ref.is_ready() {
                         need_recapture_height_map |= obj_ref._is_render_height_map;

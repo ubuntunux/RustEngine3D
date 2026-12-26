@@ -122,6 +122,11 @@ pub struct RenderObjectData<'a> {
     pub _bone_transform_overrides: Vec<BoneTransformOverride>,
     pub _pause_animation_playback: bool,
     pub _attached_socket: Option<RcRefCell<Socket>>,
+    pub _attached_socket_offset: Matrix4<f32>,
+    pub _master_pose_leader: Option<SceneObjectID>,
+    pub _master_pose_same_bind: Option<bool>,
+    pub _master_pose_bone_remap: Vec<Option<usize>>,
+    pub _master_pose_visible_override: bool,
     pub _world_bound_expand_points: Vec<(Vector3<f32>, f32)>,
     pub _reset_prev_animation_buffer: bool,
     pub _sockets: HashMap<String, RcRefCell<Socket>>,
@@ -214,6 +219,11 @@ impl<'a> RenderObjectData<'a> {
             _bone_transform_overrides: Vec::new(),
             _pause_animation_playback: false,
             _attached_socket: None,
+            _attached_socket_offset: Matrix4::identity(),
+            _master_pose_leader: None,
+            _master_pose_same_bind: None,
+            _master_pose_bone_remap: Vec::new(),
+            _master_pose_visible_override: true,
             _world_bound_expand_points: Vec::new(),
             _reset_prev_animation_buffer: false,
             _sockets: sockets,
@@ -340,6 +350,25 @@ impl<'a> RenderObjectData<'a> {
             .collect();
         self._mesh_data = loaded_mesh;
         self._geometry_bound_boxes = geometry_bound_boxes;
+        self._master_pose_same_bind = None;
+        self._master_pose_bone_remap.clear();
+
+        // Resolve parent bone indices for dynamically added sockets before initializing animation buffers.
+        if !self._sockets.is_empty() {
+            let mesh_borrow = self._mesh_data.borrow();
+            for socket in self._sockets.values() {
+                let socket_borrowed = socket.borrow_mut();
+                let mut socket_data = socket_borrowed._socket_data.borrow_mut();
+                if socket_data._parent_bone_index == INVALID_BONE_INDEX && !socket_data._parent_bone.is_empty() {
+                    for skeleton_data in mesh_borrow._skeleton_data_list.iter() {
+                        if let Some(&bone_index) = skeleton_data._bone_index_map.get(&socket_data._parent_bone) {
+                            socket_data._parent_bone_index = bone_index;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         self.update_render_object_data_resources();
         let has_skeletal = self._mesh_data.borrow().has_skeleton() || self._mesh_data.borrow().has_animation_data();
@@ -773,7 +802,8 @@ impl<'a> RenderObjectData<'a> {
     }
 
     pub fn has_animation(&self) -> bool {
-        self._animation_buffer.is_some() && self._animation_play_infos.len() >= AnimationLayer::COUNT
+        (self._animation_buffer.is_some() && self._animation_play_infos.len() >= AnimationLayer::COUNT)
+            || (self._master_pose_leader.is_some() && self._animation_buffer.is_some() && self._bone_count > 0)
     }
 
     pub fn get_bone_count(&self) -> usize {
@@ -970,10 +1000,163 @@ impl<'a> RenderObjectData<'a> {
 
     pub fn set_attached_socket(&mut self, socket: Option<RcRefCell<Socket>>) {
         self._attached_socket = socket;
+        self._attached_socket_offset = Matrix4::identity();
+    }
+
+    pub fn set_attached_socket_with_offset(&mut self, socket: Option<RcRefCell<Socket>>, offset: Matrix4<f32>) {
+        self._attached_socket = socket;
+        self._attached_socket_offset = offset;
     }
 
     pub fn has_attached_socket(&self) -> bool {
         self._attached_socket.is_some()
+    }
+
+    pub fn set_master_pose_leader(&mut self, leader_id: Option<SceneObjectID>) {
+        if self._master_pose_leader != leader_id {
+            self._master_pose_leader = leader_id;
+            self._master_pose_same_bind = None;
+            self._master_pose_bone_remap.clear();
+            self._reset_prev_animation_buffer = true;
+        }
+    }
+
+    pub fn has_master_pose_leader(&self) -> bool {
+        self._master_pose_leader.is_some()
+    }
+
+    pub fn get_master_pose_leader(&self) -> Option<SceneObjectID> {
+        self._master_pose_leader
+    }
+
+    pub fn set_master_pose_visible_override(&mut self, visible: bool) {
+        self._master_pose_visible_override = visible;
+    }
+
+    /// Returns an existing authored socket by name, or creates a dynamic bone-parented socket.
+    /// If the mesh has not finished async loading yet, `_parent_bone_index` is resolved in `check_and_update_ready_state()`.
+    pub fn get_or_create_bone_socket(
+        &mut self,
+        socket_name: &str,
+        bone_name: &str,
+        local_transform: Matrix4<f32>,
+    ) -> RcRefCell<Socket> {
+        if let Some(existing) = self._sockets.get(socket_name) {
+            return existing.clone();
+        }
+        let mut parent_bone_index = INVALID_BONE_INDEX;
+        {
+            let mesh_borrow = self._mesh_data.borrow();
+            for skeleton_data in mesh_borrow._skeleton_data_list.iter() {
+                if let Some(&idx) = skeleton_data._bone_index_map.get(bone_name) {
+                    parent_bone_index = idx;
+                    break;
+                }
+            }
+        }
+        let socket_data = newRcRefCell(crate::scene::socket::SocketData {
+            _socket_name: String::from(socket_name),
+            _parent_bone: String::from(bone_name),
+            _parent_bone_index: parent_bone_index,
+            _local_transform: local_transform,
+        });
+        let socket = newRcRefCell(Socket {
+            _socket_data: socket_data,
+            _transform: Matrix4::identity(),
+        });
+        self._sockets.insert(String::from(socket_name), socket.clone());
+        socket
+    }
+
+    /// Synchronizes visibility, world transforms, bounds, and skinning matrices from a leader skeletal object.
+    /// Identical bone order and inverse-bind matrices copy the leader's buffers directly for zero overhead and exact TAA velocity.
+    pub fn sync_from_master_pose_leader(&mut self, leader: &RenderObjectData<'a>) {
+        self._is_visible = leader.is_visible() && self._master_pose_visible_override;
+        self._prev_transform = leader._prev_transform;
+        self._final_transform = leader._final_transform;
+        self._bounding_box = leader._bounding_box.clone();
+
+        if !self._is_ready || !leader._is_ready || self._bone_count == 0 {
+            return;
+        }
+        let Some(leader_buf) = leader._animation_buffer.as_ref() else {
+            return;
+        };
+        if leader_buf._animation_buffer.is_empty() {
+            return;
+        }
+        if self._animation_buffer.is_none() {
+            self._animation_buffer = Some(AnimationBuffer::create_animation_buffer(self._bone_count));
+        }
+
+        if self._master_pose_same_bind.is_none() {
+            let follower_mesh = self._mesh_data.borrow();
+            let leader_mesh = leader._mesh_data.borrow();
+            if let (Some(f_skel), Some(l_skel)) = (
+                follower_mesh._skeleton_data_list.first(),
+                leader_mesh._skeleton_data_list.first(),
+            ) {
+                let same_count = f_skel._bone_names.len() == l_skel._bone_names.len()
+                    && f_skel._bone_names.len() == self._bone_count
+                    && leader_buf._animation_buffer.len() == self._bone_count;
+                let same_names = same_count && f_skel._bone_names == l_skel._bone_names;
+                let same_inv_bind = same_names
+                    && f_skel._bones.iter().zip(l_skel._bones.iter()).all(|(a, b)| {
+                        a._inv_bind_matrix.iter().zip(b._inv_bind_matrix.iter()).all(|(x, y)| (x - y).abs() <= 1e-3)
+                    });
+                if same_inv_bind {
+                    self._master_pose_same_bind = Some(true);
+                    self._master_pose_bone_remap.clear();
+                } else {
+                    self._master_pose_bone_remap =
+                        f_skel._bone_names.iter().map(|name| l_skel._bone_index_map.get(name).copied()).collect();
+                    self._master_pose_same_bind = Some(false);
+                }
+            }
+        }
+
+        let same_bind = self._master_pose_same_bind.unwrap_or(false);
+        if same_bind {
+            let follower_buf = self._animation_buffer.as_mut().unwrap();
+            if follower_buf._animation_buffer.len() == leader_buf._animation_buffer.len()
+                && follower_buf._prev_animation_buffer.len() == leader_buf._prev_animation_buffer.len()
+            {
+                if self._reset_prev_animation_buffer {
+                    follower_buf._animation_buffer.clone_from(&leader_buf._animation_buffer);
+                    follower_buf._prev_animation_buffer.clone_from(&leader_buf._animation_buffer);
+                    self._reset_prev_animation_buffer = false;
+                } else {
+                    follower_buf._animation_buffer.clone_from(&leader_buf._animation_buffer);
+                    follower_buf._prev_animation_buffer.clone_from(&leader_buf._prev_animation_buffer);
+                }
+            }
+        } else {
+            let follower_mesh = self._mesh_data.borrow();
+            let Some(f_skel) = follower_mesh._skeleton_data_list.first() else {
+                return;
+            };
+            let follower_buf = self._animation_buffer.as_mut().unwrap();
+            if follower_buf._animation_buffer.len() != self._bone_count {
+                *follower_buf = AnimationBuffer::create_animation_buffer(self._bone_count);
+            }
+            follower_buf.swap_animation_buffer();
+            let leader_models = &leader_buf._bone_model_transforms;
+            for bone_index in 0..self._bone_count {
+                let mapped = self._master_pose_bone_remap.get(bone_index).copied().flatten();
+                let mat = if let (Some(li), Some(f_bone)) = (mapped, f_skel._bones.get(bone_index))
+                    && let Some(leader_model) = leader_models.get(li)
+                {
+                    leader_model * f_bone._inv_bind_matrix
+                } else {
+                    Matrix4::identity()
+                };
+                follower_buf._animation_buffer[bone_index] = mat;
+            }
+            if self._reset_prev_animation_buffer {
+                follower_buf._prev_animation_buffer.clone_from(&follower_buf._animation_buffer);
+                self._reset_prev_animation_buffer = false;
+            }
+        }
     }
 
     pub fn set_world_bound_expand_points(&mut self, points: Vec<(Vector3<f32>, f32)>) {
@@ -1013,7 +1196,7 @@ impl<'a> RenderObjectData<'a> {
         self._prev_transform = self._final_transform.clone();
 
         if let Some(ref attached_socket) = self._attached_socket {
-            let socket_transform = attached_socket.borrow()._transform;
+            let socket_transform = attached_socket.borrow()._transform * self._attached_socket_offset;
             self.get_transform_object_data_mut().set_transform(&socket_transform);
         }
 
@@ -1051,7 +1234,7 @@ impl<'a> RenderObjectData<'a> {
             self._bounding_box.expand_with_point(expand_point, *padding);
         }
 
-        if self.has_animation() {
+        if self.has_animation() && self._master_pose_leader.is_none() {
             let mut updated = false;
             if !self._pause_animation_playback {
                 for animation_play_info in self._animation_play_infos.iter_mut() {
@@ -1286,5 +1469,114 @@ mod tests {
             "stale expanded AABB remained: {}",
             obj._bounding_box._max.x
         );
+    }
+
+    #[test]
+    fn test_master_pose_same_bind_remap_and_dynamic_socket() {
+        use crate::scene::animation::{SkeletonData, SkeletonDataCreateInfo, SkeletonHierarchyTree};
+
+        let make_skel = |names: Vec<&str>, inv_binds: Vec<Matrix4<f32>>| -> SkeletonData {
+            let mut root_children = HashMap::new();
+            for name in &names {
+                root_children.insert(
+                    name.to_string(),
+                    SkeletonHierarchyTree {
+                        _children: HashMap::new(),
+                    },
+                );
+            }
+            let info = SkeletonDataCreateInfo {
+                _name: String::from("Armature"),
+                _transform: Matrix4::identity(),
+                _hierarchy: SkeletonHierarchyTree {
+                    _children: root_children,
+                },
+                _bone_names: names.into_iter().map(String::from).collect(),
+                _inv_bind_matrices: inv_binds,
+            };
+            SkeletonData::create_skeleton_data(0, &info)
+        };
+
+        let make_obj = |name: &str, skel: SkeletonData| -> RenderObjectData<'static> {
+            let mesh = newRcRefCell(MeshData {
+                _name: String::from(name),
+                _bound_box: BoundingBox::default(),
+                _skeleton_data_list: vec![skel],
+                _animation_data_list: Vec::new(),
+                _geometry_data_list: Vec::new(),
+            });
+            let model = newRcRefCell(ModelData {
+                _model_data_name: String::from(name),
+                _mesh_name: String::from(name),
+                _local_transform: Matrix4::identity(),
+                _mesh_data: mesh,
+                _is_render_camera: true,
+                _is_render_shadow: true,
+                _material_instance_data_list: Vec::new(),
+                _collision: CollisionData::default(),
+                _compound_collisions: Vec::new(),
+                _socket_data_map: HashMap::new(),
+            });
+            let (mut obj, _) = RenderObjectData::create_render_object_data(
+                uuid::Uuid::new_v4(),
+                &String::from(name),
+                &model,
+                &RenderObjectCreateInfo::default(),
+                Some(CollisionType::NONE),
+            );
+            obj._is_ready = true;
+            obj._bone_count = obj._mesh_data.borrow()._skeleton_data_list[0]._bone_names.len();
+            obj._animation_buffer = Some(AnimationBuffer::create_animation_buffer(obj._bone_count));
+            obj
+        };
+
+        let inv0 = Matrix4::new_translation(&Vector3::new(0.0, -1.0, 0.0));
+        let inv1 = Matrix4::new_translation(&Vector3::new(1.0, -2.0, 0.0));
+        let mut leader = make_obj("leader", make_skel(vec!["Hips", "Head"], vec![inv0, inv1]));
+        let mut same_follower = make_obj("same", make_skel(vec!["Hips", "Head"], vec![inv0, inv1]));
+        same_follower.set_master_pose_leader(Some(leader._object_id));
+
+        leader._final_transform = Matrix4::new_translation(&Vector3::new(3.0, 0.0, 5.0));
+        leader._prev_transform = Matrix4::new_translation(&Vector3::new(2.0, 0.0, 5.0));
+        let pose0 = Matrix4::new_translation(&Vector3::new(0.0, 1.5, 0.0));
+        let pose1 = Matrix4::new_translation(&Vector3::new(0.0, 2.5, 0.0));
+        {
+            let lbuf = leader._animation_buffer.as_mut().unwrap();
+            lbuf._bone_model_transforms = vec![pose0, pose1];
+            lbuf._animation_buffer = vec![pose0 * inv0, pose1 * inv1];
+            lbuf._prev_animation_buffer = vec![Matrix4::identity(), Matrix4::identity()];
+        }
+        same_follower.sync_from_master_pose_leader(&leader);
+        assert_eq!(same_follower._master_pose_same_bind, Some(true));
+        assert_eq!(same_follower._final_transform, leader._final_transform);
+        assert_eq!(
+            same_follower._animation_buffer.as_ref().unwrap()._animation_buffer,
+            leader._animation_buffer.as_ref().unwrap()._animation_buffer
+        );
+        assert!(same_follower.has_animation());
+
+        // Cross-bind remap (reversed bone order and different inverse bind matrix)
+        let alt_inv_head = Matrix4::new_translation(&Vector3::new(0.5, -2.0, 0.0));
+        let mut alt_follower = make_obj("alt", make_skel(vec!["Head", "Hips"], vec![alt_inv_head, inv0]));
+        alt_follower.set_master_pose_leader(Some(leader._object_id));
+        alt_follower.sync_from_master_pose_leader(&leader);
+        assert_eq!(alt_follower._master_pose_same_bind, Some(false));
+        assert_eq!(
+            alt_follower._animation_buffer.as_ref().unwrap()._animation_buffer[0],
+            pose1 * alt_inv_head
+        );
+        assert_eq!(
+            alt_follower._animation_buffer.as_ref().unwrap()._animation_buffer[1],
+            pose0 * inv0
+        );
+
+        // Visibility override combines with leader visibility
+        same_follower.set_master_pose_visible_override(false);
+        same_follower.sync_from_master_pose_leader(&leader);
+        assert!(!same_follower._is_visible);
+
+        // Dynamic bone socket creation resolves parent bone index immediately when mesh is ready
+        let sock = leader.get_or_create_bone_socket("SOCKET_HEAD", "Head", Matrix4::identity());
+        assert_eq!(sock.borrow()._socket_data.borrow()._parent_bone_index, 1);
     }
 }

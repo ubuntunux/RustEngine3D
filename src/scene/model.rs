@@ -223,9 +223,11 @@ impl<'a> ModelData<'a> {
     }
 
     pub fn has_skeletal_animation_or_material(&self) -> bool {
-        if self._mesh_data.borrow().has_animation_data() {
+        let mesh = self._mesh_data.borrow();
+        if mesh.has_animation_data() || mesh.has_skeleton() {
             return true;
         }
+        drop(mesh);
         self._material_instance_data_list
             .iter()
             .any(|material_instance| material_instance.borrow().is_skeletal_material_instance())
