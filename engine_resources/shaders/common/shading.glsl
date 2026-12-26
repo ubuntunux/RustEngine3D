@@ -851,8 +851,11 @@ void apply_image_based_lighting(
 
     // Supplement with physical hemisphere sky irradiance fallback & gentle cave/dawn floor without washing out shadows
     float sky_hemi = bent_normal.y * 0.5 + 0.5;
+    float day_ambient = smoothstep(-0.28, 0.14, sun_direction.y);
     vec3 sky_irrad_fill = (scene_sky_irradiance / PI) * mix(0.40, 1.0, sky_hemi) * 0.70;
-    vec3 min_ambient_fill = mix(vec3(0.04, 0.038, 0.034), vec3(0.045, 0.052, 0.065), sky_hemi);
+    vec3 day_min_fill = mix(vec3(0.04, 0.038, 0.034), vec3(0.045, 0.052, 0.065), sky_hemi);
+    vec3 night_min_fill = mix(vec3(0.018, 0.021, 0.032), vec3(0.024, 0.030, 0.046), sky_hemi);
+    vec3 min_ambient_fill = mix(night_min_fill, day_min_fill, day_ambient);
     ibl_diffuse_light = max(ibl_diffuse_light, sky_irrad_fill) + min_ambient_fill;
 
     // Keep outdoor tree canopies and cave interiors readable (CaptureHeightMap sets sky_visibility=0 under trees too)
@@ -881,8 +884,8 @@ void apply_image_based_lighting(
         ibl_specular_light = mix(ibl_specular_light, scene_reflect_color.xyz, scene_reflect_color.w);
     }
 
-    // 1-bounce Screen-Space GI diffuse color bleeding
-    diffuse_light += scene_gi_color.xyz * kD * diffuse_ao * 0.75;
+    // 1-bounce Screen-Space GI diffuse color bleeding (attenuated at night so bounce stays nocturnal)
+    diffuse_light += scene_gi_color.xyz * kD * diffuse_ao * mix(0.55, 0.75, day_ambient);
 
     diffuse_light += ibl_diffuse_light * kD;
     specular_light.xyz += ibl_specular_light * specular_brdf;
@@ -1308,13 +1311,14 @@ vec4 surface_shading(
     }
 #endif
 
-    // Moon Light (only active at dusk/night, with elevation fade and subtle Cook-Torrance specular)
+    // Moon Light (only active at dusk/night outdoors, with elevation fade and subtle Cook-Torrance specular)
+    float outdoor_cave_mask = smoothstep(0.08, 0.20, get_luminance(light_data.LIGHT_COLOR.xyz));
     float night_factor = smoothstep(0.15, -0.1, L.y);
-    if (night_factor > 0.0)
+    if (night_factor > 0.0 && outdoor_cave_mask > 0.001)
     {
         vec3 moon_light_dir = -L;
         float moon_elevation = smoothstep(-0.05, 0.20, moon_light_dir.y);
-        float moon_weight = night_factor * moon_elevation * mix(0.30, 1.0, sky_visibility) * ao_factor;
+        float moon_weight = night_factor * moon_elevation * outdoor_cave_mask * mix(0.48, 1.0, sky_visibility) * ao_factor;
         const float moon_light_NoL = saturate(dot(N, moon_light_dir) * 0.5 + 0.5);
         diffuse_light += moon_light_NoL * scene_constants.MOON_LIGHT_COLOR * moon_weight;
 

@@ -74,6 +74,7 @@ void main()
 
     vec3 sun_dir = normalize(-light_data.LIGHT_DIRECTION.xyz);
     vec3 moon_dir = -sun_dir;
+    float cave_sky_fade = smoothstep(0.08, 0.20, get_luminance(light_data.LIGHT_COLOR.xyz));
 
     // Camera position in Earth-centered km (consistent with render_atmosphere.frag)
     vec3 p_cam_raw = view_constants.CAMERA_POSITION.xyz * ATMOSPHERE_RATIO - atmosphere_constants.earth_center;
@@ -153,7 +154,7 @@ void main()
 
                     vec3 star_trans = mix(T_atm, vec3(1.0), space_vis * step(0.999, T_atm.r));
                     color.rgb += mw_linear * twinkle * star_vis * star_trans * cloud_vis * (1.0 - moon_disc_geom)
-                        * moon_glare_fade * horizon_star_fade * mix(0.75, 1.25, space_vis);
+                        * moon_glare_fade * horizon_star_fade * mix(0.75, 1.25, space_vis) * cave_sky_fade;
                 }
             }
 
@@ -187,7 +188,7 @@ void main()
 
                 vec3 sun_color = light_data.LIGHT_COLOR.xyz * T_atm;
                 vec3 sun_contrib = (sun_disc_contrib + sun_corona * vec3(1.0, 0.92, 0.78) * corona_scale) * sun_color;
-                color.rgb += sun_contrib * cloud_vis;
+                color.rgb += sun_contrib * cloud_vis * cave_sky_fade;
             }
 
             // 3. Full-Resolution Textured Moon + Lunar Halo behind atmosphere & clouds
@@ -200,7 +201,7 @@ void main()
                 float moon_halo_fade = smoothstep(MOON_HALO_MIN_COS, MOON_HALO_FADE_END_COS, VdotM);
                 float moon_halo = (exp(-moon_angle * 16.0) * 0.28 + exp(-moon_angle * 5.5) * 0.08)
                     * moon_halo_fade * halo_atm * max(night_vis, space_vis * 0.40);
-                color.rgb += vec3(0.72, 0.82, 0.98) * T_atm * moon_halo * cloud_vis;
+                color.rgb += vec3(0.72, 0.82, 0.98) * T_atm * moon_halo * cloud_vis * cave_sky_fade;
 
                 if (moon_disc_geom > 0.001)
                 {
@@ -231,12 +232,13 @@ void main()
                         float moon_brightness = mix(0.65, 2.35, max(night_vis, space_vis));
                         vec3 moon_tint = vec3(0.98, 0.97, 0.95);
                         vec3 moon_lit = moon_albedo * moon_shade * limb_dark * moon_tint * moon_brightness * T_atm;
-                        color.rgb += moon_lit * moon_mask * cloud_vis;
+                        color.rgb += moon_lit * moon_mask * cloud_vis * cave_sky_fade;
                     }
                 }
             }
         }
 
+        color.rgb = mix(atmosphere_constants.fog_tint, color.rgb, cave_sky_fade);
         fs_output = vec4(max(color.rgb, vec3(0.0)), 1.0);
         return;
     }
@@ -266,22 +268,26 @@ void main()
     float weather_scale = clamp(get_luminance(light_data.LIGHT_COLOR.xyz) / 1.2, 0.25, 1.5);
 
     // Blend aerial fog toward sky color with warm sunset haze, sunlit Mie glow, and cool night moonlight glow
+    // Smoothly gate sky haze across horizon and suppress outdoor sky bleed inside dark caves
     vec3 sunset_haze = vec3(1.10, 0.56, 0.32) * weather_scale * 0.55;
-    vec3 day_haze = mix(atmosphere_constants.fog_tint * 0.65 * weather_scale, color.xyz * 0.85, 0.65);
-    day_haze = mix(day_haze, sunset_haze, sunset_factor * 0.45);
-    vec3 night_haze = scene_constants.MOON_LIGHT_COLOR * 0.35;
+    float sky_haze_mix = smoothstep(-0.08, 0.12, eye_dir.y) * 0.65 * cave_sky_fade;
+    vec3 base_fog_tint = atmosphere_constants.fog_tint * mix(1.0, 0.65 * weather_scale, cave_sky_fade);
+    vec3 day_haze = mix(base_fog_tint, color.xyz * 0.85, sky_haze_mix);
+    day_haze = mix(day_haze, sunset_haze, sunset_factor * 0.45 * cave_sky_fade);
+    vec3 night_haze = mix(atmosphere_constants.fog_tint, scene_constants.MOON_LIGHT_COLOR * 0.35, cave_sky_fade);
     float sun_a2 = sun_amount * sun_amount;
     float moon_a2 = moon_amount * moon_amount;
-    vec3 sun_glow = vec3(1.15, 0.88, 0.58) * light_data.LIGHT_COLOR.xyz * (sun_a2 * sun_a2 * sun_a2) * 0.45 * sun_height;
-    vec3 moon_glow = scene_constants.MOON_LIGHT_COLOR * (moon_a2 * moon_a2 * moon_a2) * 0.35 * night_factor;
+    vec3 sun_glow = vec3(1.15, 0.88, 0.58) * light_data.LIGHT_COLOR.xyz * (sun_a2 * sun_a2 * sun_a2) * 0.45 * sun_height * cave_sky_fade;
+    vec3 moon_glow = scene_constants.MOON_LIGHT_COLOR * (moon_a2 * moon_a2 * moon_a2) * 0.35 * night_factor * cave_sky_fade;
     vec3 aerial_fog_color = mix(night_haze, day_haze, sun_height) + sun_glow + moon_glow;
 
     float far_blend = saturate(distance_ratio * distance_ratio) * alt_fog_fade;
     float final_alpha = saturate(max(far_blend, fog_factor));
 
     // PreMultipliedAlpha blending: src_color * 1.0 + dst_color * (1.0 - src_alpha)
-    vec3 fog_contribution = mix(aerial_fog_color, color.xyz, far_blend) * final_alpha;
-    vec3 out_rgb = fog_contribution + inscatter_color * (1.0 - final_alpha);
+    vec3 far_sky_color = mix(atmosphere_constants.fog_tint, color.xyz, cave_sky_fade);
+    vec3 fog_contribution = mix(aerial_fog_color, far_sky_color, far_blend) * final_alpha;
+    vec3 out_rgb = fog_contribution + (inscatter_color * cave_sky_fade) * (1.0 - final_alpha);
 
     // Composite clouds that lie strictly in front of distant terrain (e.g., flying inside/above cloud deck)
     float fg_cloud_alpha = saturate(color.a) * smoothstep(0.5, 1.5, cam_alt_km);

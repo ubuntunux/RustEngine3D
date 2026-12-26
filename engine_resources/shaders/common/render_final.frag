@@ -194,8 +194,10 @@ vec3 ApplyDepthOfField(vec2 texCoord, vec3 sharpColor, float dof_intensity)
 // Screen-Space Radial God Rays (Sun & Night Moon Light Shafts) occluded by SceneDepth
 vec3 ComputeGodRays(vec2 texCoord, ivec2 noiseCoord)
 {
-    // Fade out atmospheric shafts in upper atmosphere / outer space
+    // Fade out atmospheric shafts in upper atmosphere / outer space and dark caves
     float cam_alt_fade = 1.0 - smoothstep(8000.0, 35000.0, max(view_constants.CAMERA_POSITION.y, 0.0));
+    float cave_fade = smoothstep(0.08, 0.20, get_luminance(light_data.LIGHT_COLOR.xyz));
+    cam_alt_fade *= cave_fade;
     if (cam_alt_fade <= 0.005)
     {
         return vec3(0.0);
@@ -325,9 +327,13 @@ float ComputeAutoExposureMultiplier()
     }
 
     float avg_luma = exp2(log_luma_sum / max(weight_sum, 1e-5));
-    // Key value calibrated for StoneAge's stylized sunlit scenes (~0.32) and dark cave interiors (~0.08)
-    const float TARGET_KEY = 0.32;
-    float raw_mult = clamp(TARGET_KEY / max(avg_luma, 0.045), 0.65, 1.80);
+    // Key value calibrated for StoneAge's stylized sunlit scenes (~0.32), dark cave interiors (~0.08),
+    // and damped at night so evening/nocturnal scenes remain atmospheric rather than boosted to daylight.
+    vec3 sun_dir = normalize(-light_data.LIGHT_DIRECTION);
+    float night_factor = smoothstep(0.10, -0.26, sun_dir.y);
+    float target_key = mix(0.32, 0.24, night_factor);
+    float max_raw_mult = mix(1.80, 1.38, night_factor);
+    float raw_mult = clamp(target_key / max(avg_luma, 0.045), 0.65, max_raw_mult);
     // Damped curve preserves deliberate mood contrast between caves and bright daylight
     return pow(raw_mult, 0.60);
 }
