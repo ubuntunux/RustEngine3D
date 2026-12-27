@@ -9,6 +9,7 @@ pub struct MaterialData<'a> {
     pub _material_data_name: String,
     pub _render_pass_pipeline_data_map: RenderPassPipelineDataMap<'a>,
     pub _material_parameters: serde_json::Map<String, serde_json::Value>,
+    pub _is_translucent: bool,
 }
 
 impl<'a> MaterialData<'a> {
@@ -16,6 +17,20 @@ impl<'a> MaterialData<'a> {
         material_data_name: &String,
         render_pass_pipeline_data_list: &Vec<Option<RenderPassPipelineData<'a>>>,
         material_parameters: &serde_json::Map<String, serde_json::Value>,
+    ) -> MaterialData<'a> {
+        Self::create_material_with_flags(
+            material_data_name,
+            render_pass_pipeline_data_list,
+            material_parameters,
+            false,
+        )
+    }
+
+    pub fn create_material_with_flags(
+        material_data_name: &String,
+        render_pass_pipeline_data_list: &Vec<Option<RenderPassPipelineData<'a>>>,
+        material_parameters: &serde_json::Map<String, serde_json::Value>,
+        is_translucent: bool,
     ) -> MaterialData<'a> {
         log::debug!("create_material: {}", material_data_name);
 
@@ -79,6 +94,7 @@ impl<'a> MaterialData<'a> {
             _material_data_name: material_data_name.clone(),
             _render_pass_pipeline_data_map: render_pass_pipeline_data_map,
             _material_parameters: material_parameters.clone(),
+            _is_translucent: is_translucent,
         }
     }
 

@@ -693,6 +693,7 @@ fn test_skeletal_material_detection_with_placeholder_mesh_and_safe_render_pass_l
         _material_data_name: String::from("common/render_skeletal_object"),
         _render_pass_pipeline_data_map: HashMap::new(),
         _material_parameters: serde_json::Map::new(),
+        _is_translucent: false,
     });
 
     let mut render_pass_map = HashMap::new();

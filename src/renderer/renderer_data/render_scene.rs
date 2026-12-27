@@ -237,10 +237,11 @@ impl<'a> RendererData<'a> {
             skeletal_shadow_render_elements,
         );
 
-        // fft-simulation (skip when ocean is disabled or completely outside camera frustum)
+        // fft-simulation (run when ocean is visible OR translucent static water meshes need FFT_A in dark caves)
         let is_ocean_visible =
             self.has_render_option(RenderOption::RenderOcean) && self._fft_ocean.is_ocean_visible(&main_camera);
-        if is_ocean_visible {
+        let has_translucent_static = !static_translucent_render_elements.is_empty();
+        if is_ocean_visible || has_translucent_static {
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "FFTOceanSim");
             if !self._fft_ocean.is_slope_variance_computed() {
                 self._fft_ocean.compute_slope_variance_texture(
@@ -376,6 +377,9 @@ impl<'a> RendererData<'a> {
 
         // render translucent
         {
+            if has_translucent_static {
+                self.copy_scene_color_opaque(command_buffer, renderer_context);
+            }
             let _gpu_prof = renderer_context.begin_gpu_profile_scope(command_buffer, "Translucent");
             let _label_render_translucent = ScopedDebugLabel::create_scoped_cmd_label(
                 renderer_context.get_debug_utils(),

@@ -177,6 +177,8 @@ impl<'a> RenderObjectData<'a> {
             sockets.insert(socket_name.clone(), socket);
         }
 
+        let auto_translucent = render_object_create_data._is_translucent
+            || material_instance_data_list.iter().any(|mi| mi.borrow()._material_data.borrow()._is_translucent);
         let mut render_object_data = RenderObjectData {
             _entity_id: INVALID_ENTITY_ID,
             _scene_object_type: render_object_create_data._scene_object_type,
@@ -187,10 +189,10 @@ impl<'a> RenderObjectData<'a> {
                 SceneObjectType::Collision | SceneObjectType::CameraCollision
             ),
             _is_render_camera: model_data_ref.is_render_camera(),
-            _is_render_shadow: !render_object_create_data._is_translucent && model_data_ref.is_render_shadow(),
-            _is_render_height_map: !render_object_create_data._is_translucent
+            _is_render_shadow: !auto_translucent && model_data_ref.is_render_shadow(),
+            _is_render_height_map: !auto_translucent
                 && render_object_create_data._scene_object_type == SceneObjectType::Terrain,
-            _is_translucent: render_object_create_data._is_translucent,
+            _is_translucent: auto_translucent,
             _render_object_name: render_object_name.clone(),
             _model_data: model_data.clone(),
             _mesh_data: mesh_data.clone(),
@@ -275,6 +277,12 @@ impl<'a> RenderObjectData<'a> {
                 material_instance_data.borrow().get_default_pipeline_binding_data()._push_constant_data_list.clone()
             })
             .collect();
+        let auto_translucent =
+            self._material_instance_data_list.iter().any(|mi| mi.borrow()._material_data.borrow()._is_translucent);
+        drop(model_data_ref);
+        if auto_translucent {
+            self.set_translucent(true);
+        }
 
         for instance_object in self._instance_objects.values_mut() {
             instance_object.borrow_mut().update_render_object_data_resources();

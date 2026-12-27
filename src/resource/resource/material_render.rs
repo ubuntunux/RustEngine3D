@@ -177,8 +177,14 @@ impl<'a> EngineResources<'a> {
                 _ => &empty_object,
             };
 
-            let material_data =
-                MaterialData::create_material(&material_name, &render_pass_pipeline_data_list, material_parameters);
+            let is_translucent = material_create_info.get("is_translucent").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let material_data = MaterialData::create_material_with_flags(
+                &material_name,
+                &render_pass_pipeline_data_list,
+                material_parameters,
+                is_translucent,
+            );
             self._material_data_map.insert(material_name.clone(), newRcRefCell(material_data));
         }
     }

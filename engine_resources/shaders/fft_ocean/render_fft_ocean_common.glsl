@@ -35,6 +35,7 @@ layout(binding = 15) uniform sampler3D scattering_texture;
 layout(binding = 16) uniform sampler3D single_mie_scattering_texture;
 layout(binding = 17) uniform sampler2D texture_foam_normal;
 
+#define OCEAN_CONSTANTS_DEFINED 1
 const int MAX_OCEAN_RIPPLES = 32;
 struct OCEAN_RIPPLE_DATA
 {
