@@ -35,6 +35,11 @@ struct ATMOSPHERE_CONSTANTS
 
     vec3 fog_tint;
     float fog_start_distance;
+
+    float moon_phase;
+    float eclipse_progress;
+    float eclipse_totality;
+    float moon_reserved2;
 };
 
 // Definitions

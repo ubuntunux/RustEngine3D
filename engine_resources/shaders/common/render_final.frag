@@ -294,7 +294,8 @@ vec3 ComputeGodRays(vec2 texCoord, ivec2 noiseCoord)
     vec3 shaft_tint = is_moon_shaft
         ? mix(vec3(0.72, 0.84, 1.0), normalize(max(scene_constants.MOON_LIGHT_COLOR, vec3(0.1))) * 1.35, 0.45)
         : mix(vec3(1.0, 0.94, 0.82), normalize(max(light_data.LIGHT_COLOR, vec3(0.1))) * 1.4, 0.35);
-    float shaft_strength = is_moon_shaft ? 0.56 : 0.72;
+    float moon_luma_scale = clamp(length(scene_constants.MOON_LIGHT_COLOR) / 0.22, 0.15, 1.25);
+    float shaft_strength = is_moon_shaft ? (0.56 * moon_luma_scale) : 0.72;
     return (shaft_accum / float(SHAFT_SAMPLES)) * shaft_tint * angle_weight * radial_env * shaft_strength;
 }
 

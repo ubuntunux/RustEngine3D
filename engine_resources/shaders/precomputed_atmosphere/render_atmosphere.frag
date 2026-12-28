@@ -296,7 +296,17 @@ void main()
         sun_direction,
         transmittance
     ) * weather_scale;
+    float eclipse_totality = saturate(atmosphere_constants.eclipse_totality);
+    float eclipse_day_dim = mix(1.0, 0.14, eclipse_totality * (1.0 - night_factor));
+    radiance *= eclipse_day_dim;
     radiance = max(radiance, moon_light_color);
+
+    // Subtle 360-degree twilight horizon glow during a total solar eclipse
+    if (eclipse_totality > 0.02 && atm_presence > 0.01 && night_factor < 0.95)
+    {
+        float horizon_band = exp(-max(eye_direction.y, 0.0) * 9.5) * smoothstep(-0.08, 0.02, eye_direction.y);
+        radiance += vec3(0.45, 0.18, 0.10) * horizon_band * eclipse_totality * atm_presence * (1.0 - night_factor) * 0.55;
+    }
 
     // Subtle cool silver-blue Lunar Mie scattering glow around the Moon at night inside atmosphere
     if (night_factor > 0.01 && moon_direction.y > -0.05 && atm_presence > 0.01)

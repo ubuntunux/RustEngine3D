@@ -684,6 +684,9 @@ pub struct Atmosphere<'a> {
     pub _fog_density: f32,
     pub _fog_tint: Vector3<f32>,
     pub _fog_start_distance: f32,
+    pub _moon_phase: f32,
+    pub _eclipse_progress: f32,
+    pub _eclipse_totality: f32,
     pub _compute_multiple_scattering_framebuffers: Layers<FramebufferData<'a>>,
     pub _compute_single_scattering_framebuffers: Layers<FramebufferData<'a>>,
     pub _compute_scattering_density_framebuffers: Layers<FramebufferData<'a>>,
@@ -1090,6 +1093,9 @@ impl<'a> Atmosphere<'a> {
             _fog_density: 0.0020,
             _fog_tint: Vector3::new(0.42, 0.62, 0.88),
             _fog_start_distance: 35.0,
+            _moon_phase: 0.5,
+            _eclipse_progress: 2.0,
+            _eclipse_totality: 0.0,
             _compute_multiple_scattering_framebuffers: Layers::new(),
             _compute_single_scattering_framebuffers: Layers::new(),
             _compute_scattering_density_framebuffers: Layers::new(),
@@ -1184,6 +1190,10 @@ impl<'a> Atmosphere<'a> {
             _fog_density: self._fog_density,
             _fog_tint: self._fog_tint,
             _fog_start_distance: self._fog_start_distance,
+            _moon_phase: self._moon_phase,
+            _eclipse_progress: self._eclipse_progress,
+            _eclipse_totality: self._eclipse_totality,
+            _moon_reserved2: 0.0,
         };
 
         // generate precomputed textures
@@ -1247,6 +1257,28 @@ impl<'a> Atmosphere<'a> {
         let clamped = cloud_coverage.clamp(0.0, 1.0);
         self._cloud_coverage = clamped;
         self._atmosphere_constants._cloud_coverage = clamped;
+    }
+
+    pub fn get_moon_phase(&self) -> f32 {
+        self._moon_phase
+    }
+
+    pub fn set_moon_phase(&mut self, moon_phase: f32) {
+        let wrapped = moon_phase.rem_euclid(1.0);
+        self._moon_phase = wrapped;
+        self._atmosphere_constants._moon_phase = wrapped;
+    }
+
+    pub fn get_solar_eclipse(&self) -> (f32, f32) {
+        (self._eclipse_progress, self._eclipse_totality)
+    }
+
+    pub fn set_solar_eclipse(&mut self, eclipse_progress: f32, eclipse_totality: f32) {
+        let clamped_totality = eclipse_totality.clamp(0.0, 1.0);
+        self._eclipse_progress = eclipse_progress;
+        self._eclipse_totality = clamped_totality;
+        self._atmosphere_constants._eclipse_progress = eclipse_progress;
+        self._atmosphere_constants._eclipse_totality = clamped_totality;
     }
 
     pub fn prepare_framebuffer_and_descriptors(&mut self, renderer_data: &RendererData) {

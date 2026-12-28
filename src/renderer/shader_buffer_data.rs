@@ -175,6 +175,11 @@ pub struct AtmosphereConstants {
 
     pub _fog_tint: Vector3<f32>,
     pub _fog_start_distance: f32,
+
+    pub _moon_phase: f32,
+    pub _eclipse_progress: f32,
+    pub _eclipse_totality: f32,
+    pub _moon_reserved2: f32,
 }
 
 pub const MAX_OCEAN_RIPPLES: usize = 32;

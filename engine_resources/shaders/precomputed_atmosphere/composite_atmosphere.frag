@@ -130,11 +130,17 @@ void main()
                 ? (1.0 - smoothstep(MOON_ANGULAR_RADIUS - moon_aa, MOON_ANGULAR_RADIUS + moon_aa, moon_angle))
                 : 0.0;
 
+            float eclipse_progress = atmosphere_constants.eclipse_progress;
+            float eclipse_totality = saturate(atmosphere_constants.eclipse_totality);
+            bool eclipse_active = (abs(eclipse_progress) < 1.25)
+                && (eclipse_totality > 0.001 || abs(eclipse_progress) < 1.15);
+
             // 1. Milky Way & Deep-Space Stars (Equirectangular 4K panorama behind atmosphere, clouds, and Moon)
             if (!is_light_probe && cloud_vis > 0.005)
             {
                 float sky_luma = get_luminance(color.rgb);
-                float star_vis = max(night_vis * exp(-sky_luma * 6.5), space_vis * exp(-sky_luma * 2.0));
+                float eclipse_star_vis = smoothstep(0.60, 0.96, eclipse_totality) * 0.85;
+                float star_vis = max(max(night_vis, eclipse_star_vis) * exp(-sky_luma * 6.5), space_vis * exp(-sky_luma * 2.0));
                 if (star_vis > 0.005)
                 {
                     float phi = atan(eye_dir.z, eye_dir.x);
@@ -187,20 +193,70 @@ void main()
                 float corona_scale = is_light_probe ? 0.35 : 1.0;
 
                 vec3 sun_color = light_data.LIGHT_COLOR.xyz * T_atm;
-                vec3 sun_contrib = (sun_disc_contrib + sun_corona * vec3(1.0, 0.92, 0.78) * corona_scale) * sun_color;
+                vec3 eclipse_corona_contrib = vec3(0.0);
+                if (!is_light_probe && eclipse_active)
+                {
+                    vec3 s_up_ref = (abs(sun_dir.y) < 0.98) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                    vec3 sun_right = normalize(cross(s_up_ref, sun_dir));
+                    vec3 sun_up = cross(sun_dir, sun_right);
+                    vec2 sun_plane = vec2(dot(eye_dir, sun_right), dot(eye_dir, sun_up));
+                    vec2 eclipse_axis = normalize(vec2(1.0, 0.35));
+                    const float ECLIPSE_MOON_RADIUS = SUN_ANGULAR_RADIUS * 1.045;
+                    vec2 eclipse_moon_center = eclipse_axis * (eclipse_progress * SUN_ANGULAR_RADIUS * 2.05);
+                    vec2 from_eclipse_moon = sun_plane - eclipse_moon_center;
+                    float eclipse_moon_dist = length(from_eclipse_moon);
+                    float eclipse_moon_mask = 1.0 - smoothstep(ECLIPSE_MOON_RADIUS - sun_aa, ECLIPSE_MOON_RADIUS + sun_aa, eclipse_moon_dist);
+
+                    sun_disc_contrib *= (1.0 - eclipse_moon_mask);
+                    sun_corona *= mix(1.0, 0.10, eclipse_totality);
+
+                    // Luminous Solar Corona & Chromosphere during totality (driven by T_atm, not dimmed sun light)
+                    float totality_corona = smoothstep(0.72, 0.99, eclipse_totality);
+                    if (totality_corona > 0.001)
+                    {
+                        float radial_out = max(0.0, eclipse_moon_dist - ECLIPSE_MOON_RADIUS);
+                        float ang = atan(from_eclipse_moon.y, from_eclipse_moon.x);
+                        float streamer = 0.62 + 0.38 * pow(abs(cos(ang - 0.32)), 2.2)
+                            + 0.16 * sin(ang * 5.0 + 0.7) * exp(-radial_out * 14.0);
+                        vec3 chromo_ring = vec3(1.25, 0.78, 0.88) * exp(-radial_out * 115.0) * 2.2;
+                        vec3 outer_corona = vec3(0.84, 0.91, 1.06)
+                            * (exp(-radial_out * 24.0) * 1.35 + exp(-radial_out * 7.5) * 0.28)
+                            * max(streamer, 0.35);
+                        eclipse_corona_contrib = (chromo_ring + outer_corona) * (1.0 - eclipse_moon_mask) * totality_corona * T_atm;
+                    }
+
+                    // Diamond Ring flash right before and after totality
+                    float diamond_window = smoothstep(0.82, 0.93, eclipse_totality)
+                        * (1.0 - smoothstep(0.965, 0.998, eclipse_totality));
+                    if (diamond_window > 0.001)
+                    {
+                        vec2 bead_dir = -sign(eclipse_progress) * eclipse_axis;
+                        vec2 bead_pos = bead_dir * SUN_ANGULAR_RADIUS;
+                        float bead_dist = length(sun_plane - bead_pos);
+                        float bead_flash = (exp(-bead_dist * 170.0) * 14.0 + exp(-bead_dist * 38.0) * 1.6) * diamond_window;
+                        eclipse_corona_contrib += vec3(1.0, 0.96, 0.88) * bead_flash * (1.0 - eclipse_moon_mask * 0.75) * T_atm;
+                    }
+                }
+                vec3 sun_contrib = (sun_disc_contrib + sun_corona * vec3(1.0, 0.92, 0.78) * corona_scale) * sun_color
+                    + eclipse_corona_contrib;
                 color.rgb += sun_contrib * cloud_vis * cave_sky_fade;
             }
 
-            // 3. Full-Resolution Textured Moon + Lunar Halo behind atmosphere & clouds
+            // 3. Full-Resolution Textured Moon (15-day lunar phase terminator + earthshine) + Lunar Halo
             const float MOON_HALO_MIN_COS = 0.50;
             const float MOON_HALO_FADE_END_COS = 0.95;
             if (!is_light_probe && VdotM > MOON_HALO_MIN_COS && cloud_vis > 0.005)
             {
-                // Soft silver-blue Lunar Halo (subtler in space vacuum; smoothly faded to 0 at cutoff)
+                float moon_phase = fract(atmosphere_constants.moon_phase);
+                float phase_angle = moon_phase * 6.2831853;
+                float moon_illum = 0.5 - 0.5 * cos(phase_angle);
+
+                // Soft silver-blue Lunar Halo scaled by illuminated phase (dim at New Moon, bright at Full Moon)
                 float halo_atm = mix(1.0, 0.20, space_vis);
                 float moon_halo_fade = smoothstep(MOON_HALO_MIN_COS, MOON_HALO_FADE_END_COS, VdotM);
                 float moon_halo = (exp(-moon_angle * 16.0) * 0.28 + exp(-moon_angle * 5.5) * 0.08)
-                    * moon_halo_fade * halo_atm * max(night_vis, space_vis * 0.40);
+                    * moon_halo_fade * halo_atm * max(night_vis, space_vis * 0.40)
+                    * mix(0.10, 1.0, moon_illum);
                 color.rgb += vec3(0.72, 0.82, 0.98) * T_atm * moon_halo * cloud_vis * cave_sky_fade;
 
                 if (moon_disc_geom > 0.001)
@@ -221,17 +277,23 @@ void main()
                         vec4 moon_tex = textureLod(texture_moon, moon_uv, moon_lod);
                         vec3 moon_albedo = pow(max(moon_tex.rgb, vec3(0.0)), vec3(2.2));
 
-                        // Spherical limb darkening + soft 3D gibbous relief shading
+                        // Spherical limb darkening + lunar phase terminator; unlit side blends cleanly into atmosphere
                         float moon_z = sqrt(max(0.0, 1.0 - min(moon_r2, 1.0)));
                         vec3 moon_normal = normalize(vec3(moon_plane.x, moon_plane.y, moon_z));
-                        vec3 moon_light_local = normalize(vec3(0.26, 0.22, 0.94));
-                        float moon_shade = mix(0.65, 1.08, saturate(dot(moon_normal, moon_light_local)));
+                        vec3 moon_light_local = normalize(vec3(sin(phase_angle), 0.12, -cos(phase_angle)));
+                        float ndl = dot(moon_normal, moon_light_local);
+                        float lit_terminator = smoothstep(-0.06, 0.14, ndl);
+                        float relief = mix(0.76, 1.12, saturate(ndl));
+                        float crescent_factor = pow(clamp(1.0 - moon_illum, 0.0, 1.0), 3.0);
+                        float earthshine = 0.0025 * crescent_factor * max(night_vis, space_vis * 0.5);
+                        float moon_shade = lit_terminator * relief + earthshine;
                         float limb_dark = (moon_z > 1e-6) ? pow(moon_z, 0.28) : 0.0;
 
                         float moon_mask = moon_disc_geom * moon_tex.a;
                         float moon_brightness = mix(0.65, 2.35, max(night_vis, space_vis));
                         vec3 moon_tint = vec3(0.98, 0.97, 0.95);
                         vec3 moon_lit = moon_albedo * moon_shade * limb_dark * moon_tint * moon_brightness * T_atm;
+                        // Additive composite over foreground atmospheric inscatter & halo (stars are already occluded above)
                         color.rgb += moon_lit * moon_mask * cloud_vis * cave_sky_fade;
                     }
                 }
