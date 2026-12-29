@@ -187,6 +187,9 @@ pub struct AudioManager {
     pub _bgm_audio_bank_data: Option<RcRefCell<AudioBankData>>,
     pub _bgm_audio_instance: Option<RcRefCell<AudioInstance>>,
     pub _bgm_volume: Option<f32>,
+    _bgm_rest_interval_sec: (f32, f32),
+    _bgm_next_play_at: Option<Instant>,
+    _last_bgm_audio_name: Option<String>,
     _pending_bgm: Option<(String, Option<f32>)>,
     pub _played_audio_names_per_frame: HashSet<String>,
     _pending_audio_plays: Vec<PendingAudioPlay>,
@@ -293,6 +296,9 @@ impl AudioManager {
             _bgm_audio_bank_data: None,
             _bgm_audio_instance: None,
             _bgm_volume: None,
+            _bgm_rest_interval_sec: (0.0, 0.0),
+            _bgm_next_play_at: None,
+            _last_bgm_audio_name: None,
             _pending_bgm: None,
             _played_audio_names_per_frame: HashSet::new(),
             _pending_audio_plays: Vec::new(),
@@ -960,8 +966,56 @@ impl AudioManager {
         }
     }
 
+    pub fn set_bgm_rest_interval(&mut self, min_sec: f32, max_sec: f32) {
+        let min = min_sec.max(0.0);
+        let max = max_sec.max(min);
+        self._bgm_rest_interval_sec = (min, max);
+    }
+
+    fn pick_non_repeating_index(count: usize, last_index: Option<usize>, rand_val: u32) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        if count == 1 {
+            return Some(0);
+        }
+        if let Some(last) = last_index
+            && last < count
+        {
+            let offset = (rand_val as usize) % (count - 1);
+            return Some(if offset >= last { offset + 1 } else { offset });
+        }
+        Some((rand_val as usize) % count)
+    }
+
+    fn pick_bgm_audio_data_from_bank(
+        &mut self,
+        audio_bank_data: &RcRefCell<AudioBankData>,
+    ) -> Option<RcRefCell<AudioData>> {
+        let bank = audio_bank_data.borrow();
+        let count = bank._audio_data_list.len();
+        let last_index = self._last_bgm_audio_name.as_deref().and_then(|last_name| {
+            bank._audio_data_list.iter().position(|entry| entry.borrow()._audio_name == last_name)
+        });
+        let mut rng = rand::rng();
+        let picked_index = Self::pick_non_repeating_index(count, last_index, rng.random())?;
+        let audio_data = bank._audio_data_list[picked_index].clone();
+        self._last_bgm_audio_name = Some(audio_data.borrow()._audio_name.clone());
+        Some(audio_data)
+    }
+
+    fn start_bgm_track_from_bank(
+        &mut self,
+        audio_bank_data: &RcRefCell<AudioBankData>,
+        audio_volume: Option<f32>,
+    ) -> Option<RcRefCell<AudioInstance>> {
+        self._bgm_next_play_at = None;
+        let audio_data = self.pick_bgm_audio_data_from_bank(audio_bank_data)?;
+        self.play_audio_data(&audio_data, AudioLoop::ONCE, audio_volume)
+    }
+
     pub fn is_playing_bgm(&self) -> bool {
-        if self._pending_bgm.is_some() {
+        if self._pending_bgm.is_some() || self._bgm_next_play_at.is_some() {
             return true;
         }
         if let Some(audio_instance) = self._bgm_audio_instance.as_ref() {
@@ -979,7 +1033,7 @@ impl AudioManager {
 
             self._bgm_audio_bank_name = Some(audio_data_name.to_string());
             self._bgm_audio_bank_data = Some(audio_bank_data.clone());
-            self._bgm_audio_instance = self.play_audio_bank_data(&audio_bank_data, AudioLoop::ONCE, audio_volume);
+            self._bgm_audio_instance = self.start_bgm_track_from_bank(&audio_bank_data, audio_volume);
             if self._bgm_volume.is_none() {
                 self._bgm_volume = audio_volume;
             }
@@ -1000,6 +1054,7 @@ impl AudioManager {
 
     pub fn stop_bgm(&mut self) {
         self._pending_bgm = None;
+        self._bgm_next_play_at = None;
         if let Some(prev_audio_instance) = self._bgm_audio_instance.as_ref() {
             self.stop_audio_instance(prev_audio_instance);
         }
@@ -1130,7 +1185,7 @@ impl AudioManager {
                 self.stop_bgm();
                 self._bgm_audio_bank_name = Some(bgm_name);
                 self._bgm_audio_bank_data = Some(audio_bank_data.clone());
-                self._bgm_audio_instance = self.play_audio_bank_data(&audio_bank_data, AudioLoop::ONCE, bgm_vol);
+                self._bgm_audio_instance = self.start_bgm_track_from_bank(&audio_bank_data, bgm_vol);
                 if self._bgm_volume.is_none() {
                     self._bgm_volume = bgm_vol;
                 }
@@ -1293,19 +1348,42 @@ impl AudioManager {
         }
 
         if !is_playing_bgm_track && self._pending_bgm.is_none() && self._bgm_audio_bank_data.is_some() {
-            if let Some(bank_name) = self._bgm_audio_bank_name.clone() {
-                if let ResourceData::AudioBank(refreshed_bank) = get_engine_resources_mut()
-                    .get_audio_bank_data_async_with_priority(&bank_name, LoadPriority::High, true)
-                {
-                    self._bgm_audio_bank_data = Some(refreshed_bank);
+            let now = Instant::now();
+            let should_start_next = if let Some(next_at) = self._bgm_next_play_at {
+                if now < next_at {
+                    false
+                } else {
+                    self._bgm_next_play_at = None;
+                    true
                 }
-            }
-            if let Some(bgm_audio_bank_data) = self._bgm_audio_bank_data.clone() {
-                let instance_volume = self._bgm_audio_instance.as_ref().and_then(|instance| instance.borrow()._volume);
-                self._bgm_audio_instance =
-                    self.play_audio_bank_data(&bgm_audio_bank_data, AudioLoop::ONCE, instance_volume);
-                if let Some(bgm_volume) = self._bgm_volume {
-                    self.set_bgm_volume(bgm_volume);
+            } else if self._bgm_rest_interval_sec.1 > 0.0 && self._bgm_audio_instance.is_some() {
+                let (min_sec, max_sec) = self._bgm_rest_interval_sec;
+                let delay_sec = if max_sec > min_sec {
+                    rand::rng().random_range(min_sec..=max_sec)
+                } else {
+                    min_sec
+                };
+                self._bgm_next_play_at = Some(now + Duration::from_secs_f32(delay_sec));
+                self._bgm_audio_instance = None;
+                false
+            } else {
+                true
+            };
+            if should_start_next {
+                if let Some(bank_name) = self._bgm_audio_bank_name.clone() {
+                    if let ResourceData::AudioBank(refreshed_bank) = get_engine_resources_mut()
+                        .get_audio_bank_data_async_with_priority(&bank_name, LoadPriority::High, true)
+                    {
+                        self._bgm_audio_bank_data = Some(refreshed_bank);
+                    }
+                }
+                if let Some(bgm_audio_bank_data) = self._bgm_audio_bank_data.clone() {
+                    let instance_volume =
+                        self._bgm_audio_instance.as_ref().and_then(|instance| instance.borrow()._volume);
+                    self._bgm_audio_instance = self.start_bgm_track_from_bank(&bgm_audio_bank_data, instance_volume);
+                    if let Some(bgm_volume) = self._bgm_volume {
+                        self.set_bgm_volume(bgm_volume);
+                    }
                 }
             }
         }
@@ -1577,5 +1655,31 @@ mod tests {
 
         AudioManager::update_instance_spatial_field(&instance, None);
         assert_eq!(instance.borrow()._spatial, None);
+    }
+
+    #[test]
+    fn test_pick_non_repeating_index_avoids_last_track() {
+        assert_eq!(AudioManager::pick_non_repeating_index(0, None, 0), None);
+        assert_eq!(AudioManager::pick_non_repeating_index(0, Some(0), 5), None);
+        assert_eq!(AudioManager::pick_non_repeating_index(1, None, 7), Some(0));
+        assert_eq!(AudioManager::pick_non_repeating_index(1, Some(0), 9), Some(0));
+
+        // Count 2 strictly alternates when last_index is valid.
+        for r in 0..8u32 {
+            assert_eq!(AudioManager::pick_non_repeating_index(2, Some(0), r), Some(1));
+            assert_eq!(AudioManager::pick_non_repeating_index(2, Some(1), r), Some(0));
+        }
+
+        // Count 3 never repeats last_index across all offsets and covers the remaining indices.
+        for last in 0..3usize {
+            let mut seen = HashSet::new();
+            for r in 0..12u32 {
+                let picked = AudioManager::pick_non_repeating_index(3, Some(last), r).unwrap();
+                assert_ne!(picked, last);
+                assert!(picked < 3);
+                seen.insert(picked);
+            }
+            assert_eq!(seen.len(), 2);
+        }
     }
 }
