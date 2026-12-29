@@ -700,6 +700,11 @@ impl RenderContext_RenderFinal {
         engine_resources: &EngineResources<'a>,
     ) {
         self._lut_descriptor_sets.clear();
+        // Preload LUT textures before borrowing `common/render_final` so async-to-sync
+        // `notify_texture_loaded` callbacks never collide with the material borrow.
+        for lut in ColorGradingLut::iter() {
+            let _ = engine_resources.get_texture_data(lut.texture_name());
+        }
         let render_final_material_instance =
             engine_resources.get_material_instance_data("common/render_final").borrow();
         let pipeline_binding_data = render_final_material_instance.get_default_pipeline_binding_data();
@@ -817,9 +822,9 @@ impl<'a> RenderContext_LightProbe<'a> {
         light_probe_atmosphere_inscatter: &TextureData,
         light_probe_view_constants: &[&ShaderBufferData],
     ) {
+        let texture_depth_rc = engine_resources.get_texture_data(LIGHT_PROBE_DEPTH_TEXTURE_NAME).clone();
         let material_instance =
             engine_resources.get_material_instance_data("precomputed_atmosphere/precomputed_atmosphere").borrow();
-        let texture_depth_rc = engine_resources.get_texture_data(LIGHT_PROBE_DEPTH_TEXTURE_NAME).clone();
         let texture_depth =
             DescriptorResourceInfo::DescriptorImageInfo(texture_depth_rc.borrow().get_default_image_info().clone());
         self._texture_depth_ref = Some(texture_depth_rc);
