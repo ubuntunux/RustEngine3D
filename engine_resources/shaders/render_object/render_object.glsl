@@ -7,7 +7,7 @@ layout(binding = USER_BINDING_INDEX2) uniform texture2D textureNormal;
 BEGIN_PUSH_CONSTANT(PushConstant_RenderObject)
     vec4 _emissive_color;
     float _emissive_intensity;
-    float _emissive_pad0;
+    float _surface_emissive_intensity;
     float _emissive_pad1;
     float _emissive_pad2;
 END_PUSH_CONSTANT()
@@ -35,6 +35,14 @@ FRAGMENT_SHADER_MAIN()
     {
         float override_blend = clamp(emissive_mask * emissive_override.w, 0.0, 1.0);
         out_base_color.xyz = mix(out_base_color.xyz, emissive_override.xyz, override_blend);
+    }
+    float surface_emissive = max(GET_PUSH_CONSTANT()._surface_emissive_intensity, 0.0);
+    if (surface_emissive > 0.001)
+    {
+        float blend = clamp(surface_emissive * 0.22, 0.0, 0.50);
+        out_base_color.xyz = mix(out_base_color.xyz, emissive_override.xyz, blend);
+        float cur_emissive = decode_emissive_intensity(out_material.z);
+        out_material.z = encode_emissive_intensity(max(cur_emissive, surface_emissive));
     }
 #if (RenderObjectType_Skeletal == RenderObjectType)
     out_material.x = clamp(out_material.x, 0.05, 0.65);

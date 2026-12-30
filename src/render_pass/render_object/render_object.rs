@@ -18,7 +18,8 @@ pub struct PushConstant_RenderObject {
     pub push_constant_base: PushConstant_RenderObjectBase,
     pub _emissive_color: Vector4<f32>,
     pub _emissive_intensity: f32,
-    pub _emissive_pad0: f32,
+    #[serde(alias = "_emissive_pad0")]
+    pub _surface_emissive_intensity: f32,
     pub _emissive_pad1: f32,
     pub _emissive_pad2: f32,
 }
@@ -29,7 +30,7 @@ impl Default for PushConstant_RenderObject {
             push_constant_base: PushConstant_RenderObjectBase::default(),
             _emissive_color: Vector4::new(0.0, 0.0, 0.0, 0.0),
             _emissive_intensity: 1.0,
-            _emissive_pad0: 0.0,
+            _surface_emissive_intensity: 0.0,
             _emissive_pad1: 0.0,
             _emissive_pad2: 0.0,
         }
@@ -47,6 +48,7 @@ impl PushConstant for PushConstant_RenderObject {
         match key {
             "_emissive_color" => PushConstantParameter::Float4(self._emissive_color),
             "_emissive_intensity" => PushConstantParameter::Float(self._emissive_intensity),
+            "_surface_emissive_intensity" => PushConstantParameter::Float(self._surface_emissive_intensity),
             _ => self.push_constant_base.get_push_constant_parameter(key),
         }
     }
@@ -63,6 +65,12 @@ impl PushConstant for PushConstant_RenderObject {
                     PushConstantParameter::Float(intensity) => self._emissive_intensity = *intensity,
                     PushConstantParameter::Int(intensity) => self._emissive_intensity = *intensity as f32,
                     _ => {}
+                }
+                true
+            }
+            "_surface_emissive_intensity" => {
+                if let PushConstantParameter::Float(intensity) = value {
+                    self._surface_emissive_intensity = *intensity;
                 }
                 true
             }
@@ -157,6 +165,16 @@ mod tests {
         match pc.get_push_constant_parameter("_color") {
             PushConstantParameter::Float4(v) => assert_eq!(v, tint),
             other => panic!("expected delegated _color, got {:?}", other),
+        }
+
+        match pc.get_push_constant_parameter("_surface_emissive_intensity") {
+            PushConstantParameter::Float(v) => assert!((v - 0.0).abs() < 1e-6),
+            other => panic!("expected Float(0.0) default surface emissive, got {:?}", other),
+        }
+        assert!(pc.set_push_constant_parameter("_surface_emissive_intensity", &PushConstantParameter::Float(1.15)));
+        match pc.get_push_constant_parameter("_surface_emissive_intensity") {
+            PushConstantParameter::Float(v) => assert!((v - 1.15).abs() < 1e-6),
+            other => panic!("expected Float(1.15), got {:?}", other),
         }
     }
 }

@@ -323,7 +323,7 @@ impl PhysicsWorld {
             .mass(desc._mass.max(0.1))
             .collision_groups(make_interaction_groups(
                 COLLISION_LAYER_PROJECTILE,
-                COLLISION_LAYER_DEFAULT | COLLISION_LAYER_PROJECTILE,
+                COLLISION_LAYER_DEFAULT,
             ))
             .build();
         let col_handle = self._collider_set.insert_with_parent(col, rb_handle, &mut self._rigid_body_set);
@@ -1704,6 +1704,68 @@ mod tests {
         assert_eq!(
             COLLISION_LAYER_PHYSICAL_ALL,
             COLLISION_LAYER_DEFAULT | COLLISION_LAYER_PROJECTILE | COLLISION_LAYER_RAGDOLL
+        );
+    }
+
+    #[test]
+    fn test_dynamic_items_do_not_collide_with_each_other_but_hit_static_floor() {
+        use crate::scene::collision::CollisionType;
+
+        let mut world = PhysicsWorld::create_physics_world();
+        let floor_id = Uuid::new_v4();
+        let floor = CollisionData::create_collision(&CollisionCreateInfo {
+            _collision_type: CollisionType::BOX,
+            _location: Vector3::new(0.0, -0.5, 0.0),
+            _extents: Vector3::new(10.0, 0.5, 10.0),
+            ..Default::default()
+        });
+        world.register_static_object(floor_id, &floor);
+
+        let desc_a = DynamicItemDesc {
+            _position: Vector3::new(0.0, 1.0, 0.0),
+            _rotation_euler: Vector3::zeros(),
+            _linear_velocity: Vector3::new(0.0, 0.0, 0.0),
+            _angular_velocity: Vector3::zeros(),
+            _shape: DynamicItemShape::Sphere { _radius: 0.25 },
+            _restitution: 0.35,
+            _friction: 0.7,
+            _mass: 1.0,
+        };
+        let desc_b = DynamicItemDesc {
+            _position: Vector3::new(0.0, 1.0, 0.0),
+            _linear_velocity: Vector3::new(0.0, 0.0, 0.0),
+            ..desc_a.clone()
+        };
+        world.spawn_dynamic_item(101, &desc_a);
+        world.spawn_dynamic_item(102, &desc_b);
+
+        for _ in 0..30 {
+            world.step(1.0 / 60.0, None, None);
+        }
+
+        let state_a = world.get_dynamic_item_state(101).expect("item A alive");
+        let state_b = world.get_dynamic_item_state(102).expect("item B alive");
+        // No lateral repulsion between overlapping dropped items
+        assert!(
+            state_a._position.x.abs() < 1e-3 && state_a._position.z.abs() < 1e-3,
+            "item A unexpectedly deflected by item B: {:?}",
+            state_a._position
+        );
+        assert!(
+            state_b._position.x.abs() < 1e-3 && state_b._position.z.abs() < 1e-3,
+            "item B unexpectedly deflected by item A: {:?}",
+            state_b._position
+        );
+        // Both still collide with the static floor at y = 0.0
+        assert!(
+            state_a._position.y >= 0.15 && state_a._position.y <= 0.65,
+            "item A did not rest on floor: {:?}",
+            state_a._position
+        );
+        assert!(
+            state_b._position.y >= 0.15 && state_b._position.y <= 0.65,
+            "item B did not rest on floor: {:?}",
+            state_b._position
         );
     }
 
