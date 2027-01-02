@@ -499,7 +499,7 @@ impl<'a> EngineCore<'a> {
     pub fn get_current_monitor_refresh_rate(&self) -> Option<f64> {
         let window = self.get_window();
         let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
-        monitor.refresh_rate_millihertz().map(|mhz| (mhz as f64) / 1000.0)
+        monitor.refresh_rate_millihertz().filter(|&mhz| mhz > 0).map(|mhz| (mhz as f64) / 1000.0)
     }
     pub fn set_window_mode(&mut self, window_mode: WindowMode) {
         self.set_display_options(window_mode, self._monitor_index, self._resolution);
@@ -1619,7 +1619,14 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
 
             // process sdl event
             if let Some(event_pump) = self._sdl_event_pump.as_mut() {
+                let ignore_os_input = constants::is_ignore_os_input();
                 for event in event_pump.poll_iter() {
+                    if ignore_os_input {
+                        if matches!(event, event::Event::Quit { .. }) {
+                            break;
+                        }
+                        continue;
+                    }
                     match event {
                         event::Event::ControllerDeviceAdded { which, .. } => {
                             if engine_core._joystick_input_data.on_controller_device_added(which) {
@@ -1683,6 +1690,9 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
+        if constants::is_ignore_os_input() {
+            return;
+        }
         let Some(engine_core) = self._maybe_engine_core.as_mut() else {
             return;
         };
@@ -1729,6 +1739,13 @@ impl<'a> ApplicationHandler for EngineAppHandler<'a> {
                     engine_core.handle_window_resized(size);
                 }
             }
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Focused(_)
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Touch(_)
+                if constants::is_ignore_os_input() => {}
             WindowEvent::MouseInput { button, state, .. } => {
                 engine_core.update_mouse_input(button, state);
             }

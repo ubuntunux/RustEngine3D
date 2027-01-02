@@ -150,6 +150,7 @@ pub struct EngineConfig {
     pub _max_emitter_count: i32,
     pub _max_particle_count: i32,
     pub _disable_cursor_grab: bool,
+    pub _ignore_os_input: bool,
 }
 
 impl Default for EngineConfig {
@@ -202,6 +203,7 @@ impl Default for EngineConfig {
             _max_emitter_count: 1024,
             _max_particle_count: 262144,
             _disable_cursor_grab: false,
+            _ignore_os_input: false,
         }
     }
 }
@@ -294,6 +296,14 @@ pub fn set_disable_cursor_grab(value: bool) {
     get_engine_config_mut()._disable_cursor_grab = value;
 }
 
+pub fn is_ignore_os_input() -> bool {
+    get_engine_config()._ignore_os_input
+}
+
+pub fn set_ignore_os_input(value: bool) {
+    get_engine_config_mut()._ignore_os_input = value;
+}
+
 pub fn get_max_emitter_count() -> i32 {
     get_engine_config()._max_emitter_count
 }
@@ -340,6 +350,16 @@ mod tests {
         assert_eq!(cfg._max_particle_count, 262144);
         assert!(!cfg._development);
         assert!(!cfg._enable_upscale);
+        assert!(!cfg._ignore_os_input);
+    }
+
+    #[test]
+    fn test_ignore_os_input_flag_roundtrip() {
+        let prev = is_ignore_os_input();
+        set_ignore_os_input(!prev);
+        assert_eq!(is_ignore_os_input(), !prev);
+        set_ignore_os_input(prev);
+        assert_eq!(is_ignore_os_input(), prev);
     }
 
     #[test]
